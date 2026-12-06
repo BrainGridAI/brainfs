@@ -1,4 +1,5 @@
-import { BrainFs } from "brainfs";
+import { createHash } from "node:crypto";
+import { BrainFs, BrainFsSdkError, MountVfsProbe } from "brainfs";
 import { describe, expect, it } from "vitest";
 
 async function seedVirtualShellWorkspace() {
@@ -159,5 +160,301 @@ describe("BrainFS SDK and core unit contracts", () => {
     expect(parsed.args).toEqual({ query: "streaming", limit: 1 });
     expect(parsed.matches).toEqual(["docs/streaming.md"]);
     expect(callRes.stdout).not.toContain(secret);
+  });
+
+  it("BFS-1 AC15: Concurrent opens coalesce to one fetch, open handles keep their snapshot across remote updates, and unchanged digests preserve mtime", async () => {
+    const d1Bytes = Buffer.from("export const version = 'v1-snapshot';\n");
+    const d2Bytes = Buffer.from("export const version = 'v2-remote-sse';\n");
+    const d1 = createHash("sha256").update(d1Bytes).digest("hex");
+    const d2 = createHash("sha256").update(d2Bytes).digest("hex");
+
+    const vfs = new MountVfsProbe(
+      "kernos",
+      {
+        maxOpenFiles: 64,
+        maxRamBytes: 1024 * 1024,
+        maxCacheBytes: 4 * 1024 * 1024,
+        maxInflightFetches: 16,
+      },
+      35,
+    );
+    vfs.putRemoteBlob(d1, d1Bytes);
+    vfs.putRemoteBlob(d2, d2Bytes);
+
+    const t1 = 1_700_000_000_000;
+    vfs.seedFile({
+      path: "/src/lib.rs",
+      sha256: d1,
+      byteSize: d1Bytes.byteLength,
+      commitId: 1,
+      mtimeNs: t1,
+    });
+
+    const opened = await Promise.all(
+      Array.from({ length: 16 }, () => vfs.openFile("/src/lib.rs", false)),
+    );
+    const firstOpened = opened[0];
+    if (!firstOpened) {
+      throw new Error("expected first opened handle");
+    }
+    expect(vfs.fetchCount()).toBe(1);
+    expect(firstOpened.flags).toEqual({ keepCache: true, directIo: false });
+
+    const fd1 = firstOpened.fh;
+    for (const item of opened.slice(1)) {
+      vfs.releaseHandle(item.fh);
+    }
+
+    const remoteCommit = {
+      commitId: 2,
+      workspaceId: "kernos",
+      sessionId: "remote-turn",
+      turnId: "t2",
+      message: "update src/lib.rs to d2",
+      createdAt: new Date().toISOString(),
+      changes: [
+        {
+          commitId: 2,
+          workspaceId: "kernos",
+          path: "src/lib.rs",
+          previousPath: null,
+          op: "write",
+          sha256: d2,
+          previousSha256: d1,
+          mode: 0o644,
+          symlinkTarget: null,
+          byteSize: d2Bytes.byteLength,
+        },
+      ],
+    };
+    vfs.applyCommitEvent(remoteCommit, t1 + 5_000_000);
+
+    // Reader 1 still sees exact d1 snapshot until fd1 is released
+    expect(vfs.readHandle(fd1, 0, 1024).toString("utf8")).toBe(d1Bytes.toString("utf8"));
+
+    const mtimeAfterD2 = vfs.statNode("/src/lib.rs").mtimeNs;
+    expect(mtimeAfterD2).toBeGreaterThan(t1);
+
+    const freshOpen = await vfs.openFile("/src/lib.rs", false);
+    expect(vfs.readHandle(freshOpen.fh, 0, 1024).toString("utf8")).toBe(d2Bytes.toString("utf8"));
+
+    // Subsequent resync of unchanged digest d2 leaves mtime unchanged (monotonic, digest-gated)
+    vfs.applyCommitEvent(remoteCommit, t1 + 99_000_000);
+    expect(vfs.statNode("/src/lib.rs").mtimeNs).toBe(mtimeAfterD2);
+
+    vfs.releaseHandle(fd1);
+    vfs.releaseHandle(freshOpen.fh);
+  });
+
+  describe("R10: Mount handle, byte, and inflight fetch budgets", () => {
+    it("BFS-1 AC18.1: opening a 5th file while 4 handles remain open", async () => {
+      const vfs = new MountVfsProbe("kernos", {
+        maxOpenFiles: 4,
+        maxRamBytes: 65536,
+        maxCacheBytes: 131072,
+        maxInflightFetches: 2,
+      });
+      for (let i = 1; i <= 5; i += 1) {
+        const buf = Buffer.from(`file-${i}`);
+        const sha = createHash("sha256").update(buf).digest("hex");
+        vfs.putRemoteBlob(sha, buf);
+        vfs.seedFile({
+          path: `/f${i}.txt`,
+          sha256: sha,
+          byteSize: buf.byteLength,
+          commitId: 1,
+          mtimeNs: 1000,
+        });
+      }
+
+      const fhs: number[] = [];
+      for (let i = 1; i <= 4; i += 1) {
+        const { fh } = await vfs.openFile(`/f${i}.txt`);
+        fhs.push(fh);
+      }
+
+      await expect(vfs.openFile("/f5.txt")).rejects.toMatchObject({
+        name: "BrainFsSdkError",
+        code: "EMFILE",
+      });
+
+      const firstFh = fhs[0];
+      if (firstFh === undefined) {
+        throw new Error("expected first handle");
+      }
+      vfs.releaseHandle(firstFh);
+      const recovered = await vfs.openFile("/f5.txt");
+      expect(recovered.fh).toBeGreaterThan(0);
+      vfs.releaseHandle(recovered.fh);
+      for (const fh of fhs.slice(1)) {
+        vfs.releaseHandle(fh);
+      }
+    });
+
+    it("BFS-1 AC18.2: pinning dirty or open snapshots exceeding 65536 RAM bytes", async () => {
+      const vfs = new MountVfsProbe("kernos", {
+        maxOpenFiles: 4,
+        maxRamBytes: 65536,
+        maxCacheBytes: 131072,
+        maxInflightFetches: 2,
+      });
+      const b1 = Buffer.alloc(40_000, 0x61);
+      const b2 = Buffer.alloc(40_000, 0x62);
+      const s1 = createHash("sha256").update(b1).digest("hex");
+      const s2 = createHash("sha256").update(b2).digest("hex");
+      vfs.putRemoteBlob(s1, b1);
+      vfs.putRemoteBlob(s2, b2);
+      vfs.seedFile({
+        path: "/big1.bin",
+        sha256: s1,
+        byteSize: b1.byteLength,
+        commitId: 1,
+        mtimeNs: 1000,
+      });
+      vfs.seedFile({
+        path: "/big2.bin",
+        sha256: s2,
+        byteSize: b2.byteLength,
+        commitId: 1,
+        mtimeNs: 1000,
+      });
+
+      const first = await vfs.openFile("/big1.bin");
+      await expect(vfs.openFile("/big2.bin")).rejects.toMatchObject({
+        name: "BrainFsSdkError",
+        code: "ENOSPC",
+      });
+
+      vfs.releaseHandle(first.fh);
+      const second = await vfs.openFile("/big2.bin");
+      expect(second.fh).toBeGreaterThan(0);
+      vfs.releaseHandle(second.fh);
+    });
+
+    it("BFS-1 AC18.3: starting a 3rd uncached non-blocking open while 2 are in flight", async () => {
+      const vfs = new MountVfsProbe(
+        "kernos",
+        {
+          maxOpenFiles: 4,
+          maxRamBytes: 65536,
+          maxCacheBytes: 131072,
+          maxInflightFetches: 2,
+        },
+        80,
+      );
+      for (let i = 1; i <= 3; i += 1) {
+        const buf = Buffer.from(`uncached-blob-${i}`);
+        const sha = createHash("sha256").update(buf).digest("hex");
+        vfs.putRemoteBlob(sha, buf);
+        vfs.seedFile({
+          path: `/slow-${i}.txt`,
+          sha256: sha,
+          byteSize: buf.byteLength,
+          commitId: 1,
+          mtimeNs: 1000,
+        });
+      }
+
+      const p1 = vfs.openFile("/slow-1.txt");
+      const p2 = vfs.openFile("/slow-2.txt");
+      // Allow the first 2 opens to enter their async blob fetches and hold the 2 inflight permits
+      await new Promise((r) => setTimeout(r, 15));
+
+      await expect(vfs.openFile("/slow-3.txt")).rejects.toMatchObject({
+        name: "BrainFsSdkError",
+        code: "EAGAIN",
+      });
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      const r3 = await vfs.openFile("/slow-3.txt");
+      expect(r3.fh).toBeGreaterThan(0);
+      vfs.releaseHandle(r1.fh);
+      vfs.releaseHandle(r2.fh);
+      vfs.releaseHandle(r3.fh);
+    });
+  });
+
+  describe("R11: Extended attributes user.brainfs.* and K4 bounds", () => {
+    const sha64 = "a".repeat(64);
+
+    function createSeededXattrProbe(): MountVfsProbe {
+      const vfs = new MountVfsProbe("kernos", {
+        maxOpenFiles: 16,
+        maxRamBytes: 1024 * 1024,
+        maxCacheBytes: 4 * 1024 * 1024,
+        maxInflightFetches: 4,
+      });
+      vfs.seedFile({
+        path: "/src/app.ts",
+        sha256: sha64,
+        byteSize: 128,
+        commitId: 7,
+        mtimeNs: 2000,
+      });
+      return vfs;
+    }
+
+    it("BFS-1 AC19.1: listxattr with size 0", () => {
+      const vfs = createSeededXattrProbe();
+      const sizeReply = vfs.listxattr("/src/app.ts", 0);
+      expect(sizeReply.kind).toBe("size");
+      const fullReply = vfs.listxattr("/src/app.ts", 512);
+      expect(fullReply.kind).toBe("data");
+      if (fullReply.kind === "data") {
+        expect(sizeReply.size).toBe(fullReply.size);
+        expect(fullReply.names).toEqual([
+          "user.brainfs.sha256",
+          "user.brainfs.commit_id",
+          "user.brainfs.dirty",
+          "user.brainfs.tier",
+          "user.brainfs.claim",
+        ]);
+      }
+    });
+
+    it('BFS-1 AC19.2: getxattr("user.brainfs.sha256", size = 64)', () => {
+      const vfs = createSeededXattrProbe();
+      const res = vfs.getxattr("/src/app.ts", "user.brainfs.sha256", 64);
+      expect(res).toEqual({ kind: "data", size: 64, utf8: sha64 });
+      expect(vfs.getxattr("/src/app.ts", "user.brainfs.commit_id", 16)).toEqual({
+        kind: "data",
+        size: 1,
+        utf8: "7",
+      });
+      expect(vfs.getxattr("/src/app.ts", "user.brainfs.dirty", 16)).toEqual({
+        kind: "data",
+        size: 5,
+        utf8: "false",
+      });
+      expect(vfs.getxattr("/src/app.ts", "user.brainfs.tier", 16)).toEqual({
+        kind: "data",
+        size: 6,
+        utf8: "inline",
+      });
+    });
+
+    it('BFS-1 AC19.3: getxattr("user.brainfs.sha256", size = 8)', () => {
+      const vfs = createSeededXattrProbe();
+      expect(() => vfs.getxattr("/src/app.ts", "user.brainfs.sha256", 8)).toThrowError(
+        BrainFsSdkError,
+      );
+      try {
+        vfs.getxattr("/src/app.ts", "user.brainfs.sha256", 8);
+      } catch (err) {
+        expect((err as BrainFsSdkError).code).toBe("ERANGE");
+      }
+    });
+
+    it("BFS-1 AC19.4: getxattr on a synthetic attribute exceeding 65536 bytes (K4)", () => {
+      const vfs = createSeededXattrProbe();
+      vfs.setCustomXattr("/src/app.ts", "user.brainfs.synthetic_large", Buffer.alloc(65_537, 0x78));
+      try {
+        vfs.getxattr("/src/app.ts", "user.brainfs.synthetic_large", 131_072);
+        expect.unreachable("expected E2BIG");
+      } catch (err) {
+        expect(err).toBeInstanceOf(BrainFsSdkError);
+        expect((err as BrainFsSdkError).code).toBe("E2BIG");
+      }
+    });
   });
 });

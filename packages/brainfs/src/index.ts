@@ -295,6 +295,31 @@ export interface NativeModule {
       maxBytes?: number | null,
     ): NativeGatewayBinding;
   };
+  NativeMountVfs: {
+    create(workspaceId: string, budgetJson: string, fetchDelayMs: number): NativeMountVfsBinding;
+  };
+}
+
+export interface NativeMountVfsBinding {
+  setFetchDelayMs(delayMs: number): void;
+  fetchCount(): number;
+  putRemoteBlob(sha256: string, content: Buffer): void;
+  seedFile(
+    path: string,
+    sha256: string,
+    byteSize: number,
+    mode: number,
+    commitId: number,
+    mtimeNs: number,
+  ): void;
+  applyCommitEvent(eventJson: string, observedNowNs: number): void;
+  statNode(path: string): string;
+  openFile(path: string, writable: boolean): Promise<string>;
+  readHandle(fh: number, offset: number, size: number): Buffer;
+  releaseHandle(fh: number): void;
+  setCustomXattr(path: string, attrName: string, value: Buffer): void;
+  listxattr(path: string, size: number): string;
+  getxattr(path: string, attrName: string, size: number): string;
 }
 
 let cachedNative: NativeModule | null = null;
@@ -856,6 +881,146 @@ export class BrainFs {
       return JSON.parse(
         await this._native.search(query, opts.embedding ?? null, opts.limit ?? 10),
       ) as SearchHit[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+}
+
+export interface MountBudgetOptions {
+  maxOpenFiles: number;
+  maxRamBytes: number;
+  maxCacheBytes: number;
+  maxInflightFetches: number;
+}
+
+export interface MountNodeInfo {
+  path: string;
+  sha256: string;
+  byteSize: number;
+  mode: number;
+  commitId: number;
+  mtimeNs: number;
+  dirty: boolean;
+  tier: string;
+  claim: string;
+}
+
+export class MountVfsProbe {
+  private readonly _native: NativeMountVfsBinding;
+
+  constructor(workspaceId: string, budget: MountBudgetOptions, fetchDelayMs = 0) {
+    this._native = loadNativeModule().NativeMountVfs.create(
+      workspaceId,
+      JSON.stringify(budget),
+      fetchDelayMs,
+    );
+  }
+
+  setFetchDelayMs(delayMs: number): void {
+    this._native.setFetchDelayMs(delayMs);
+  }
+
+  fetchCount(): number {
+    return this._native.fetchCount();
+  }
+
+  putRemoteBlob(sha256: string, content: Buffer | string): void {
+    const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    this._native.putRemoteBlob(sha256, buf);
+  }
+
+  seedFile(opts: {
+    path: string;
+    sha256: string;
+    byteSize: number;
+    mode?: number;
+    commitId: number;
+    mtimeNs: number;
+  }): void {
+    this._native.seedFile(
+      opts.path,
+      opts.sha256,
+      opts.byteSize,
+      opts.mode ?? 0o644,
+      opts.commitId,
+      opts.mtimeNs,
+    );
+  }
+
+  applyCommitEvent(event: Record<string, unknown>, observedNowNs: number): void {
+    try {
+      this._native.applyCommitEvent(JSON.stringify(event), observedNowNs);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  statNode(path: string): MountNodeInfo {
+    try {
+      return JSON.parse(this._native.statNode(path)) as MountNodeInfo;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async openFile(
+    path: string,
+    writable = false,
+  ): Promise<{ fh: number; flags: { keepCache: boolean; directIo: boolean } }> {
+    try {
+      return JSON.parse(await this._native.openFile(path, writable)) as {
+        fh: number;
+        flags: { keepCache: boolean; directIo: boolean };
+      };
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  readHandle(fh: number, offset: number, size: number): Buffer {
+    try {
+      return this._native.readHandle(fh, offset, size);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  releaseHandle(fh: number): void {
+    try {
+      this._native.releaseHandle(fh);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  setCustomXattr(path: string, attrName: string, value: Buffer | string): void {
+    try {
+      const buf = typeof value === "string" ? Buffer.from(value, "utf8") : value;
+      this._native.setCustomXattr(path, attrName, buf);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  listxattr(
+    path: string,
+    size: number,
+  ): { kind: "size"; size: number } | { kind: "data"; size: number; names: string[] } {
+    try {
+      return JSON.parse(this._native.listxattr(path, size));
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  getxattr(
+    path: string,
+    attrName: string,
+    size: number,
+  ): { kind: "size"; size: number } | { kind: "data"; size: number; utf8: string } {
+    try {
+      return JSON.parse(this._native.getxattr(path, attrName, size));
     } catch (err) {
       unwrapNativeError(err);
     }

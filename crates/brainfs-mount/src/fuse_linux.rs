@@ -1,0 +1,959 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuser::{
+    AccessFlags, BackgroundSession, BsdFileFlags, Config as FuseConfig, Errno, FileAttr,
+    FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
+    OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Session, SessionACL,
+    TimeOrNow, WriteFlags,
+};
+
+use crate::XattrReply;
+use crate::sync_watch::WorkspaceStagingDaemon;
+
+const ROOT_INO: u64 = 1;
+const ATTR_TTL: Duration = Duration::from_millis(50);
+
+struct FuseInodeMap {
+    ino_to_rel: BTreeMap<u64, PathBuf>,
+    rel_to_ino: BTreeMap<PathBuf, u64>,
+    next_ino: AtomicU64,
+}
+
+impl FuseInodeMap {
+    fn new() -> Self {
+        let mut ino_to_rel = BTreeMap::new();
+        let mut rel_to_ino = BTreeMap::new();
+        ino_to_rel.insert(ROOT_INO, PathBuf::new());
+        rel_to_ino.insert(PathBuf::new(), ROOT_INO);
+        Self {
+            ino_to_rel,
+            rel_to_ino,
+            next_ino: AtomicU64::new(2),
+        }
+    }
+
+    fn get_or_assign(&mut self, rel: PathBuf) -> u64 {
+        if let Some(&ino) = self.rel_to_ino.get(&rel) {
+            return ino;
+        }
+        let ino = self.next_ino.fetch_add(1, Ordering::SeqCst);
+        self.rel_to_ino.insert(rel.clone(), ino);
+        self.ino_to_rel.insert(ino, rel);
+        ino
+    }
+
+    fn rel_for(&self, ino: u64) -> Option<PathBuf> {
+        self.ino_to_rel.get(&ino).cloned()
+    }
+
+    fn remove_rel(&mut self, rel: &Path) {
+        if let Some(ino) = self.rel_to_ino.remove(rel) {
+            self.ino_to_rel.remove(&ino);
+        }
+    }
+
+    fn rename_rel(&mut self, from_rel: &Path, to_rel: PathBuf) {
+        if let Some(old_dest) = self.rel_to_ino.remove(&to_rel) {
+            self.ino_to_rel.remove(&old_dest);
+        }
+        if let Some(ino) = self.rel_to_ino.remove(from_rel) {
+            self.rel_to_ino.insert(to_rel.clone(), ino);
+            self.ino_to_rel.insert(ino, to_rel);
+        }
+    }
+}
+
+struct OpenFdBacking {
+    file: Mutex<std::fs::File>,
+}
+
+#[derive(Debug)]
+pub struct BrainFsLinuxFuse {
+    work_dir: PathBuf,
+    daemon: Arc<WorkspaceStagingDaemon>,
+    inodes: RwLock<FuseInodeMap>,
+    open_fds: RwLock<BTreeMap<u64, OpenFdBacking>>,
+    next_fh: AtomicU64,
+    mirror_caller_uid: bool,
+}
+
+impl BrainFsLinuxFuse {
+    pub fn new(daemon: Arc<WorkspaceStagingDaemon>, mirror_caller_uid: bool) -> Self {
+        Self {
+            work_dir: daemon.work_dir.clone(),
+            daemon,
+            inodes: RwLock::new(FuseInodeMap::new()),
+            open_fds: RwLock::new(BTreeMap::new()),
+            next_fh: AtomicU64::new(1),
+            mirror_caller_uid,
+        }
+    }
+
+    fn resolve_ino(&self, ino: INodeNo) -> Result<(PathBuf, PathBuf), Errno> {
+        let guard = self.inodes.read().unwrap_or_else(|e| e.into_inner());
+        let Some(rel) = guard.rel_for(ino.0) else {
+            return Err(Errno::ENOENT);
+        };
+        let full = if rel.as_os_str().is_empty() {
+            self.work_dir.clone()
+        } else {
+            self.work_dir.join(&rel)
+        };
+        Ok((rel, full))
+    }
+
+    fn build_attr(&self, req: &Request, ino: u64, full: &Path) -> Result<FileAttr, Errno> {
+        let meta = std::fs::symlink_metadata(full).map_err(io_to_errno)?;
+        let kind = if meta.file_type().is_symlink() {
+            FileType::Symlink
+        } else if meta.is_dir() {
+            FileType::Directory
+        } else {
+            FileType::RegularFile
+        };
+        let perm = (meta.permissions().mode() & 0o7777) as u16;
+        let mtime = system_time_from_i64(meta.mtime(), meta.mtime_nsec());
+        let atime = system_time_from_i64(meta.atime(), meta.atime_nsec());
+        let ctime = system_time_from_i64(meta.ctime(), meta.ctime_nsec());
+        let (uid, gid) = if self.mirror_caller_uid {
+            (req.uid().unwrap_or(0), req.gid().unwrap_or(0))
+        } else {
+            unsafe { (libc::geteuid(), libc::getegid()) }
+        };
+        Ok(FileAttr {
+            ino: INodeNo(ino),
+            size: meta.len(),
+            blocks: meta.blocks(),
+            atime,
+            mtime,
+            ctime,
+            crtime: mtime,
+            kind,
+            perm,
+            nlink: if kind == FileType::Directory { 2 } else { 1 },
+            uid,
+            gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        })
+    }
+}
+
+impl std::fmt::Debug for FuseInodeMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuseInodeMap").finish()
+    }
+}
+
+impl std::fmt::Debug for OpenFdBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenFdBacking").finish()
+    }
+}
+
+impl std::fmt::Debug for WorkspaceStagingDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceStagingDaemon")
+            .field("workspace_id", &self.workspace_id)
+            .finish()
+    }
+}
+
+fn system_time_from_i64(sec: i64, nsec: i64) -> SystemTime {
+    if sec >= 0 {
+        UNIX_EPOCH + Duration::new(sec as u64, (nsec.max(0) as u32).min(999_999_999))
+    } else {
+        UNIX_EPOCH
+    }
+}
+
+fn io_to_errno(err: std::io::Error) -> Errno {
+    if let Some(code) = err.raw_os_error() {
+        Errno::from_i32(code)
+    } else {
+        Errno::EIO
+    }
+}
+
+impl Filesystem for BrainFsLinuxFuse {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let child_full = parent_full.join(name);
+        if std::fs::symlink_metadata(&child_full).is_err() {
+            reply.error(Errno::ENOENT);
+            return;
+        }
+        let ino = self
+            .inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_assign(child_rel);
+        match self.build_attr(req, ino, &child_full) {
+            Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let Ok((_, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match self.build_attr(req, ino.0, &full) {
+            Ok(attr) => reply.attr(&ATTR_TTL, &attr),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        let Ok((_, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if let Some(m) = mode
+            && let Err(e) =
+                std::fs::set_permissions(&full, std::fs::Permissions::from_mode(m & 0o7777))
+        {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        if let Some(sz) = size {
+            match std::fs::OpenOptions::new().write(true).open(&full) {
+                Ok(f) => {
+                    if let Err(e) = f.set_len(sz) {
+                        reply.error(io_to_errno(e));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+            }
+        }
+        match self.build_attr(req, ino.0, &full) {
+            Ok(attr) => reply.attr(&ATTR_TTL, &attr),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let Ok((_, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match std::fs::read_link(&full) {
+            Ok(target) => reply.data(target.as_os_str().as_bytes()),
+            Err(e) => reply.error(io_to_errno(e)),
+        }
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let child_full = parent_full.join(name);
+        if let Err(e) = std::fs::create_dir(&child_full) {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        let _ = std::fs::set_permissions(
+            &child_full,
+            std::fs::Permissions::from_mode((mode & 0o777) | 0o755),
+        );
+        let ino = self
+            .inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_assign(child_rel);
+        match self.build_attr(req, ino, &child_full) {
+            Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let child_full = parent_full.join(name);
+        if let Err(e) = std::fs::remove_file(&child_full) {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        self.inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_rel(&child_rel);
+        reply.ok();
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let child_full = parent_full.join(name);
+        if let Err(e) = std::fs::remove_dir(&child_full) {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        self.inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_rel(&child_rel);
+        reply.ok();
+    }
+
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(link_name)
+        } else {
+            parent_rel.join(link_name)
+        };
+        let child_full = parent_full.join(link_name);
+        if let Err(e) = std::os::unix::fs::symlink(target, &child_full) {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        let ino = self
+            .inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_assign(child_rel);
+        match self.build_attr(req, ino, &child_full) {
+            Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rename(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        _flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let Ok((from_dir_rel, from_dir_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Ok((to_dir_rel, to_dir_full)) = self.resolve_ino(newparent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let from_rel = if from_dir_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            from_dir_rel.join(name)
+        };
+        let to_rel = if to_dir_rel.as_os_str().is_empty() {
+            PathBuf::from(newname)
+        } else {
+            to_dir_rel.join(newname)
+        };
+        if let Err(e) = std::fs::rename(from_dir_full.join(name), to_dir_full.join(newname)) {
+            reply.error(io_to_errno(e));
+            return;
+        }
+        self.inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .rename_rel(&from_rel, to_rel);
+        reply.ok();
+    }
+
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        let Ok((rel, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let raw_flags = flags.0;
+        let acc = raw_flags & libc::O_ACCMODE;
+        let want_write = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+        let truncate = (raw_flags & libc::O_TRUNC) != 0;
+
+        let mut oo = std::fs::OpenOptions::new();
+        oo.read(acc != libc::O_WRONLY || !want_write);
+        oo.write(want_write);
+        oo.truncate(want_write && truncate);
+
+        let file = match oo.open(&full) {
+            Ok(f) => f,
+            Err(e) => {
+                reply.error(io_to_errno(e));
+                return;
+            }
+        };
+
+        let rel_str = format!("/{}", rel.to_string_lossy());
+        let is_proj = self.daemon.lookup_projected_tool(&rel_str).is_some();
+        let fopen_flags = if is_proj {
+            FopenFlags::FOPEN_DIRECT_IO
+        } else {
+            FopenFlags::FOPEN_KEEP_CACHE
+        };
+
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
+        self.open_fds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                fh,
+                OpenFdBacking {
+                    file: Mutex::new(file),
+                },
+            );
+        reply.opened(FileHandle(fh), fopen_flags);
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let child_rel = if parent_rel.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent_rel.join(name)
+        };
+        let child_full = parent_full.join(name);
+
+        let excl = (flags & libc::O_EXCL) != 0;
+        let trunc = (flags & libc::O_TRUNC) != 0;
+
+        let mut oo = std::fs::OpenOptions::new();
+        oo.read(true).write(true);
+        if excl {
+            oo.create_new(true);
+        } else {
+            oo.create(true).truncate(trunc);
+        }
+
+        let file = match oo.open(&child_full) {
+            Ok(f) => f,
+            Err(e) => {
+                reply.error(io_to_errno(e));
+                return;
+            }
+        };
+        let _ = std::fs::set_permissions(
+            &child_full,
+            std::fs::Permissions::from_mode((mode & 0o777) | 0o644),
+        );
+
+        let ino = self
+            .inodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_assign(child_rel);
+        let attr = match self.build_attr(req, ino, &child_full) {
+            Ok(a) => a,
+            Err(e) => {
+                reply.error(e);
+                return;
+            }
+        };
+
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
+        self.open_fds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                fh,
+                OpenFdBacking {
+                    file: Mutex::new(file),
+                },
+            );
+        reply.created(
+            &ATTR_TTL,
+            &attr,
+            Generation(0),
+            FileHandle(fh),
+            FopenFlags::FOPEN_KEEP_CACHE,
+        );
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fds.get(&fh.0) {
+            let mut f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                reply.error(io_to_errno(e));
+                return;
+            }
+            let mut buf = vec![0u8; size as usize];
+            match f.read(&mut buf) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    reply.data(&buf);
+                }
+                Err(e) => reply.error(io_to_errno(e)),
+            }
+            return;
+        }
+        drop(fds);
+
+        let Ok((_, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match std::fs::File::open(&full) {
+            Ok(mut f) => {
+                if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+                let mut buf = vec![0u8; size as usize];
+                match f.read(&mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        reply.data(&buf);
+                    }
+                    Err(e) => reply.error(io_to_errno(e)),
+                }
+            }
+            Err(e) => reply.error(io_to_errno(e)),
+        }
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fds.get(&fh.0) {
+            let mut f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                reply.error(io_to_errno(e));
+                return;
+            }
+            if let Err(e) = f.write_all(data) {
+                reply.error(io_to_errno(e));
+                return;
+            }
+            reply.written(data.len() as u32);
+            return;
+        }
+        drop(fds);
+
+        let Ok((_, full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match std::fs::OpenOptions::new().write(true).open(&full) {
+            Ok(mut f) => {
+                if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+                if let Err(e) = f.write_all(data) {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+                reply.written(data.len() as u32);
+            }
+            Err(e) => reply.error(io_to_errno(e)),
+        }
+    }
+
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fds.get(&fh.0) {
+            let mut f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = f.flush();
+        }
+        reply.ok();
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fds.get(&fh.0) {
+            let f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = f.sync_all();
+        }
+        reply.ok();
+    }
+
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.open_fds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fh.0);
+        reply.ok();
+    }
+
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let Ok((dir_rel, dir_full)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(&dir_full) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+
+        let parent_ino = {
+            let mut guard = self.inodes.write().unwrap_or_else(|e| e.into_inner());
+            let parent_rel = dir_rel.parent().map(Path::to_path_buf).unwrap_or_default();
+            guard.get_or_assign(parent_rel)
+        };
+        let mut items: Vec<(u64, FileType, String)> = vec![
+            (ino.0, FileType::Directory, ".".to_string()),
+            (parent_ino, FileType::Directory, "..".to_string()),
+        ];
+
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+
+        {
+            let mut guard = self.inodes.write().unwrap_or_else(|e| e.into_inner());
+            for name in names {
+                let child_rel = if dir_rel.as_os_str().is_empty() {
+                    PathBuf::from(&name)
+                } else {
+                    dir_rel.join(&name)
+                };
+                let child_full = dir_full.join(&name);
+                if let Ok(meta) = std::fs::symlink_metadata(&child_full) {
+                    let ft = if meta.file_type().is_symlink() {
+                        FileType::Symlink
+                    } else if meta.is_dir() {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    let child_ino = guard.get_or_assign(child_rel);
+                    items.push((child_ino, ft, name));
+                }
+            }
+        }
+
+        for (idx, (entry_ino, ft, name)) in items.into_iter().enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(entry_ino), (idx + 1) as u64, ft, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn access(&self, _req: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        if self.resolve_ino(ino).is_ok() {
+            reply.ok();
+        } else {
+            reply.error(Errno::ENOENT);
+        }
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        reply.statfs(
+            1_048_576, 524_288, 524_288, 1_000_000, 900_000, 4096, 255, 4096,
+        );
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let Ok((rel, _)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let rel_str = rel.to_string_lossy().to_string();
+        match self.daemon.core.listxattr(&rel_str, size as usize) {
+            Ok(XattrReply::Size(n)) => reply.size(n as u32),
+            Ok(XattrReply::Data(b)) => reply.data(&b),
+            Err(e) => reply.error(Errno::from_i32(e.os_errno())),
+        }
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let Ok((rel, _)) = self.resolve_ino(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Some(attr_name) = name.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        let rel_str = rel.to_string_lossy().to_string();
+        match self
+            .daemon
+            .core
+            .getxattr(&rel_str, attr_name, size as usize)
+        {
+            Ok(XattrReply::Size(n)) => reply.size(n as u32),
+            Ok(XattrReply::Data(b)) => reply.data(&b),
+            Err(e) => reply.error(Errno::from_i32(e.os_errno())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuseMountFailureKind {
+    MissingDevice,
+    PermissionDenied,
+    Unsupported,
+    Other,
+}
+
+pub struct FuseMountError {
+    pub kind: FuseMountFailureKind,
+    pub message: String,
+}
+
+pub fn mount_fuse_linux(
+    daemon: Arc<WorkspaceStagingDaemon>,
+    in_userns: bool,
+) -> Result<(), FuseMountError> {
+    if !Path::new("/dev/fuse").exists() {
+        return Err(FuseMountError {
+            kind: FuseMountFailureKind::MissingDevice,
+            message: "/dev/fuse is absent (ENOENT)".to_string(),
+        });
+    }
+
+    let is_real_root = !in_userns && unsafe { libc::geteuid() } == 0;
+    let mut cfg = FuseConfig::default();
+    cfg.mount_options = vec![
+        MountOption::FSName("brainfs".to_string()),
+        MountOption::RW,
+        MountOption::Exec,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+    ];
+    cfg.acl = if is_real_root {
+        SessionACL::All
+    } else {
+        SessionACL::Owner
+    };
+
+    let fs = BrainFsLinuxFuse::new(Arc::clone(&daemon), is_real_root);
+    let session = Session::new(fs, &daemon.user_mountpoint, &cfg).map_err(|err| {
+        let raw = err.raw_os_error().unwrap_or(0);
+        let msg = err.to_string();
+        let kind = if raw == libc::ENOENT || raw == libc::ENODEV {
+            FuseMountFailureKind::MissingDevice
+        } else if raw == libc::EPERM
+            || raw == libc::EACCES
+            || msg.contains("Operation not permitted")
+            || msg.contains("Permission denied")
+            || msg.contains("fusermount")
+        {
+            FuseMountFailureKind::PermissionDenied
+        } else if raw == libc::ENOSYS {
+            FuseMountFailureKind::Unsupported
+        } else {
+            FuseMountFailureKind::Other
+        };
+        FuseMountError {
+            kind,
+            message: format!("FUSE mount failed (errno={raw}): {msg}"),
+        }
+    })?;
+
+    let bg: BackgroundSession = session.spawn().map_err(|err| FuseMountError {
+        kind: FuseMountFailureKind::Other,
+        message: format!("spawn FUSE background session failed: {err}"),
+    })?;
+
+    let bg_holder = Arc::new(Mutex::new(Some(bg)));
+    let mp_for_unmount = daemon.user_mountpoint.clone();
+    let bg_for_hook = Arc::clone(&bg_holder);
+    let unmount_hook = Arc::new(move || {
+        if let Some(session) = bg_for_hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = session.umount_and_join();
+        }
+        let c_mp = std::ffi::CString::new(mp_for_unmount.as_os_str().as_bytes()).ok();
+        if let Some(c) = c_mp {
+            unsafe {
+                libc::umount2(c.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    });
+
+    daemon
+        .spawn_background_loops(false, Some(unmount_hook))
+        .map_err(|e| FuseMountError {
+            kind: FuseMountFailureKind::Other,
+            message: e,
+        })?;
+
+    Ok(())
+}
+
+/// Must be called from a single-threaded process BEFORE starting Tokio worker threads!
+pub fn enter_user_and_mount_namespace() -> Result<(), String> {
+    let orig_uid = unsafe { libc::geteuid() };
+    let orig_gid = unsafe { libc::getegid() };
+
+    let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "unshare(CLONE_NEWUSER | CLONE_NEWNS) failed: {err}"
+        ));
+    }
+
+    let _ = std::fs::write("/proc/self/setgroups", b"deny\n");
+    std::fs::write("/proc/self/uid_map", format!("0 {orig_uid} 1\n"))
+        .map_err(|e| format!("write /proc/self/uid_map failed: {e}"))?;
+    std::fs::write("/proc/self/gid_map", format!("0 {orig_gid} 1\n"))
+        .map_err(|e| format!("write /proc/self/gid_map failed: {e}"))?;
+    Ok(())
+}

@@ -976,3 +976,195 @@ impl EitherSseResult {
         self.subscription.take()
     }
 }
+
+struct InMemoryMockBlobFetcher {
+    blobs: std::sync::RwLock<std::collections::BTreeMap<String, Vec<u8>>>,
+    fetch_delay_ms: std::sync::atomic::AtomicU64,
+    fetch_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl brainfs_mount::cache::BlobFetcher for InMemoryMockBlobFetcher {
+    async fn fetch_blob(
+        &self,
+        sha256: &str,
+    ) -> std::result::Result<Vec<u8>, brainfs_mount::budget::MountErrno> {
+        self.fetch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let delay = self
+            .fetch_delay_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let guard = self.blobs.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(sha256)
+            .cloned()
+            .ok_or(brainfs_mount::budget::MountErrno::Enoent)
+    }
+}
+
+fn mount_err_to_napi(err: brainfs_mount::budget::MountErrno) -> Error {
+    let payload = json!({
+        "code": err.code(),
+        "errno": err.os_errno(),
+        "message": err.to_string(),
+    });
+    Error::new(Status::GenericFailure, format!("BRAINFS_ERR:{payload}"))
+}
+
+#[napi]
+pub struct NativeMountVfs {
+    core: Arc<brainfs_mount::MountVfsCore>,
+    fetcher: Arc<InMemoryMockBlobFetcher>,
+}
+
+#[napi]
+impl NativeMountVfs {
+    #[napi(factory)]
+    pub fn create(workspace_id: String, budget_json: String, fetch_delay_ms: u32) -> Result<Self> {
+        let budget: brainfs_mount::budget::MountBudgetConfig =
+            serde_json::from_str(&budget_json)
+                .map_err(|e| Error::new(Status::InvalidArg, format!("invalid budget JSON: {e}")))?;
+        let fetcher = Arc::new(InMemoryMockBlobFetcher {
+            blobs: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+            fetch_delay_ms: std::sync::atomic::AtomicU64::new(fetch_delay_ms as u64),
+            fetch_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let core = brainfs_mount::MountVfsCore::new(workspace_id, budget, fetcher.clone(), None);
+        Ok(Self { core, fetcher })
+    }
+
+    #[napi]
+    pub fn set_fetch_delay_ms(&self, delay_ms: u32) {
+        self.fetcher
+            .fetch_delay_ms
+            .store(delay_ms as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[napi]
+    pub fn fetch_count(&self) -> u32 {
+        self.fetcher
+            .fetch_calls
+            .load(std::sync::atomic::Ordering::SeqCst) as u32
+    }
+
+    #[napi]
+    pub fn put_remote_blob(&self, sha256: String, content: Buffer) {
+        self.fetcher
+            .blobs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sha256, content.to_vec());
+    }
+
+    #[napi]
+    pub fn seed_file(
+        &self,
+        path: String,
+        sha256: String,
+        byte_size: i64,
+        mode: i32,
+        commit_id: i64,
+        mtime_ns: i64,
+    ) {
+        self.core.seed_remote_file(
+            &path,
+            &sha256,
+            byte_size.max(0) as u64,
+            mode,
+            commit_id,
+            mtime_ns,
+        );
+    }
+
+    #[napi]
+    pub fn apply_commit_event(&self, event_json: String, observed_now_ns: i64) -> Result<()> {
+        let ev: brainfs_core::history::CommitEvent =
+            serde_json::from_str(&event_json).map_err(|e| {
+                Error::new(Status::InvalidArg, format!("invalid CommitEvent JSON: {e}"))
+            })?;
+        self.core.apply_remote_commit_event(&ev, observed_now_ns);
+        Ok(())
+    }
+
+    #[napi]
+    pub fn stat_node(&self, path: String) -> Result<String> {
+        let node = self.core.stat_node(&path).map_err(mount_err_to_napi)?;
+        Ok(serde_json::to_string(&node).unwrap())
+    }
+
+    #[napi]
+    pub async fn open_file(&self, path: String, writable: bool) -> Result<String> {
+        let (fh, flags) = self
+            .core
+            .open_file(&path, writable)
+            .await
+            .map_err(mount_err_to_napi)?;
+        Ok(json!({ "fh": fh, "flags": flags }).to_string())
+    }
+
+    #[napi]
+    pub fn read_handle(&self, fh: i64, offset: i64, size: u32) -> Result<Buffer> {
+        let data = self
+            .core
+            .read_handle(fh as u64, offset.max(0) as u64, size as usize)
+            .map_err(mount_err_to_napi)?;
+        Ok(Buffer::from(data))
+    }
+
+    #[napi]
+    pub fn release_handle(&self, fh: i64) -> Result<()> {
+        self.core
+            .release_handle(fh as u64)
+            .map_err(mount_err_to_napi)
+    }
+
+    #[napi]
+    pub fn set_custom_xattr(&self, path: String, attr_name: String, value: Buffer) -> Result<()> {
+        self.core
+            .set_custom_xattr(&path, &attr_name, value.to_vec())
+            .map_err(mount_err_to_napi)
+    }
+
+    #[napi]
+    pub fn listxattr(&self, path: String, size: u32) -> Result<String> {
+        match self
+            .core
+            .listxattr(&path, size as usize)
+            .map_err(mount_err_to_napi)?
+        {
+            brainfs_mount::XattrReply::Size(n) => {
+                Ok(json!({ "kind": "size", "size": n }).to_string())
+            }
+            brainfs_mount::XattrReply::Data(b) => {
+                let names: Vec<String> = b
+                    .split(|c| *c == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).to_string())
+                    .collect();
+                Ok(json!({ "kind": "data", "size": b.len(), "names": names }).to_string())
+            }
+        }
+    }
+
+    #[napi]
+    pub fn getxattr(&self, path: String, attr_name: String, size: u32) -> Result<String> {
+        match self
+            .core
+            .getxattr(&path, &attr_name, size as usize)
+            .map_err(mount_err_to_napi)?
+        {
+            brainfs_mount::XattrReply::Size(n) => {
+                Ok(json!({ "kind": "size", "size": n }).to_string())
+            }
+            brainfs_mount::XattrReply::Data(b) => Ok(json!({
+                "kind": "data",
+                "size": b.len(),
+                "utf8": String::from_utf8_lossy(&b),
+            })
+            .to_string()),
+        }
+    }
+}
