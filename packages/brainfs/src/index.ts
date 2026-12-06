@@ -1,0 +1,786 @@
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export interface BrainFsDbAdapter {
+  connectionString?: string;
+  query?: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+export interface BrainFsObjectStore {
+  put(key: string, bytes: Buffer | Uint8Array): Promise<void> | void;
+  get(key: string): Promise<Buffer | Uint8Array | null> | Buffer | Uint8Array | null;
+  delete(key: string): Promise<void> | void;
+}
+
+export interface ProjectionEntry {
+  path: string;
+  byteSize: number;
+  mode: number;
+  writable: boolean;
+  executable: boolean;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export type ProjectionInvokeResult =
+  | { status: "json"; output: unknown }
+  | { status: "text"; output: string }
+  | { status: "error"; output: { message: string; code: number } };
+
+export type ProjectionRegistration =
+  | {
+      kind?: "provider";
+      prefix: string;
+      writable?: boolean;
+      list: () => Promise<ProjectionEntry[]> | ProjectionEntry[];
+      read: (
+        subPath: string,
+      ) => Promise<Buffer | Uint8Array | string | null> | Buffer | Uint8Array | string | null;
+      write?: (subPath: string, bytes: Buffer) => Promise<void> | void;
+      invoke?: (
+        subPath: string,
+        args: Record<string, unknown>,
+      ) => Promise<ProjectionInvokeResult> | ProjectionInvokeResult;
+    }
+  | {
+      kind: "tool";
+      prefix: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+      invoke: (
+        args: Record<string, unknown>,
+      ) => Promise<ProjectionInvokeResult | unknown> | ProjectionInvokeResult | unknown;
+    }
+  | {
+      kind: "map";
+      prefix: string;
+      writable?: boolean;
+      initialFiles?: Record<string, string | Buffer | Uint8Array>;
+    };
+
+export interface ShellLimits {
+  maxLoopIterations?: number;
+  maxFuel?: number;
+  maxOutputBytes?: number;
+  maxMemoryBytes?: number;
+}
+
+export interface WriteRules {
+  allow?: string[];
+  deny?: string[];
+}
+
+export interface BrainFsOptions {
+  workspaceId: string;
+  databaseUrl?: string;
+  dbAdapter?: BrainFsDbAdapter;
+  objectStore?: BrainFsObjectStore;
+  objectStoreDir?: string;
+  maxBytes?: number;
+  readRoots?: string[];
+  writeRules?: WriteRules;
+  projections?: ProjectionRegistration[];
+  shellLimits?: ShellLimits;
+  migrate?: boolean;
+  withSearch?: boolean;
+}
+
+export interface WorkspaceStat {
+  workspaceId: string;
+  maxBytes: number;
+  usedBytes: number;
+  headCommitId: number;
+  updatedAt: string;
+}
+
+export interface FileEntry {
+  workspaceId: string;
+  path: string;
+  sha256: string;
+  byteSize: number;
+  mode: number;
+  symlinkTarget: string | null;
+  commitId: number;
+  updatedAt: string;
+}
+
+export interface BlobInfo {
+  sha256: string;
+  byteSize: number;
+  inlineBytes: number;
+  storageKey: string | null;
+  refCount: number;
+}
+
+export interface CommitTurnOutcome {
+  commitId: number;
+  parentCommitId: number;
+  headCommitId: number;
+  usedBytes: number;
+  idempotent: boolean;
+}
+
+export interface PathClaim {
+  claimId: string;
+  workspaceId: string;
+  sessionId: string;
+  pattern: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface FileRevision {
+  commitId: number;
+  path: string;
+  previousPath: string | null;
+  op: string;
+  sha256: string | null;
+  byteSize: number;
+  mode: number;
+  message: string;
+  createdAt: string;
+}
+
+export interface SearchHit {
+  path: string;
+  chunkIndex: number;
+  sha256: string;
+  content: string;
+  score: number;
+  ftsRank: number | null;
+  vectorRank: number | null;
+}
+
+export interface GcResult {
+  deletedBlobs: string[];
+}
+
+export interface TurnWriteOptions {
+  mode?: number;
+  symlinkTarget?: string;
+  expectedHash?: string | null;
+}
+
+export class BrainFsSdkError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BrainFsSdkError";
+    this.code = code;
+  }
+}
+
+interface NativeTurnBinding {
+  readFile(path: string): Promise<Buffer>;
+  readLines(path: string, startLine: number, endLine: number): Promise<string>;
+  writeFile(
+    path: string,
+    content: Buffer,
+    mode: number | null | undefined,
+    symlinkTarget: string | null | undefined,
+    checkExpected: boolean,
+    expectedSha256: string | null | undefined,
+  ): Promise<void>;
+  editFile(path: string, oldText: string, newText: string): Promise<string>;
+  deleteFile(
+    path: string,
+    checkExpected: boolean,
+    expectedSha256: string | null | undefined,
+  ): Promise<void>;
+  renameFile(
+    fromPath: string,
+    toPath: string,
+    copySource: boolean,
+    checkExpected: boolean,
+    expectedTargetSha256: string | null | undefined,
+  ): Promise<void>;
+  listFiles(prefix?: string | null): Promise<string>;
+  checkpoint(force: boolean): Promise<string | null>;
+  commit(message: string): Promise<string>;
+}
+
+interface NativeFsBinding {
+  beginTurn(sessionId: string, turnId: string): NativeTurnBinding;
+  workspaceStat(): Promise<string>;
+  statFile(path: string): Promise<string | null>;
+  inspectBlob(sha256: string): Promise<string | null>;
+  readFile(path: string): Promise<Buffer>;
+  writeProjectionOrTurn(
+    sessionId: string,
+    turnId: string,
+    path: string,
+    content: Buffer,
+    mode: number | null | undefined,
+    symlinkTarget: string | null | undefined,
+    message: string,
+  ): Promise<string | null>;
+  listFiles(prefix?: string | null): Promise<string>;
+  claimPaths(sessionId: string, patterns: string[], ttlSecs: number): Promise<string>;
+  releaseClaim(claimId: string): Promise<boolean>;
+  gcBlobs(retainCommits: number): Promise<string>;
+  fileHistory(path: string, limit: number): Promise<string>;
+  restoreFile(sessionId: string, turnId: string, path: string, commitId: number): Promise<string>;
+  indexFile(path: string, embedding?: number[] | null): Promise<void>;
+  search(query: string, embedding: number[] | null | undefined, limit: number): Promise<string>;
+}
+
+interface NativeModule {
+  NativeBrainFs: {
+    open(
+      configJson: string,
+      objectStoreCb?: ((reqJson: string) => Promise<string>) | null,
+      projectionsJson?: string | null,
+      projectionCb?: ((reqJson: string) => Promise<string>) | null,
+    ): Promise<NativeFsBinding>;
+  };
+}
+
+let cachedNative: NativeModule | null = null;
+
+export function loadNativeModule(): NativeModule {
+  if (cachedNative) {
+    return cachedNative;
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const req = createRequire(import.meta.url);
+  const candidates = [
+    join(here, "..", "brainfs.node"),
+    join(here, "brainfs.node"),
+    join(here, "..", "..", "brainfs.node"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      cachedNative = req(candidate) as NativeModule;
+      return cachedNative;
+    }
+  }
+  throw new BrainFsSdkError(
+    "native_binary_missing",
+    `brainfs native addon not found near ${here}; run 'pnpm build'`,
+  );
+}
+
+export function unwrapNativeError(err: unknown): never {
+  if (err instanceof BrainFsSdkError) {
+    throw err;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const marker = "BRAINFS_ERR:";
+  const idx = msg.indexOf(marker);
+  if (idx >= 0) {
+    const jsonSlice = msg.slice(idx + marker.length);
+    try {
+      const parsed = JSON.parse(jsonSlice) as { code?: string; message?: string };
+      throw new BrainFsSdkError(parsed.code ?? "storage_error", parsed.message ?? msg);
+    } catch (inner) {
+      if (inner instanceof BrainFsSdkError) {
+        throw inner;
+      }
+    }
+  }
+  throw new BrainFsSdkError("storage_error", msg);
+}
+
+function toBuffer(val: Buffer | Uint8Array | string): Buffer {
+  if (Buffer.isBuffer(val)) {
+    return val;
+  }
+  if (typeof val === "string") {
+    return Buffer.from(val, "utf8");
+  }
+  return Buffer.from(val);
+}
+
+function normalizePrefixKey(prefix: string): string {
+  const trimmed = prefix.trim().replace(/^\/+|\/+$/g, "");
+  return `/${trimmed}`;
+}
+
+function createObjectStoreBridge(store: BrainFsObjectStore): (reqJson: string) => Promise<string> {
+  return async (reqJson: string): Promise<string> => {
+    try {
+      const req = JSON.parse(reqJson) as {
+        op: "put" | "get" | "delete";
+        key: string;
+        bytesB64?: string;
+      };
+      if (req.op === "put") {
+        const buf = Buffer.from(req.bytesB64 ?? "", "base64");
+        await store.put(req.key, buf);
+        return JSON.stringify({ ok: true, data: null });
+      }
+      if (req.op === "get") {
+        const res = await store.get(req.key);
+        if (res === null || res === undefined) {
+          return JSON.stringify({ ok: true, data: null });
+        }
+        return JSON.stringify({ ok: true, data: toBuffer(res).toString("base64") });
+      }
+      if (req.op === "delete") {
+        await store.delete(req.key);
+        return JSON.stringify({ ok: true, data: null });
+      }
+      return JSON.stringify({ ok: false, error: `unknown objectStore op` });
+    } catch (err) {
+      return JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+}
+
+function normalizeToolOutcome(raw: unknown): ProjectionInvokeResult {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    "status" in raw &&
+    ((raw as { status: unknown }).status === "json" ||
+      (raw as { status: unknown }).status === "text" ||
+      (raw as { status: unknown }).status === "error")
+  ) {
+    return raw as ProjectionInvokeResult;
+  }
+  if (typeof raw === "string") {
+    return { status: "text", output: raw };
+  }
+  return { status: "json", output: raw };
+}
+
+function createProjectionBridge(registrations: ProjectionRegistration[]): {
+  specsJson: string;
+  cb: (reqJson: string) => Promise<string>;
+} {
+  const byPrefix = new Map<string, ProjectionRegistration>();
+  const specs: Array<Record<string, unknown>> = [];
+
+  for (const reg of registrations) {
+    if (reg.kind === "map") {
+      continue;
+    }
+    const pfx = normalizePrefixKey(reg.prefix);
+    byPrefix.set(pfx, reg);
+    if (reg.kind === "tool") {
+      specs.push({
+        kind: "tool",
+        prefix: pfx,
+        writable: false,
+        description: reg.description,
+        inputSchema: reg.inputSchema,
+      });
+    } else {
+      specs.push({
+        kind: "provider",
+        prefix: pfx,
+        writable: reg.writable ?? Boolean(reg.write),
+      });
+    }
+  }
+
+  const cb = async (reqJson: string): Promise<string> => {
+    try {
+      const req = JSON.parse(reqJson) as {
+        op: "list" | "read" | "write" | "invoke";
+        prefix: string;
+        subPath?: string;
+        bytesB64?: string;
+        args?: Record<string, unknown>;
+      };
+      const target = byPrefix.get(normalizePrefixKey(req.prefix));
+      if (!target || target.kind === "map") {
+        return JSON.stringify({ ok: false, error: `projection '${req.prefix}' not registered` });
+      }
+      if (target.kind === "tool") {
+        if (req.op !== "invoke") {
+          return JSON.stringify({ ok: false, error: `unsupported op '${req.op}' on tool` });
+        }
+        const out = normalizeToolOutcome(await target.invoke(req.args ?? {}));
+        return JSON.stringify({ ok: true, data: out });
+      }
+
+      if (req.op === "list") {
+        const list = await target.list();
+        return JSON.stringify({ ok: true, data: list });
+      }
+      if (req.op === "read") {
+        const bytes = await target.read(req.subPath ?? "");
+        if (bytes === null || bytes === undefined) {
+          return JSON.stringify({ ok: true, data: null });
+        }
+        return JSON.stringify({ ok: true, data: toBuffer(bytes).toString("base64") });
+      }
+      if (req.op === "write") {
+        if (!target.write) {
+          return JSON.stringify({ ok: false, error: `projection '${req.prefix}' is read-only` });
+        }
+        const buf = Buffer.from(req.bytesB64 ?? "", "base64");
+        await target.write(req.subPath ?? "", buf);
+        return JSON.stringify({ ok: true, data: null });
+      }
+      if (req.op === "invoke") {
+        if (!target.invoke) {
+          return JSON.stringify({
+            ok: false,
+            error: `projection '${req.prefix}' is not executable`,
+          });
+        }
+        const out = await target.invoke(req.subPath ?? "", req.args ?? {});
+        return JSON.stringify({ ok: true, data: out });
+      }
+      return JSON.stringify({ ok: false, error: "unsupported projection op" });
+    } catch (err) {
+      return JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  return { specsJson: JSON.stringify(specs), cb };
+}
+
+export class BrainFsTurn {
+  readonly sessionId: string;
+  readonly turnId: string;
+  /** @internal */
+  readonly _native: NativeTurnBinding;
+  /** @internal */
+  readonly _fs: BrainFs;
+
+  /** @internal */
+  constructor(fs: BrainFs, sessionId: string, turnId: string, native: NativeTurnBinding) {
+    this._fs = fs;
+    this.sessionId = sessionId;
+    this.turnId = turnId;
+    this._native = native;
+  }
+
+  async readFile(path: string): Promise<Buffer> {
+    try {
+      return await this._native.readFile(path);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async readText(path: string): Promise<string> {
+    const buf = await this.readFile(path);
+    return buf.toString("utf8");
+  }
+
+  async readLines(path: string, startLine: number, endLine: number): Promise<string> {
+    try {
+      return await this._native.readLines(path, startLine, endLine);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async writeFile(
+    path: string,
+    content: Buffer | Uint8Array | string,
+    opts: TurnWriteOptions = {},
+  ): Promise<void> {
+    const hasExpected = Object.hasOwn(opts, "expectedHash");
+    try {
+      await this._native.writeFile(
+        path,
+        toBuffer(content),
+        opts.mode ?? null,
+        opts.symlinkTarget ?? null,
+        hasExpected,
+        opts.expectedHash ?? null,
+      );
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async writeSymlink(
+    path: string,
+    target: string,
+    opts: { expectedHash?: string | null } = {},
+  ): Promise<void> {
+    await this.writeFile(path, Buffer.from(target, "utf8"), {
+      mode: 0o120777,
+      symlinkTarget: target,
+      ...(Object.hasOwn(opts, "expectedHash") ? { expectedHash: opts.expectedHash } : {}),
+    });
+  }
+
+  async editFile(path: string, oldText: string, newText: string): Promise<string> {
+    try {
+      return await this._native.editFile(path, oldText, newText);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async deleteFile(path: string, opts: { expectedHash?: string | null } = {}): Promise<void> {
+    const hasExpected = Object.hasOwn(opts, "expectedHash");
+    try {
+      await this._native.deleteFile(path, hasExpected, opts.expectedHash ?? null);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async renameFile(
+    fromPath: string,
+    toPath: string,
+    opts: { copySource?: boolean; expectedTargetHash?: string | null } = {},
+  ): Promise<void> {
+    const hasExpected = Object.hasOwn(opts, "expectedTargetHash");
+    try {
+      await this._native.renameFile(
+        fromPath,
+        toPath,
+        Boolean(opts.copySource),
+        hasExpected,
+        opts.expectedTargetHash ?? null,
+      );
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async listFiles(prefix?: string): Promise<FileEntry[]> {
+    try {
+      const raw = await this._native.listFiles(prefix ?? null);
+      return JSON.parse(raw) as FileEntry[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async checkpoint(force = false): Promise<CommitTurnOutcome | null> {
+    try {
+      const raw = await this._native.checkpoint(force);
+      return raw ? (JSON.parse(raw) as CommitTurnOutcome) : null;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async commit(message = ""): Promise<CommitTurnOutcome> {
+    try {
+      const raw = await this._native.commit(message);
+      return JSON.parse(raw) as CommitTurnOutcome;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+}
+
+export class BrainFs {
+  readonly workspaceId: string;
+  readonly shellLimits?: ShellLimits;
+  /** @internal */
+  readonly _native: NativeFsBinding;
+
+  private constructor(workspaceId: string, native: NativeFsBinding, shellLimits?: ShellLimits) {
+    this.workspaceId = workspaceId;
+    this._native = native;
+    this.shellLimits = shellLimits;
+  }
+
+  static async open(options: BrainFsOptions): Promise<BrainFs> {
+    const nativeMod = loadNativeModule();
+    const databaseUrl = options.databaseUrl ?? options.dbAdapter?.connectionString;
+
+    const mapProjections: Array<{
+      prefix: string;
+      writable: boolean;
+      filesB64: Record<string, string>;
+    }> = [];
+    const callbackProjections: ProjectionRegistration[] = [];
+
+    for (const proj of options.projections ?? []) {
+      if (proj.kind === "map") {
+        const filesB64: Record<string, string> = {};
+        for (const [k, v] of Object.entries(proj.initialFiles ?? {})) {
+          filesB64[k] = toBuffer(v).toString("base64");
+        }
+        mapProjections.push({
+          prefix: proj.prefix,
+          writable: proj.writable ?? true,
+          filesB64,
+        });
+      } else {
+        callbackProjections.push(proj);
+      }
+    }
+
+    const configJson = JSON.stringify({
+      workspaceId: options.workspaceId,
+      databaseUrl,
+      objectStoreDir: options.objectStoreDir,
+      maxBytes: options.maxBytes,
+      readRoots: options.readRoots,
+      writeRules: options.writeRules,
+      migrate: Boolean(options.migrate),
+      withSearch: Boolean(options.withSearch),
+      mapProjections,
+    });
+
+    const objectStoreCb = options.objectStore ? createObjectStoreBridge(options.objectStore) : null;
+
+    const projBridge =
+      callbackProjections.length > 0 ? createProjectionBridge(callbackProjections) : null;
+
+    try {
+      const native = await nativeMod.NativeBrainFs.open(
+        configJson,
+        objectStoreCb,
+        projBridge?.specsJson ?? null,
+        projBridge?.cb ?? null,
+      );
+      return new BrainFs(options.workspaceId, native, options.shellLimits);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  beginTurn(meta: { sessionId: string; turnId: string }): BrainFsTurn {
+    const nativeTurn = this._native.beginTurn(meta.sessionId, meta.turnId);
+    return new BrainFsTurn(this, meta.sessionId, meta.turnId, nativeTurn);
+  }
+
+  async stat(): Promise<WorkspaceStat> {
+    try {
+      return JSON.parse(await this._native.workspaceStat()) as WorkspaceStat;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async statFile(path: string): Promise<FileEntry | null> {
+    try {
+      const raw = await this._native.statFile(path);
+      return raw ? (JSON.parse(raw) as FileEntry) : null;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async inspectBlob(sha256: string): Promise<BlobInfo | null> {
+    try {
+      const raw = await this._native.inspectBlob(sha256);
+      return raw ? (JSON.parse(raw) as BlobInfo) : null;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async readFile(path: string): Promise<Buffer> {
+    try {
+      return await this._native.readFile(path);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async readText(path: string): Promise<string> {
+    const buf = await this.readFile(path);
+    return buf.toString("utf8");
+  }
+
+  async writeFile(
+    path: string,
+    content: Buffer | Uint8Array | string,
+    opts: { sessionId?: string; turnId?: string; mode?: number; message?: string } = {},
+  ): Promise<CommitTurnOutcome | null> {
+    try {
+      const raw = await this._native.writeProjectionOrTurn(
+        opts.sessionId ?? "default",
+        opts.turnId ?? `write-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        path,
+        toBuffer(content),
+        opts.mode ?? null,
+        null,
+        opts.message ?? `write ${path}`,
+      );
+      return raw ? (JSON.parse(raw) as CommitTurnOutcome) : null;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async listFiles(prefix?: string): Promise<FileEntry[]> {
+    try {
+      return JSON.parse(await this._native.listFiles(prefix ?? null)) as FileEntry[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async claimPaths(sessionId: string, patterns: string[], ttlSecs: number): Promise<PathClaim[]> {
+    try {
+      return JSON.parse(await this._native.claimPaths(sessionId, patterns, ttlSecs)) as PathClaim[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async releaseClaim(claimId: string): Promise<boolean> {
+    try {
+      return await this._native.releaseClaim(claimId);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async gcBlobs(opts: { retainCommits?: number } = {}): Promise<GcResult> {
+    try {
+      return JSON.parse(await this._native.gcBlobs(opts.retainCommits ?? 0)) as GcResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async fileHistory(path: string, limit = 50): Promise<FileRevision[]> {
+    try {
+      return JSON.parse(await this._native.fileHistory(path, limit)) as FileRevision[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async restoreFile(
+    path: string,
+    commitId: number,
+    meta: { sessionId: string; turnId: string },
+  ): Promise<CommitTurnOutcome> {
+    try {
+      return JSON.parse(
+        await this._native.restoreFile(meta.sessionId, meta.turnId, path, commitId),
+      ) as CommitTurnOutcome;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async indexFile(path: string, opts: { embedding?: number[] } = {}): Promise<void> {
+    try {
+      await this._native.indexFile(path, opts.embedding ?? null);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async search(
+    query: string,
+    opts: { embedding?: number[]; limit?: number } = {},
+  ): Promise<SearchHit[]> {
+    try {
+      return JSON.parse(
+        await this._native.search(query, opts.embedding ?? null, opts.limit ?? 10),
+      ) as SearchHit[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+}

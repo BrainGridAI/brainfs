@@ -1,0 +1,257 @@
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::BrainFsError;
+
+pub const MODE_FILE_DEFAULT: i32 = 0o644;
+pub const MODE_FILE_EXEC: i32 = 0o755;
+pub const MODE_TOOL_EXEC: i32 = 0o555;
+pub const MODE_SYMLINK: i32 = 0o120777;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteRules {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccessPolicy {
+    read_roots: Vec<String>,
+    allow_set: Option<GlobSet>,
+    deny_set: Option<GlobSet>,
+    raw_write_rules: WriteRules,
+}
+
+impl AccessPolicy {
+    pub fn new(
+        read_roots: Option<Vec<String>>,
+        write_rules: Option<WriteRules>,
+    ) -> Result<Self, BrainFsError> {
+        let normalized_roots = match read_roots {
+            Some(roots) if !roots.is_empty() => {
+                let mut out = Vec::with_capacity(roots.len());
+                for root in roots {
+                    let rel = normalize_rel_path(&root, PathViolationContext::Read)?;
+                    out.push(to_abs_path(&rel));
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+
+        let raw_rules = write_rules.unwrap_or_default();
+        let allow_set = if raw_rules.allow.is_empty() {
+            None
+        } else {
+            Some(compile_glob_list(&raw_rules.allow)?)
+        };
+        let deny_set = if raw_rules.deny.is_empty() {
+            None
+        } else {
+            Some(compile_glob_list(&raw_rules.deny)?)
+        };
+
+        Ok(Self {
+            read_roots: normalized_roots,
+            allow_set,
+            deny_set,
+            raw_write_rules: raw_rules,
+        })
+    }
+
+    pub fn read_roots(&self) -> &[String] {
+        &self.read_roots
+    }
+
+    pub fn write_rules(&self) -> &WriteRules {
+        &self.raw_write_rules
+    }
+
+    pub fn check_read(&self, raw_path: &str) -> Result<String, BrainFsError> {
+        let rel = normalize_rel_path(raw_path, PathViolationContext::Read)?;
+        let abs = to_abs_path(&rel);
+        if !self.read_roots.is_empty() && !self.is_under_read_roots(&abs) {
+            return Err(BrainFsError::OutsideReadRoots { path: abs });
+        }
+        Ok(rel)
+    }
+
+    pub fn check_read_dir(&self, raw_prefix: &str) -> Result<String, BrainFsError> {
+        let rel = normalize_rel_path_allow_root(raw_prefix, PathViolationContext::Read)?;
+        if rel.is_empty() {
+            return Ok(rel);
+        }
+        let abs = to_abs_path(&rel);
+        if !self.read_roots.is_empty() && !self.is_under_or_ancestor_of_read_roots(&abs) {
+            return Err(BrainFsError::OutsideReadRoots { path: abs });
+        }
+        Ok(rel)
+    }
+
+    pub fn check_write(&self, raw_path: &str) -> Result<String, BrainFsError> {
+        let rel = normalize_rel_path(raw_path, PathViolationContext::Write)?;
+        let abs = to_abs_path(&rel);
+        if let Some(deny) = &self.deny_set
+            && deny.is_match(&abs)
+        {
+            return Err(BrainFsError::OutsideWriteRule { path: abs });
+        }
+        if let Some(allow) = &self.allow_set
+            && !allow.is_match(&abs)
+        {
+            return Err(BrainFsError::OutsideWriteRule { path: abs });
+        }
+        Ok(rel)
+    }
+
+    pub fn is_readable_abs(&self, abs_path: &str) -> bool {
+        self.read_roots.is_empty() || self.is_under_read_roots(abs_path)
+    }
+
+    fn is_under_read_roots(&self, abs_path: &str) -> bool {
+        self.read_roots.iter().any(|root| {
+            if root == "/" {
+                true
+            } else {
+                abs_path == root
+                    || abs_path
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+    }
+
+    fn is_under_or_ancestor_of_read_roots(&self, abs_path: &str) -> bool {
+        if self.is_under_read_roots(abs_path) {
+            return true;
+        }
+        self.read_roots.iter().any(|root| {
+            root.strip_prefix(abs_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathViolationContext {
+    Read,
+    Write,
+}
+
+pub fn normalize_rel_path(raw: &str, ctx: PathViolationContext) -> Result<String, BrainFsError> {
+    let rel = normalize_rel_path_allow_root(raw, ctx)?;
+    if rel.is_empty() {
+        return Err(BrainFsError::InvalidArgument(
+            "file path cannot be workspace root '/'".to_string(),
+        ));
+    }
+    Ok(rel)
+}
+
+pub fn normalize_rel_path_allow_root(
+    raw: &str,
+    ctx: PathViolationContext,
+) -> Result<String, BrainFsError> {
+    if raw.contains('\0') {
+        return Err(BrainFsError::InvalidArgument(
+            "path must not contain NUL bytes".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+        return Ok(String::new());
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(match ctx {
+                    PathViolationContext::Read => BrainFsError::OutsideReadRoots {
+                        path: raw.to_string(),
+                    },
+                    PathViolationContext::Write => BrainFsError::OutsideWriteRule {
+                        path: raw.to_string(),
+                    },
+                });
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+
+    Ok(stack.join("/"))
+}
+
+pub fn resolve_symlink_rel(
+    link_rel_path: &str,
+    symlink_target: &str,
+    ctx: PathViolationContext,
+) -> Result<String, BrainFsError> {
+    if symlink_target.starts_with('/') {
+        return normalize_rel_path(symlink_target, ctx);
+    }
+    let parent = match link_rel_path.rfind('/') {
+        Some(idx) => &link_rel_path[..idx],
+        None => "",
+    };
+    let joined = if parent.is_empty() {
+        symlink_target.to_string()
+    } else {
+        format!("{parent}/{symlink_target}")
+    };
+    normalize_rel_path(&joined, ctx)
+}
+
+pub fn to_abs_path(rel_path: &str) -> String {
+    if rel_path.is_empty() {
+        "/".to_string()
+    } else if rel_path.starts_with('/') {
+        rel_path.to_string()
+    } else {
+        format!("/{rel_path}")
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compile_glob_pattern(pattern: &str) -> Result<Glob, BrainFsError> {
+    let abs_pat = if pattern.starts_with('/') {
+        pattern.to_string()
+    } else {
+        format!("/{pattern}")
+    };
+    Glob::new(&abs_pat).map_err(|err| {
+        BrainFsError::InvalidArgument(format!("invalid glob pattern '{pattern}': {err}"))
+    })
+}
+
+fn compile_glob_list(patterns: &[String]) -> Result<GlobSet, BrainFsError> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let abs_pat = if pat.starts_with('/') {
+            pat.clone()
+        } else {
+            format!("/{pat}")
+        };
+        if let Some(base) = abs_pat.strip_suffix("/**") {
+            let base_pat = if base.is_empty() { "/" } else { base };
+            builder.add(compile_glob_pattern(base_pat)?);
+        }
+        builder.add(compile_glob_pattern(&abs_pat)?);
+    }
+    builder
+        .build()
+        .map_err(|err| BrainFsError::InvalidArgument(format!("failed building glob set: {err}")))
+}

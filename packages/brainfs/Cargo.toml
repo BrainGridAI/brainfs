@@ -1,0 +1,26 @@
+[package]
+name = "brainfs-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Node.js N-API bindings for BrainFS"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+brainfs-core = { path = "../../crates/brainfs-core" }
+chrono.workspace = true
+futures-util.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

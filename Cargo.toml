@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/brainfs-core",
+  "packages/brainfs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/BrainGridAI/brainfs"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+napi = { version = "2.16", default-features = false, features = ["napi9", "async", "tokio_rt", "serde-json"] }
+napi-build = "2.1"
+napi-derive = "2.16"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "signal"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+uuid = { version = "1.16", features = ["v4", "serde"] }
