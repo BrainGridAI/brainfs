@@ -73,7 +73,9 @@ Postgres (`pgvector` optional for hybrid RRF search).
 
 | Guard | What it refuses |
 |---|---|
-| no-test-retry | `retry` in `vitest.config.ts` (active now; `migration-timestamps`, `console-in-server`, and `skip-reasons` turn on when `migrations/`, `packages/brainfs/src/`, and `tests/` land) |
+| migration-timestamps | Non-`YYYYMMDDHHMMSS_<snake>.sql` files or `search_path = public` in `migrations/` |
+| console-in-server | `console.*` calls inside `packages/brainfs/src/` |
+| no-test-retry | `retry` in `vitest.config.ts` |
 
 ## Copy rules
 

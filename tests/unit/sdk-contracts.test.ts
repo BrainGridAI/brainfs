@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BrainFs, BrainFsSdkError, MountVfsProbe } from "brainfs";
 import { describe, expect, it } from "vitest";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 
 async function seedVirtualShellWorkspace() {
   const fs = await BrainFs.open({ workspaceId: "kernos" });
@@ -456,5 +461,15 @@ describe("BrainFS SDK and core unit contracts", () => {
         expect((err as BrainFsSdkError).code).toBe("E2BIG");
       }
     });
+  });
+
+  it("BFS-1 AC22: Package manifest and Cargo lockfile contain zero runtime npm dependencies and zero OpenSSL crates", () => {
+    const pkgRaw = readFileSync(resolve(REPO_ROOT, "packages/brainfs/package.json"), "utf8");
+    const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, string> };
+    expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
+
+    const cargoLock = readFileSync(resolve(REPO_ROOT, "Cargo.lock"), "utf8");
+    expect(cargoLock).not.toMatch(/name\s*=\s*"openssl-sys"/);
+    expect(cargoLock).not.toMatch(/name\s*=\s*"native-tls"/);
   });
 });

@@ -1,14 +1,637 @@
 # brainfs
 
-Postgres-backed, content-addressed POSIX virtual filesystem, pure-Rust virtual Bash, and FUSE3/NFSv3 mount for AI agents and cloud sandboxes.
+`brainfs` is a Postgres-backed, content-addressed virtual filesystem, pure-Rust virtual Bash shell, and real OS mount (`FUSE3` on Linux, loopback `NFSv3` on macOS, and unprivileged `sync --watch` fallback) for AI agents and cloud sandboxes.
 
-## Architecture
+One five-crate Rust workspace compiles into two deliverables:
 
-- **`crates/brainfs-core`**: Content-addressed VFS (`SHA-256` inline `<= 256 KiB` + object storage `> 256 KiB`), atomic per-turn Compare-And-Set commits, `.history/` time-travel across renames, path claims, hybrid RRF search, and `ProjectionProvider` hooks.
-- **`crates/brainfs-shell`**: Zero-JS-dependency virtual Bash powered by pure-Rust `bashkit` + `ripgrep` crates with fuel, loop, and memory caps.
-- **`crates/brainfs-gateway`**: Stateless HTTPS + SSE Mount Gateway with rolling short-lived token refresh.
-- **`crates/brainfs-mount` & `crates/brainfs-cli`**: Static `brainfs` binary supporting Linux FUSE3, macOS loopback NFSv3, `.git` working trees with local `mmap` cache and `.brainfsignore`, and unprivileged `brainfs sync --watch` fallback.
-- **`packages/brainfs`**: Zero-runtime-dependency `napi-rs` package (`brainfs`, `brainfs/ai`, `brainfs/gateway`).
+1. **`brainfs` on npm** (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`brainfs`), Vercel AI SDK tools (`brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`brainfs/gateway`).
+2. **`brainfs` CLI binary** (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
+
+---
+
+## Why brainfs exists
+
+Most AI applications split into two disconnected execution tiers. Fast chat and tool turns run inside serverless functions (Next.js, Vercel Functions, Cloudflare Workers) where booting a VM adds seconds of cold-start latency and per-minute compute cost. Heavy builds, `git` workflows, test suites, and native compilers run inside cloud sandboxes (Modal, Vercel Sandbox, E2B, Daytona, Fly Machines).
+
+Without a shared storage layer, teams end up zipping tarballs between Postgres and ephemeral VMs, losing file history on rename, clobbering concurrent agent edits, and injecting raw database or third-party API secrets into untrusted sandbox environments.
+
+`brainfs` solves that split in one Postgres schema:
+
+- Serverless turns read, edit, grep, and run virtual Bash pipelines (`rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`) in Rust memory with sub-millisecond startup, then commit the entire turn atomically via Compare-And-Set (`expected_sha256`).
+- When a task needs `git`, `cargo`, `pnpm`, or `pytest`, your host mints a short-lived workspace token and boots any cloud sandbox. Inside the sandbox, `brainfs mount /workspace` exposes those exact files over kernel FUSE3 (or `--auto` directory sync) and streams commits both ways over HTTPS + Server-Sent Events (`Last-Event-ID`).
+- Host-backed tools mounted under `/.tools/` execute on your host through `ProjectionProvider::invoke`, keeping `DATABASE_URL` and API keys out of sandbox memory and environment variables.
+
+---
+
+## Quickstart in 60 seconds
+
+### 1. Start Postgres and install `brainfs`
+
+```sh
+docker run -d --name brainfs-pg \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=brainfs \
+  -p 5432:5432 \
+  pgvector/pgvector:pg17
+
+pnpm add brainfs
+```
+
+### 2. Commit an atomic turn and run virtual Bash on the host
+
+```ts
+import { BrainFs } from "brainfs";
+
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: "postgresql://postgres:postgres@127.0.0.1:5432/brainfs",
+  maxBytes: 256 * 1024 * 1024, // 256 MiB workspace quota
+});
+
+await fs.migrate();
+
+const turn = fs.beginTurn({ sessionId: "chat-01", turnId: "turn-01" });
+await turn.writeFile(
+  "src/ledger.csv",
+  "account,amount_cents\noperating,125000\nreserve,480000\n",
+);
+
+// Runs inside pure-Rust virtual Bash against uncommitted turn state (no VM boot)
+const sum = await turn.exec("xan select amount_cents src/ledger.csv | awk 'NR>1 {s+=$1} END {print s}'");
+await turn.writeFile("reports/total.txt", `${sum.stdout.trim()}\n`);
+
+const commit = await turn.commit("seed ledger and compute total");
+// commit.commitId === 1
+```
+
+### 3. Mount the same workspace on macOS or inside a Linux sandbox
+
+Start the stateless Mount Gateway (standalone via `brainfs serve` or embedded in Next.js via `brainfs/gateway`), mint a scoped token, and mount:
+
+```sh
+export BRAINFS_GATEWAY_SECRET="replace-with-32-byte-hmac-secret"
+
+# Host: start gateway and mint a 15-minute rolling token for workspace "kernos"
+brainfs serve --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
+  --listen 127.0.0.1:8787 &
+
+eval "$(brainfs token mint \
+  --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
+  --workspace kernos \
+  --session dev-shell-1 \
+  --json | jq -r '"export BRAINFS_TOKEN=\(.accessToken)\nexport BRAINFS_REFRESH_TOKEN=\(.refreshToken)"')"
+
+# Sandbox or laptop: mount with zero database credentials
+export BRAINFS_GATEWAY_URL="http://127.0.0.1:8787"
+mkdir -p /tmp/kernos-ws
+brainfs mount --auto --daemon /tmp/kernos-ws
+
+cat /tmp/kernos-ws/reports/total.txt   # 605000
+cd /tmp/kernos-ws && git init && git add . && git commit -m "initial snapshot"
+brainfs flush /tmp/kernos-ws
+brainfs unmount /tmp/kernos-ws
+```
+
+---
+
+## Architecture at a glance
+
+```mermaid
+flowchart TB
+  subgraph App["Host application (Node / Next.js / Workers)"]
+    SDK["BrainFs + BrainFsTurn\n(N-API Rust core)"]
+    SHELL["VirtualShell\n(bashkit + rg + xan + sqlite3)"]
+    GW["Mount Gateway\n(brainfs/gateway or brainfs serve)"]
+  end
+
+  subgraph Storage["Tenant-isolated storage"]
+    PG[("PostgreSQL\ninline blobs <= 256 KiB\nCAS commits + claims + RRF search")]
+    S3[("S3 / R2 / GCS\nblobs > 256 KiB")]
+  end
+
+  subgraph Clients["Sandboxes and developer hosts"]
+    FUSE["Linux FUSE3\n(/dev/fuse direct or CLONE_NEWUSER)"]
+    NFS["macOS loopback NFSv3\n(userspace, no kext/sudo)"]
+    SYNC["brainfs sync --watch\n(unprivileged fallback)"]
+  end
+
+  SDK --- SHELL
+  SDK -->|"pg_advisory_xact_lock\napp_commit_fs_turn"| PG
+  SDK -->|"pending_until lease"| S3
+  GW -->|"workspace_id scoped"| PG
+  FUSE <-->|"HTTPS + SSE + rolling HMAC token"| GW
+  NFS <-->|"HTTPS + SSE + rolling HMAC token"| GW
+  SYNC <-->|"HTTPS + SSE + rolling HMAC token"| GW
+```
+
+Key design numbers enforced in code:
+
+- `256 KiB` (`262,144` bytes): inline blob cutoff (`K1`). Files at or below `256 KiB` sit in `fs_blobs.content` (`BYTEA`); larger files stream to `objectStore` under a `pending_until` lease and garbage-collect safely with `FOR UPDATE SKIP LOCKED`.
+- `3,000 ms`: minimum interval between mid-turn background checkpoints (`K2`) when saving long-running streaming edits.
+- `k = 60`: Reciprocal Rank Fusion constant (`K3`) combining Postgres full-text `tsvector` rank and `pgvector` HNSW cosine distance.
+- `64 KiB` (`65,536` bytes): extended attribute ceiling (`K4`) on `user.brainfs.*` (`sha256`, `commit_id`, `dirty`, `tier`, `claim`), returning `ERANGE` on short caller buffers and `E2BIG` above `65,536` bytes.
+- `100,000` loop iterations, `1,000,000` fuel steps, `16 MiB` output, and `64 MiB` RAM (`K5`): default virtual Bash execution limits per command, returning exit code `124` on violation without crashing the host process.
+
+Read [docs/architecture.md](docs/architecture.md#mount-vfs-cache-snapshot-and-budget-model) for the full table schema, singleflight `OnceCell` hydration, open-fd snapshot isolation, and digest-gated `mtime` rules.
+
+---
+
+## TypeScript SDK, AI tools, and Mount Gateway
+
+### Vercel AI SDK v6 and v7 (`brainfs/ai`)
+
+```ts
+import { generateText } from "ai";
+import { BrainFs } from "brainfs";
+import { createBrainFsTools } from "brainfs/ai";
+
+const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: process.env.DATABASE_URL });
+const turn = fs.beginTurn({
+  sessionId: "agent-run-9",
+  turnId: "step-1",
+  policy: {
+    readRoots: ["/"],
+    writeRules: [
+      { prefix: "/src", allow: true },
+      { prefix: "/src/generated", allow: false },
+    ],
+  },
+});
+
+const response = await generateText({
+  model: yourModel,
+  tools: createBrainFsTools({ fs, turn }),
+  prompt: "Search /src for hardcoded currency codes and extract them into /src/currencies.ts.",
+});
+
+await turn.commit("extract currency constants");
+```
+
+### Secret-zero projected tools (`ProjectionProvider::invoke`)
+
+Mount synthetic files or `0555` executables whose handlers run in your host process. Sandboxes and virtual Bash scripts can run `/.tools/lookup_invoice --id INV-9` or `/.tools/lookup_invoice --help` while Stripe or internal credentials remain exclusively on your server:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  projections: [
+    {
+      prefix: "/.tools",
+      list: () => [
+        {
+          subPath: "lookup_invoice",
+          byteSize: 0,
+          writable: false,
+          executable: true,
+          description: "Look up an invoice status from the billing host",
+          inputSchema: {
+            type: "object",
+            required: ["id"],
+            properties: { id: { type: "string" } },
+          },
+        },
+      ],
+      read: () => null,
+      invoke: async (_subPath, args) => {
+        const { id } = args as { id: string };
+        const invoice = await fetchInvoiceFromBillingApi(id, process.env.STRIPE_SECRET_KEY);
+        return { status: "json", output: { id, paid: invoice.paid } };
+      },
+    },
+  ],
+});
+```
+
+Full SDK signatures, `dbAdapter` pool sharing, claims, and Next.js gateway route handlers are documented in [docs/sdk.md](docs/sdk.md).
+
+---
+
+## Top five Postgres providers
+
+Every `brainfs` commit acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtext('brainfs'), hashtext(workspace_id))`) inside `app_commit_fs_turn`. Because `pg_advisory_xact_lock` releases automatically when the SQL transaction ends, atomic commits, reads, claims, and hybrid search work cleanly through transaction-mode connection poolers (PgBouncer, Supavisor, Neon PgBouncer, RDS Proxy).
+
+Session-scoped features have one distinction to plan around:
+
+- `LISTEN/NOTIFY` live push requires a direct or session-mode Postgres connection. When your gateway connects through a transaction pooler that blocks `LISTEN`, `brainfs-gateway` continues serving SSE streams seamlessly by polling `fs_commits` above `Last-Event-ID`.
+- Serverless hosts that already maintain a `pg.Pool` or Prisma client should pass `dbAdapter` so `brainfs` shares existing connections rather than opening a second pool per function instance.
+- Enable `pgvector` (`CREATE EXTENSION IF NOT EXISTS vector;`) to unlock hybrid `tsvector` + HNSW cosine search (`k = 60` RRF). Without `pgvector`, `brainfs migrate` still succeeds and `search` falls back to ranked full-text search.
+- Blobs larger than `256 KiB` require an `objectStore` adapter (`put`, `get`, `delete`) paired with your cloud's object bucket.
+
+### 1. Supabase
+
+Use the Supavisor transaction pooler URL (port `6543`) for Next.js/Vercel serverless `dbAdapter` calls, and pass the direct or session pooler URL (port `5432`) to long-lived `brainfs serve` instances so `LISTEN brainfs_commits` delivers sub-10ms SSE wakeups. Enable `vector` in `Database -> Extensions` or via SQL (`CREATE EXTENSION IF NOT EXISTS vector;`), and pair Supabase Storage S3 compatibility for blobs above `256 KiB`.
+
+```ts
+import { S3Client, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { BrainFs } from "brainfs";
+import { Pool } from "pg";
+
+// Port 6543 (Supavisor transaction mode): safe for pg_advisory_xact_lock
+const pool = new Pool({ connectionString: process.env.SUPABASE_POOLER_URL, max: 3 });
+
+const s3 = new S3Client({
+  region: process.env.SUPABASE_REGION,
+  endpoint: `https://${process.env.SUPABASE_PROJECT_REF}.supabase.co/storage/v1/s3`,
+  forcePathStyle: true,
+  credentials: {
+    accessKeyId: process.env.SUPABASE_S3_ACCESS_KEY_ID ?? "",
+    secretAccessKey: process.env.SUPABASE_S3_SECRET_ACCESS_KEY ?? "",
+  },
+});
+
+export const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  dbAdapter: {
+    async query(sql, paramsJson) {
+      const res = await pool.query(sql, JSON.parse(paramsJson) as unknown[]);
+      return JSON.stringify(res.rows);
+    },
+  },
+  objectStore: {
+    async put(key, bytes) {
+      await s3.send(new PutObjectCommand({ Bucket: "brainfs-blobs", Key: key, Body: bytes }));
+    },
+    async get(key) {
+      const out = await s3.send(new GetObjectCommand({ Bucket: "brainfs-blobs", Key: key }));
+      return Buffer.from(await out.Body!.transformToByteArray());
+    },
+    async delete(key) {
+      await s3.send(new DeleteObjectCommand({ Bucket: "brainfs-blobs", Key: key }));
+    },
+  },
+});
+```
+
+### 2. Neon
+
+Neon provides `-pooler` endpoints (PgBouncer transaction mode) and direct compute endpoints. Point serverless turns at `NEON_POOLER_DATABASE_URL` (`?sslmode=require`) and point long-running `brainfs serve` gateways at `NEON_DIRECT_DATABASE_URL` when you want `LISTEN/NOTIFY` push without polling; keep scale-to-zero awareness in mind if a persistent `LISTEN` socket holds the compute awake. `pgvector` ships pre-installed on every Neon project, and Cloudflare R2 pairs well for `> 256 KiB` blobs with zero egress fees to cloud sandboxes.
+
+```ts
+import { BrainFs } from "brainfs";
+
+export const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  // Pooled endpoint works out of the box with rustls TLS + pg_advisory_xact_lock
+  databaseUrl: process.env.NEON_POOLER_DATABASE_URL,
+  objectStore: {
+    async put(key, bytes) {
+      await r2Bucket.put(key, bytes);
+    },
+    async get(key) {
+      const obj = await r2Bucket.get(key);
+      if (!obj) throw new Error(`missing R2 blob ${key}`);
+      return Buffer.from(await obj.arrayBuffer());
+    },
+    async delete(key) {
+      await r2Bucket.delete(key);
+    },
+  },
+});
+```
+
+### 3. AWS Aurora and RDS for PostgreSQL
+
+On Aurora PostgreSQL (15.4+ / 16+ / 17+) and RDS for PostgreSQL, `pgvector` (`0.7+` with HNSW) is supported natively via `CREATE EXTENSION IF NOT EXISTS vector;`. When routing Lambda or ECS tasks through RDS Proxy, transaction-level `pg_advisory_xact_lock` works without pinning proxy connections, whereas `LISTEN/NOTIFY` is blocked by RDS Proxy; point `brainfs serve` at the Aurora writer endpoint if you want `NOTIFY` push, or leave it on RDS Proxy to use `fs_commits` `Last-Event-ID` catch-up. Pair with an S3 bucket in the same region for `> 256 KiB` blobs.
+
+```ts
+import { S3Client, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { BrainFs } from "brainfs";
+
+const s3 = new S3Client({ region: process.env.AWS_REGION ?? "us-east-1" });
+
+export const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  // Works with either RDS Proxy or the Aurora cluster writer endpoint over rustls
+  databaseUrl: process.env.AURORA_POSTGRES_URL,
+  objectStore: {
+    async put(key, bytes) {
+      await s3.send(new PutObjectCommand({ Bucket: process.env.BRAINFS_S3_BUCKET, Key: key, Body: bytes }));
+    },
+    async get(key) {
+      const out = await s3.send(new GetObjectCommand({ Bucket: process.env.BRAINFS_S3_BUCKET, Key: key }));
+      return Buffer.from(await out.Body!.transformToByteArray());
+    },
+    async delete(key) {
+      await s3.send(new DeleteObjectCommand({ Bucket: process.env.BRAINFS_S3_BUCKET, Key: key }));
+    },
+  },
+});
+```
+
+### 4. Google Cloud SQL and AlloyDB
+
+Cloud SQL for PostgreSQL and AlloyDB both include `vector` (`pgvector`) and support high-throughput advisory locking. When connecting via Cloud SQL Auth Proxy or AlloyDB Auth Proxy over a local Unix socket or loopback TCP (`127.0.0.1:5432`), both `pg_advisory_xact_lock` and `LISTEN/NOTIFY` work directly; if you enable AlloyDB's managed connection pooler in transaction mode, keep `brainfs serve` on the direct proxy port for `LISTEN`. Pair Google Cloud Storage (`@google-cloud/storage`) for blobs larger than `256 KiB`.
+
+```ts
+import { Storage } from "@google-cloud/storage";
+import { BrainFs } from "brainfs";
+
+const storage = new Storage();
+const bucket = storage.bucket(process.env.GCS_BRAINFS_BUCKET ?? "kernos-brainfs");
+
+export const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  // Loopback Cloud SQL / AlloyDB Auth Proxy connection
+  databaseUrl: "postgresql://app_user:secret@127.0.0.1:5432/brainfs",
+  objectStore: {
+    async put(key, bytes) {
+      await bucket.file(key).save(bytes, { resumable: false });
+    },
+    async get(key) {
+      const [bytes] = await bucket.file(key).download();
+      return bytes;
+    },
+    async delete(key) {
+      await bucket.file(key).delete({ ignoreNotFound: true });
+    },
+  },
+});
+```
+
+### 5. Railway and self-hosted PostgreSQL
+
+For Railway's `pgvector` template or self-hosted Docker/Kubernetes deployments, run `pgvector/pgvector:pg17` so both `app_commit_fs_turn` and HNSW vector indexing are available immediately. Direct TCP connections over Railway's private network (`.railway.internal`) support both `pg_advisory_xact_lock` and `LISTEN/NOTIFY` with zero proxy hops. Pair MinIO, Garage, or Railway's S3-compatible bucket (or `--object-dir` on persistent single-node disks) for `> 256 KiB` blobs.
+
+```sh
+# Self-hosted Docker Postgres 17 + pgvector + standalone gateway with local >256 KiB blob store
+docker run -d --name brainfs-db \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=brainfs \
+  -p 5432:5432 \
+  pgvector/pgvector:pg17
+
+brainfs migrate --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs"
+
+brainfs serve \
+  --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
+  --object-dir /var/lib/brainfs/objects \
+  --signing-secret "$BRAINFS_GATEWAY_SECRET" \
+  --listen 0.0.0.0:8787
+```
+
+---
+
+## Top five sandbox providers
+
+Cloud sandbox runtimes differ sharply in how their hypervisor or container sentry exposes `/dev/fuse` and `mount(2)`. `brainfs` handles all three Linux regimes from a single static `musl` binary with zero OS package installs (`apt`/`dnf` `fuse3` is never required):
+
+1. **Kernel FUSE3 (`brainfs mount --daemon /workspace`)**: when `geteuid() == 0` with `CAP_SYS_ADMIN` (Firecracker microVMs), `brainfs` opens `/dev/fuse` and invokes `mount(2)` directly.
+2. **Unprivileged namespace FUSE3 (`brainfs mount /workspace -- <cmd...>`)**: when `/dev/fuse` exists or user namespaces are enabled without init-namespace `CAP_SYS_ADMIN` (gVisor sandboxes), `brainfs` calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)`, maps your UID/GID, mounts FUSE3 for the child process tree, and flushes on exit.
+3. **Automatic watch-sync fallback (`brainfs mount --auto --daemon /workspace`)**: when a container drops `/dev/fuse` (`ENOENT`), blocks `mount(2)` across independent `exec` sessions (`EPERM`), or omits FUSE (`ENOSYS`), `--auto` transitions transparently to `brainfs sync --watch` (`notify` + CAS commits + SSE `Last-Event-ID`).
+
+### 1. Modal Sandboxes
+
+Modal Sandboxes run on gVisor (`4.19.0-gvisor`). In the initial namespace, `/dev/fuse` is present while `CAP_SYS_ADMIN` is dropped (`mount(2)` returns `EPERM`), and `unshare(CLONE_NEWUSER | CLONE_NEWNS)` is permitted per process tree. Use `brainfs mount /workspace -- <cmd>` when running a self-contained build inside one `sb.exec` call, or `brainfs mount --auto --daemon /workspace` when sharing `/workspace` across multiple sequential `sb.exec` calls.
+
+```ts
+import { mintGatewayToken } from "brainfs/gateway";
+import { ModalClient } from "modal";
+
+const token = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL!,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "modal-sb-1",
+});
+
+const modal = new ModalClient();
+const app = await modal.apps.fromName("kernos-workers", { createIfMissing: true });
+const image = modal.images.fromRegistry("debian:bookworm-slim");
+
+const sb = await modal.sandboxes.create(app, image, {
+  timeoutMs: 300_000,
+  env: {
+    BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+    BRAINFS_TOKEN: token.accessToken,
+    BRAINFS_REFRESH_TOKEN: token.refreshToken,
+  },
+});
+
+try {
+  await sb.filesystem.copyFromLocal("./brainfs-linux-x86_64-musl", "/usr/local/bin/brainfs");
+  await (await sb.exec(["chmod", "0755", "/usr/local/bin/brainfs"])).wait();
+
+  // Option A: Single-command unprivileged userns FUSE mount (CLONE_NEWUSER | CLONE_NEWNS)
+  const oneShot = await sb.exec([
+    "/usr/local/bin/brainfs",
+    "mount",
+    "/mnt/ws",
+    "--",
+    "sh",
+    "-lc",
+    "pytest /mnt/ws/tests && echo 'ok' > /mnt/ws/last-run.txt",
+  ]);
+  await oneShot.wait();
+
+  // Option B: Multi-exec persistent workspace (--auto selects sync --watch across execs)
+  await (await sb.exec(["/usr/local/bin/brainfs", "mount", "--auto", "--daemon", "/workspace"])).wait();
+  await (await sb.exec(["sh", "-lc", "echo 'step 2' >> /workspace/notes.md && brainfs flush /workspace"])).wait();
+} finally {
+  await sb.stop();
+}
+```
+
+### 2. Vercel Sandbox
+
+Vercel Sandbox boots dedicated Amazon Linux 2023 Firecracker microVMs (`Linux 6.18+`). Running `brainfs mount --daemon /workspace` with `sudo: true` opens `/dev/fuse` and mounts kernel FUSE3 directly via `mount(2)` in under 200ms with zero `dnf install` steps, while `SessionACL::All` mirrors non-root UID/GID permissions so subsequent unprivileged `sb.runCommand` calls can run `git`, `pnpm`, and compilers directly inside `/workspace`.
+
+```ts
+import { Sandbox } from "@vercel/sandbox";
+import { mintGatewayToken } from "brainfs/gateway";
+import { readFileSync } from "node:fs";
+
+const token = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL!,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "vercel-sb-1",
+});
+
+const sb = await Sandbox.create({
+  timeout: 300_000,
+  env: {
+    BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+    BRAINFS_TOKEN: token.accessToken,
+    BRAINFS_REFRESH_TOKEN: token.refreshToken,
+  },
+});
+
+try {
+  await sb.writeFiles([
+    { path: "/tmp/brainfs", content: readFileSync("./brainfs-linux-x86_64-musl"), mode: 0o755 },
+  ]);
+
+  // Mount real kernel FUSE3 on /workspace (zero package installs)
+  await sb.runCommand({
+    cmd: "sh",
+    args: ["-lc", "install -m 0755 /tmp/brainfs /usr/local/bin/brainfs && mkdir -p /workspace && brainfs mount --daemon /workspace"],
+    sudo: true,
+    env: {
+      BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+      BRAINFS_TOKEN: token.accessToken,
+      BRAINFS_REFRESH_TOKEN: token.refreshToken,
+    },
+  });
+
+  // Subsequent non-root commands use /workspace as a real POSIX + Git tree
+  await sb.runCommand({
+    cmd: "sh",
+    args: ["-lc", "cd /workspace && pnpm test && git status && brainfs flush /workspace"],
+  });
+} finally {
+  await sb.stop({ blocking: true });
+}
+```
+
+### 3. E2B
+
+E2B sandboxes run inside Firecracker microVMs with `/dev/fuse` enabled in the guest kernel and `sudo` available to the `user` account. Bake the static `brainfs` binary into your E2B template (or upload it once) and run `sudo -E brainfs mount --daemon /workspace` for kernel FUSE3; if an E2B sandbox is paused and resumed minutes or hours later, `brainfs` automatically rotates its expired `accessToken` via `BRAINFS_REFRESH_TOKEN` and replays missed commits over SSE `Last-Event-ID`.
+
+```ts
+import { Sandbox } from "@e2b/code-interpreter";
+import { mintGatewayToken } from "brainfs/gateway";
+
+const token = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL!,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "e2b-sb-1",
+});
+
+const sb = await Sandbox.create("base", {
+  envs: {
+    BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+    BRAINFS_TOKEN: token.accessToken,
+    BRAINFS_REFRESH_TOKEN: token.refreshToken,
+  },
+});
+
+try {
+  await sb.commands.run("sudo -E /usr/local/bin/brainfs mount --auto --daemon /workspace");
+  const out = await sb.commands.run("cd /workspace && python3 -m unittest && brainfs flush /workspace");
+  console.log(out.stdout);
+} finally {
+  await sb.kill();
+}
+```
+
+### 4. Daytona
+
+Daytona workspaces run either in Kata/Sysbox microVM-isolated containers or standard rootless Docker targets depending on runner configuration. Pass `--auto` (`brainfs mount --auto --daemon /workspace`) in Daytona startup hooks so runners that expose `/dev/fuse` get kernel FUSE3 automatically while restricted Docker runners fall back to `sync --watch` without changing your agent code.
+
+```ts
+import { Daytona } from "@daytonaio/sdk";
+import { mintGatewayToken } from "brainfs/gateway";
+
+const token = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL!,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "daytona-ws-1",
+});
+
+const daytona = new Daytona();
+const sandbox = await daytona.create({
+  envVars: {
+    BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+    BRAINFS_TOKEN: token.accessToken,
+    BRAINFS_REFRESH_TOKEN: token.refreshToken,
+  },
+});
+
+try {
+  await sandbox.process.executeCommand("brainfs mount --auto --daemon /workspace");
+  await sandbox.process.executeCommand("cd /workspace && cargo check && brainfs flush /workspace");
+} finally {
+  await daytona.delete(sandbox);
+}
+```
+
+### 5. Fly Machines and Sprites
+
+Fly Machines (and Fly Sprites ephemeral VMs) boot full Firecracker guest kernels as `root` (`uid == 0`) with `/dev/fuse` available out of the box and support fast stop/suspend states. Include the static `brainfs` binary in your Machine OCI image, pass `BRAINFS_GATEWAY_URL`, `BRAINFS_TOKEN`, and `BRAINFS_REFRESH_TOKEN` in the Machine `env` spec, and mount `/workspace` directly in your entrypoint before dropping privileges or launching the agent worker.
+
+```ts
+import { mintGatewayToken } from "brainfs/gateway";
+
+const token = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL!,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "fly-machine-1",
+});
+
+await fetch(`https://api.machines.dev/v1/apps/${process.env.FLY_APP_NAME}/machines`, {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${process.env.FLY_API_TOKEN}`,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    region: "iad",
+    config: {
+      image: "registry.fly.io/kernos-agent-runner:latest",
+      env: {
+        BRAINFS_GATEWAY_URL: "https://gateway.example.com/api/brainfs",
+        BRAINFS_TOKEN: token.accessToken,
+        BRAINFS_REFRESH_TOKEN: token.refreshToken,
+      },
+      init: {
+        cmd: [
+          "/bin/sh",
+          "-lc",
+          "brainfs mount --daemon /workspace && cd /workspace && node agent-worker.mjs && brainfs flush /workspace",
+        ],
+      },
+      auto_destroy: true,
+    },
+  }),
+});
+```
+
+---
+
+## Comparing agent filesystem options
+
+| Capability | `brainfs` | `turso/agentfs` | `vercel-labs/just-bash` + `bash-tool` | `everruns/bashkit` | `openai/mcpfs` | Native sandbox / S3 volumes (`s3fs`, Modal Volumes) |
+|---|---|---|---|---|---|---|
+| **Primary backing store** | Existing Postgres (`<= 256 KiB` inline + `> 256 KiB` S3/R2/GCS) | Per-agent SQLite / Turso DB file | Ephemeral JS memory or host disk snapshot | Pluggable Rust `FileSystem` trait (in-memory default) | Stateless remote MCP servers | Object bucket (`S3`) or single-provider proprietary volume |
+| **Multi-tenant isolation** | Row + advisory-lock scoped `workspace_id` + HMAC ACL tokens | Separate SQLite file / DB per workspace | Process-level JS object isolation | Caller-supplied Rust trait instance | Per-mount daemon instance | Bucket IAM prefixes or per-sandbox volume IDs |
+| **Atomic multi-file turn CAS** | Built-in (`app_commit_fs_turn`, `expected_sha256`, idempotency key) | SQLite transactions on single DB | None (immediate mutable writes) | None built-in | None (pass-through tool reads/calls) | Eventual consistency or manual `commit()` without file-level CAS |
+| **Rename-aware `.history/` & hybrid search** | Lineage-tracked `.history/` across `mv` + Postgres FTS & `pgvector` RRF | Raw SQLite tables / manual queries | None | None | None | None |
+| **Zero-VM virtual Bash for chat turns** | Built-in (`bashkit` + Rust `rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, K5 caps) | None (requires external shell/VM) | Pure TypeScript Bash interpreter (`just-bash`) | Pure Rust Bash interpreter (`bashkit`) | None (exposes FUSE/virtio-fs mount only) | None (requires booting a sandbox VM first) |
+| **Real OS POSIX mount + `.git` working tree** | Linux FUSE3, Linux `CLONE_NEWUSER`, macOS NFSv3, and `sync --watch` + `.brainfsignore` | Linux FUSE + macOS NFS over local SQLite | None (virtual TS API only) | None | Linux FUSE3 + `virtio-fs` (`fusermount3` + OpenSSL) | Provider-locked or slow on thousands of small `.git` / `node_modules` ops |
+| **Sandbox secret isolation** | Rolling gateway tokens + host-executed `ProjectionProvider::invoke` (`0555` `/.tools/*`) | Turso sync token inside VM if remote | Runs in-process with host JS | Custom Rust `Builtin` trait in-process | Host MCP daemon holds tool secrets over `virtio-fs` / FUSE | Sandbox holds bucket credentials or relies on provider-only mounts |
+
+### Architectural trade-offs in depth
+
+- **`turso/agentfs`**: stores each agent's filesystem and key-value audit trail inside a dedicated SQLite/libSQL database with Linux FUSE and macOS NFS support. That model fits local CLI agents or apps already standardized on Turso per-tenant databases. If your SaaS product already runs on Postgres (Supabase, Neon, RDS, Cloud SQL), introducing a second database engine for workspaces splits transactional backups, tenant provisioning, and `pgvector` search across two systems.
+- **`vercel-labs/just-bash` + `bash-tool`**: gives TypeScript AI SDK apps a fast in-memory Bash interpreter with zero native binaries. Because it lives purely in JS memory without a Postgres CAS schema or OS FUSE/NFS mount, handing the workspace off to a real cloud sandbox for `git`, `cargo`, or `pytest` requires custom file export/import glue and offers no cross-process conflict detection.
+- **`everruns/bashkit`**: provides the sandboxed pure-Rust Bash parser and interpreter that `brainfs-shell` embeds directly! On its own, `bashkit` is an interpreter library rather than a persistent database, Mount Gateway, or POSIX FUSE/NFS daemon; `brainfs` builds the Postgres storage engine, `ripgrep` crate integration, gateway protocol, and OS mounts around it.
+- **`openai/mcpfs`**: pioneered mounting MCP resources and tools into sandboxes over FUSE/`virtio-fs` with open-fd snapshot caching, semaphore budgets, and xattrs. `brainfs` adopts those VFS cache and budget mechanics (`D4`) while dropping OpenSSL for `rustls`, mounting `/dev/fuse` directly without `fusermount3`, adding `--auto` fallback for gVisor/unprivileged containers, and backing regular files with atomic Postgres turns so workspaces persist across VM lifecycles.
+- **Provider-native volumes and S3 FUSE (`s3fs`, Mountpoint for S3, Modal Volumes)**: excel at multi-gigabyte ML checkpoints and dataset streaming. They struggle as shared transactional agent workspaces because S3 lacks multi-file Compare-And-Set commits, rename lineage, and sub-10ms small-file metadata turns from serverless functions, while provider-proprietary volumes lock your workspace state to one sandbox vendor.
+
+---
+
+## When not to use brainfs
+
+Pick a simpler or more specialized tool when your workload matches one of these cases:
+
+1. **Multi-gigabyte media, video rendering, or ML weight streaming**: `brainfs` optimizes for source trees, documents, structured data, and build artifacts (`<= 256 KiB` inline in Postgres, larger blobs content-addressed in S3/R2/GCS). If sandboxes stream 50 GB Parquet shards or PyTorch checkpoints continuously, mount Mountpoint for S3 or a provider volume directly alongside `brainfs`.
+2. **Ephemeral one-shot browser or serverless prompt transforms**: if files never outlive a single HTTP request and never enter a cloud sandbox or multi-turn history, an in-memory `just-bash` or `bashkit` instance avoids database round trips entirely.
+3. **Single-user local desktop tools with no Postgres server**: if your app runs purely offline on a developer's laptop with no backend database, a local directory or SQLite-backed `turso/agentfs` file avoids running Postgres.
+4. **High-IOPS shared POSIX databases mounted inside the FUSE tree**: do not point a production Postgres or RocksDB data directory at `/workspace` over a remote HTTPS Mount Gateway; keep high-frequency local scratch databases or package caches in `.brainfsignore` so they run on native local disk.
+5. **Hosted Git Smart-HTTP remote servers (`git clone https://...`)**: `brainfs` supports real `.git` working trees (`git init`, `git status`, `git diff`, `git commit`) inside mounted sandboxes, whereas hosting a multi-tenant Git packfile server belongs to a dedicated Git server.
+
+---
+
+## Documentation
+
+- [Architecture and wire protocol](docs/architecture.md): crate layout, `app_commit_fs_turn` locking, blob GC, VFS snapshot/budget invariants, and gateway endpoints.
+- [TypeScript SDK guide](docs/sdk.md): `BrainFs`, `dbAdapter`, `objectStore`, path claims, `ProjectionProvider::invoke`, `brainfs/ai`, and `brainfs/gateway`.
+- [CLI reference](docs/cli.md): every `brainfs` subcommand, `--auto` and `-- <cmd>` mount modes, `.brainfsignore`, and `user.brainfs.*` extended attributes.
+- [Changelog](docs/changelog.md): release notes in customer language.
 
 ## License
 
