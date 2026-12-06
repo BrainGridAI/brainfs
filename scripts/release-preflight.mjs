@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 const gaps = [];
 const envPath = {
   ...process.env,
-  PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+  PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}`,
 };
 
 if (existsSync("Cargo.toml")) {
@@ -14,7 +14,7 @@ if (existsSync("Cargo.toml")) {
       execFileSync(bin, ["--version"], { stdio: "ignore", env: envPath });
     } catch {
       gaps.push(
-        `missing ${bin} on PATH (install via rustup: brew install rustup && rustup-init -y)`,
+        `missing ${bin} on PATH (install via rustup: brew install rustup && rustup install stable)`,
       );
     }
   }
@@ -22,8 +22,16 @@ if (existsSync("Cargo.toml")) {
 
 if (existsSync("tests/integration")) {
   const testEnv = existsSync(".env.test.local") ? readFileSync(".env.test.local", "utf8") : "";
-  if (!/^TEST_DATABASE_URL=.+/m.test(testEnv) && !process.env.TEST_DATABASE_URL) {
-    gaps.push(".env.test.local lacks TEST_DATABASE_URL (run: sh .kit/kit.sh setup)");
+  const hasExplicitDb =
+    /^TEST_DATABASE_URL=.+/m.test(testEnv) || Boolean(process.env.TEST_DATABASE_URL);
+  if (!hasExplicitDb) {
+    try {
+      execFileSync("docker", ["info"], { stdio: "ignore", env: envPath });
+    } catch {
+      gaps.push(
+        "no TEST_DATABASE_URL set and Docker daemon is not reachable for pgvector/pgvector:pg17 test container",
+      );
+    }
   }
 }
 

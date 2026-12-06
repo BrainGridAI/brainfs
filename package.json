@@ -6,15 +6,16 @@
   "license": "MIT",
   "scripts": {
     "dev": "node scripts/dev-gateway.mjs",
+    "build": "node scripts/rust-gate.mjs build",
     "validate": "sh .kit/kit.sh guards && biome check . && pnpm type-check && node scripts/rust-gate.mjs check",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
     "type-check": "tsc --noEmit",
-    "test": "vitest run && node scripts/rust-gate.mjs test",
-    "test:unit": "vitest run --project unit && node scripts/rust-gate.mjs unit",
-    "test:integration": "RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --project integration && node scripts/rust-gate.mjs integration",
-    "test:all": "RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run && node scripts/rust-gate.mjs test",
+    "test": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
+    "test:unit": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
+    "test:integration": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --project integration --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs integration",
+    "test:all": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs test",
     "verify": "pnpm validate && pnpm test:all",
     "preflight": "node scripts/release-preflight.mjs",
     "lint-staged": "lint-staged",
@@ -33,5 +34,5 @@
   "engines": {
     "node": ">=22"
   },
-  "packageManager": "pnpm@12.6.0+sha512.3ef68f951cb111ac204b4a5a16f0b2ddf0da56a96e0413e81d855d9f0b55ef926714709028e1cd00c405c2c5fb7b9e8ec4dc46777c805d0373c2f2ff00fd20ec"
+  "packageManager": "pnpm@12.6.0+sha512.3ef68f951cb111ac204b4a5c16f0b2ddf0da56a96e0413e81d855d9f0b55ef926714709028e1cd00c405c2c5fb7b9e8ec4dc46777c805d0373c2f2ff00fd20ec"
 }

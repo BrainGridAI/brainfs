@@ -715,6 +715,7 @@ create:
 ## Record
 
 - Agent: Claude Code. Session ID: grok-brainfs-v1-plan.
+- Build agent: Claude Code. Build session: grok-brainfs-v1-build.
 - Baseline: origin/dev @ 89afb2843b744688e3b3f9b8c53dfedb9f7565eb fetched 2026-12-06T05:44:49Z.
 - Proof: a test proves a scenario by its name (`BFS-1 AC3: Concurrent and retried turn commits obey Compare-And-Set and idempotency`), and an example of an outline by its number (`AC3.4`).
 - Inputs checked: empty and zero-byte files → AC1 · blobs > 256 KiB and workspace quota overflow on write and rename → AC1 · duplicate `(workspace_id, session_id, turn_id)` retries and concurrent stale `expected_hash` turns → AC3 · path traversal `..` and active vs expired path claims → AC4 · infinite shell loops and multi-megabyte stdout floods → AC6 · host tool credentials in env/files → AC9, AC10 · expired, tampered, revoked, and past-8h gateway tokens → AC12 · SSE disconnect and `Last-Event-ID` gap replay → AC14, AC20 · 16 concurrent opens, mid-read remote overwrite, and unchanged-digest resync → AC15 · missing `/dev/fuse` (`ENOENT`) and dropped `CAP_SYS_ADMIN` (`EPERM`) fallback → AC17 · live Firecracker kernel FUSE in Vercel Sandbox and live gVisor unshare FUSE + `--auto` sync in Modal Sandbox → AC25, AC26 · handle/RAM/fetch exhaustion (`EMFILE`, `ENOSPC`, `EAGAIN`) and oversized xattrs (`ERANGE`, `E2BIG`) → AC18, AC19 · cross-workspace (`rival` vs `kernos`) access across every table and stream → AC21 · top 5 Postgres guides, top 5 sandbox guides, deep competitor comparison, and link integrity in `README.md` → AC27.
