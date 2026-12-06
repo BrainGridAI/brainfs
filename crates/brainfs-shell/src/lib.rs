@@ -93,6 +93,7 @@ fn map_fs_err(err: BrainFsError) -> bashkit::Error {
 pub struct TurnFsBackend {
     turn: Arc<BrainFsTurn>,
     virtual_dirs: RwLock<BTreeSet<String>>,
+    cached_snapshot: tokio::sync::Mutex<Option<BTreeMap<String, Metadata>>>,
 }
 
 impl TurnFsBackend {
@@ -103,7 +104,13 @@ impl TurnFsBackend {
         Self {
             turn,
             virtual_dirs: RwLock::new(dirs),
+            cached_snapshot: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn invalidate_snapshot_cache(&self) {
+        let mut guard = self.cached_snapshot.lock().await;
+        *guard = None;
     }
 
     fn norm_abs(path: &Path) -> String {
@@ -137,11 +144,20 @@ impl TurnFsBackend {
     }
 
     async fn collect_tree_snapshot(&self) -> BashkitResult<BTreeMap<String, Metadata>> {
+        {
+            let guard = self.cached_snapshot.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone());
+            }
+        }
+
         let mut map = BTreeMap::new();
         {
             let guard = self.virtual_dirs.read().unwrap_or_else(|e| e.into_inner());
             for d in guard.iter() {
-                map.insert(d.clone(), Self::dir_meta());
+                if d == "/" || self.turn.handle().policy().check_read_dir(d).is_ok() {
+                    map.insert(d.clone(), Self::dir_meta());
+                }
             }
         }
 
@@ -158,6 +174,9 @@ impl TurnFsBackend {
             } else {
                 format!("/{}", pe.path)
             };
+            if !self.turn.handle().policy().is_readable_abs(&abs) {
+                continue;
+            }
             add_ancestor_dirs(&mut map, &abs);
             let mode = if pe.executable {
                 0o555
@@ -203,6 +222,8 @@ impl TurnFsBackend {
             );
         }
 
+        let mut guard = self.cached_snapshot.lock().await;
+        *guard = Some(map.clone());
         Ok(map)
     }
 }
@@ -224,6 +245,11 @@ fn add_ancestor_dirs(map: &mut BTreeMap<String, Metadata>, abs_file: &str) {
 impl FsBackend for TurnFsBackend {
     async fn read(&self, path: &Path) -> BashkitResult<Vec<u8>> {
         let abs = Self::norm_abs(path);
+        self.turn
+            .handle()
+            .policy()
+            .check_read(&abs)
+            .map_err(map_fs_err)?;
         if let Some((provider, sub)) = self.turn.handle().projections().resolve(&abs) {
             let entries = provider.list().await.map_err(map_fs_err)?;
             let matched = entries.iter().find(|e| e.path == abs && e.executable);
@@ -237,8 +263,15 @@ impl FsBackend for TurnFsBackend {
 
     async fn write(&self, path: &Path, content: &[u8]) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
+        self.turn
+            .handle()
+            .policy()
+            .check_write(&abs)
+            .map_err(map_fs_err)?;
         if let Some((provider, sub)) = self.turn.handle().projections().resolve(&abs) {
-            return provider.write(&sub, content).await.map_err(map_fs_err);
+            let res = provider.write(&sub, content).await.map_err(map_fs_err);
+            self.invalidate_snapshot_cache().await;
+            return res;
         }
         let existing_mode = self
             .turn
@@ -250,7 +283,8 @@ impl FsBackend for TurnFsBackend {
                 list.into_iter().find(|f| f.path == rel).map(|f| f.mode)
             });
         self.record_parent_dirs(&abs);
-        self.turn
+        let res = self
+            .turn
             .write_file(
                 &abs,
                 content.to_vec(),
@@ -261,7 +295,9 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err);
+        self.invalidate_snapshot_cache().await;
+        res
     }
 
     async fn append(&self, path: &Path, content: &[u8]) -> BashkitResult<()> {
@@ -272,24 +308,27 @@ impl FsBackend for TurnFsBackend {
 
     async fn mkdir(&self, path: &Path, recursive: bool) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
-        let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
-        if recursive {
-            let mut cur = PathBuf::from("/");
-            guard.insert("/".to_string());
-            for comp in Path::new(&abs).components().skip(1) {
-                cur = vfs_join(&cur, comp);
-                guard.insert(cur.to_string_lossy().into_owned());
+        {
+            let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
+            if recursive {
+                let mut cur = PathBuf::from("/");
+                guard.insert("/".to_string());
+                for comp in Path::new(&abs).components().skip(1) {
+                    cur = vfs_join(&cur, comp);
+                    guard.insert(cur.to_string_lossy().into_owned());
+                }
+            } else {
+                guard.insert(abs);
             }
-        } else {
-            guard.insert(abs);
         }
+        self.invalidate_snapshot_cache().await;
         Ok(())
     }
 
     async fn remove(&self, path: &Path, recursive: bool) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
         let rel = abs.trim_start_matches('/');
-        if recursive {
+        let res = if recursive {
             let files = self.turn.list_files(Some(rel)).await.map_err(map_fs_err)?;
             let prefix = format!("{rel}/");
             for f in files {
@@ -314,10 +353,13 @@ impl FsBackend for TurnFsBackend {
                 guard.remove(&abs)
             };
             if is_vdir {
+                self.invalidate_snapshot_cache().await;
                 return Ok(());
             }
             self.turn.delete_file(&abs, None).await.map_err(map_fs_err)
-        }
+        };
+        self.invalidate_snapshot_cache().await;
+        res
     }
 
     async fn stat(&self, path: &Path) -> BashkitResult<Metadata> {
@@ -383,27 +425,34 @@ impl FsBackend for TurnFsBackend {
         let from_abs = Self::norm_abs(from);
         let to_abs = Self::norm_abs(to);
         self.record_parent_dirs(&to_abs);
-        self.turn
+        let res = self
+            .turn
             .rename_file(&from_abs, &to_abs, false, None)
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err);
+        self.invalidate_snapshot_cache().await;
+        res
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> BashkitResult<()> {
         let from_abs = Self::norm_abs(from);
         let to_abs = Self::norm_abs(to);
         self.record_parent_dirs(&to_abs);
-        self.turn
+        let res = self
+            .turn
             .rename_file(&from_abs, &to_abs, true, None)
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err);
+        self.invalidate_snapshot_cache().await;
+        res
     }
 
     async fn symlink(&self, target: &Path, link: &Path) -> BashkitResult<()> {
         let link_abs = Self::norm_abs(link);
         let target_str = target.to_string_lossy().into_owned();
         self.record_parent_dirs(&link_abs);
-        self.turn
+        let res = self
+            .turn
             .write_file(
                 &link_abs,
                 target_str.clone().into_bytes(),
@@ -414,7 +463,9 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err);
+        self.invalidate_snapshot_cache().await;
+        res
     }
 
     async fn read_link(&self, path: &Path) -> BashkitResult<PathBuf> {
@@ -433,8 +484,16 @@ impl FsBackend for TurnFsBackend {
 
     async fn chmod(&self, path: &Path, mode: u32) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
+        let rel = abs.trim_start_matches('/');
+        let files = self.turn.list_files(Some(rel)).await.map_err(map_fs_err)?;
+        if let Some(entry) = files.into_iter().find(|f| f.path == rel)
+            && entry.symlink_target.is_some()
+        {
+            return Ok(());
+        }
         let bytes = self.turn.read_file(&abs).await.map_err(map_fs_err)?;
-        self.turn
+        let res = self
+            .turn
             .write_file(
                 &abs,
                 bytes,
@@ -445,7 +504,9 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err);
+        self.invalidate_snapshot_cache().await;
+        res
     }
 }
 
@@ -697,5 +758,90 @@ mod tests {
             parsed["received"],
             json!({"query": "streaming", "limit": 1})
         );
+
+        // Passing --query="--help" must NOT be hijacked by --help check ([LOW #6])
+        let run_help_val = shell.exec("/.tools/search_docs --query '--help'").await;
+        assert_eq!(run_help_val.exit_code, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn projected_mounts_respect_read_roots_and_write_rules() {
+        use brainfs_core::projection::{InMemoryMapProjection, ProjectionProvider};
+        use brainfs_core::vfs::WriteRules;
+        use std::collections::BTreeMap;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let mut init_map = BTreeMap::new();
+        init_map.insert("secrets.txt".to_string(), b"SUPER_SECRET_PROJ_KEY".to_vec());
+        let mem = Arc::new(InMemoryMapProjection::new("/memory", true, init_map));
+
+        let tool = ExecutableToolProjection::new(
+            "/.tools/deploy",
+            "Trigger deploy",
+            json!({ "type": "object", "properties": {} }),
+            Arc::new(move |_args| {
+                let c = Arc::clone(&calls_cb);
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(ProjectionInvokeOutcome::Text("deployed\n".to_string()))
+                })
+            }),
+        );
+
+        let handle = BrainFsHandle::builder("kernos")
+            .read_roots(vec!["/src".to_string()])
+            .write_rules(WriteRules {
+                allow: vec!["/src/**".to_string()],
+                deny: Vec::new(),
+            })
+            .projection(mem.clone())
+            .projection(Arc::new(tool))
+            .build()
+            .await
+            .unwrap();
+
+        let turn = Arc::new(handle.begin_turn("s-restricted", "t-restricted"));
+        turn.write_file(
+            "/src/index.ts",
+            b"export const ok = 1;\n".to_vec(),
+            brainfs_core::turn::WriteFileOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let shell = VirtualShell::new(Arc::clone(&turn), ShellLimits::default());
+
+        // Allowed path works
+        let ok_cat = shell.exec("cat /src/index.ts").await;
+        assert_eq!(ok_cat.exit_code, 0);
+        assert!(ok_cat.stdout.contains("ok = 1"));
+
+        // Projected read outside read_roots is denied ([HIGH #5])
+        let bad_cat = shell.exec("cat /memory/secrets.txt").await;
+        assert_ne!(bad_cat.exit_code, 0);
+        assert!(!bad_cat.stdout.contains("SUPER_SECRET_PROJ_KEY"));
+
+        // Projected directory listing outside read_roots is hidden/denied ([HIGH #5])
+        let root_ls = shell.exec("ls /").await;
+        assert!(!root_ls.stdout.contains("memory"));
+        assert!(!root_ls.stdout.contains(".tools"));
+
+        // Projected write outside write_rules is denied ([HIGH #5])
+        let bad_write = shell.exec("echo 'pwned' > /memory/secrets.txt").await;
+        assert_ne!(bad_write.exit_code, 0);
+        assert_eq!(
+            mem.read("secrets.txt").await.unwrap().unwrap(),
+            b"SUPER_SECRET_PROJ_KEY"
+        );
+
+        // Projected tool outside read_roots is hidden (127), and direct builtin invoke is denied with 126 ([HIGH #5])
+        let bad_invoke = shell.exec("/.tools/deploy").await;
+        assert_eq!(bad_invoke.exit_code, 127);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let direct_invoke = shell.exec("__brainfs_invoke /.tools/deploy").await;
+        assert_eq!(direct_invoke.exit_code, 126);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

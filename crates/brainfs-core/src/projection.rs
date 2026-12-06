@@ -318,7 +318,7 @@ pub fn parse_tool_invocation_args(
     stdin: &str,
     schema: Option<&Value>,
 ) -> Result<Option<Value>, BrainFsError> {
-    if argv.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if argv.len() == 1 && (argv[0] == "--help" || argv[0] == "-h") {
         return Ok(None);
     }
 

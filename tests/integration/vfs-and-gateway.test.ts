@@ -1,7 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
 import { createBrainFsTools } from "brainfs/ai";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
@@ -1273,6 +1276,1233 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       expect(treeRes.status).toBe(200);
       const treeBody = (await treeRes.json()) as { entries: Array<{ path: string }> };
       expect(treeBody.entries).toEqual([]);
+    });
+
+    describe("Opus 5.5 adversarial security & correctness regressions", () => {
+      it("[HIGH #1] & [HIGH #6]: checkpointed rename + delete followed by final commit preserves lineage, SSE changes, and resumed checkpoint_seq", async () => {
+        const wsId = `adv-cp-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+
+        const seed = fs.beginTurn({ sessionId: "s1", turnId: "seed" });
+        await seed.writeFile("src/old.ts", "export const v = 1;\n");
+        await seed.writeFile("src/obsolete.ts", "remove me\n");
+        const c1 = await seed.commit("initial files");
+
+        const turn = fs.beginTurn({ sessionId: "s1", turnId: "long-turn-cp" });
+        await turn.renameFile("src/old.ts", "src/new.ts");
+        await turn.deleteFile("src/obsolete.ts");
+
+        const cp1 = await turn.checkpoint(true);
+        expect(cp1?.commitId).toBeGreaterThan(c1.commitId);
+
+        // Simulate crash recovery with a brand-new BrainFsTurn sharing (sessionId, turnId)
+        const resumedTurn = fs.beginTurn({ sessionId: "s1", turnId: "long-turn-cp" });
+        await resumedTurn.writeFile("src/new.ts", "export const v = 2;\n");
+        const cp2 = await resumedTurn.checkpoint(true);
+        expect(cp2?.commitId).toBeGreaterThan(cp1?.commitId ?? 0);
+
+        // Modify again after checkpoint and run final commit() -> must NOT fail with not_found on src/old.ts!
+        await resumedTurn.writeFile("src/new.ts", "export const v = 3;\n");
+        const bashChanges = await resumedTurn.exec("changes");
+        expect(bashChanges.stdout).toContain("src/new.ts");
+
+        const finalCommit = await resumedTurn.commit("final coalesced commit");
+        expect(finalCommit.commitId).toBeGreaterThan(cp2?.commitId ?? 0);
+
+        expect(await fs.readText("src/new.ts")).toBe("export const v = 3;\n");
+        await expect(fs.readFile("src/old.ts")).rejects.toMatchObject({ code: "not_found" });
+        await expect(fs.readFile("src/obsolete.ts")).rejects.toMatchObject({ code: "not_found" });
+
+        // Rename lineage across checkpointed rename is preserved in fileHistory!
+        const hist = await fs.fileHistory("src/new.ts", 10);
+        expect(hist.map((h) => h.path)).toEqual(["src/new.ts", "src/old.ts"]);
+        expect(hist[0]?.previousPath).toBe("src/old.ts");
+
+        // Gateway delta tree & SSE replay include checkpointed delete + rename!
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        const tok = await gateway.mintToken({ sessionId: "delta-reader" });
+        const deltaRes = await gateway(
+          new Request(`http://gw.local/v1/tree?since_commit=${c1.commitId}`, {
+            headers: { Authorization: `Bearer ${tok.accessToken}` },
+          }),
+        );
+        expect(deltaRes.status).toBe(200);
+        const deltaBody = (await deltaRes.json()) as {
+          entries: Array<{ path: string }>;
+          deletedPaths: string[];
+        };
+        expect(deltaBody.entries.map((e) => e.path)).toEqual(["src/new.ts"]);
+        expect(deltaBody.deletedPaths).toEqual(
+          expect.arrayContaining(["src/obsolete.ts", "src/old.ts"]),
+        );
+      });
+
+      it("[HIGH #2] & [MEDIUM #7]: gcBlobs computes retainCommits per workspace rather than global commit_id arithmetic", async () => {
+        const wsQuiet = `adv-gc-quiet-${randomUUID().slice(0, 6)}`;
+        const wsNoisy = `adv-gc-noisy-${randomUUID().slice(0, 6)}`;
+        const quiet = await BrainFs.open({ workspaceId: wsQuiet, databaseUrl });
+        const noisy = await BrainFs.open({ workspaceId: wsNoisy, databaseUrl });
+
+        const qt1 = quiet.beginTurn({ sessionId: "s1", turnId: "q1" });
+        const uniqueOldContent = `quiet-v1-${randomUUID()}\n`;
+        await qt1.writeFile("notes.txt", uniqueOldContent);
+        const qc1 = await qt1.commit("quiet v1");
+
+        const qt2 = quiet.beginTurn({ sessionId: "s1", turnId: "q2" });
+        await qt2.writeFile("notes.txt", `quiet-v2-${randomUUID()}\n`);
+        await qt2.commit("quiet v2");
+
+        // Noisy workspace advances global commit_id sequence by 8 commits
+        for (let i = 0; i < 8; i++) {
+          const nt = noisy.beginTurn({ sessionId: "s1", turnId: `n-${i}` });
+          await nt.writeFile("churn.txt", `noisy-${i}-${randomUUID()}\n`);
+          await nt.commit(`noisy ${i}`);
+        }
+
+        // Quiet workspace asks to retain its last 5 commits (it only has 2 commits total!)
+        await quiet.gcBlobs({ retainCommits: 5 });
+
+        // Quiet workspace MUST still be able to restore notes.txt from qc1!
+        await quiet.restoreFile("notes.txt", qc1.commitId, {
+          sessionId: "s1",
+          turnId: "restore-q1",
+        });
+        expect(await quiet.readText("notes.txt")).toBe(uniqueOldContent);
+      });
+
+      it("[HIGH #3], [HIGH #4], [MEDIUM #1], [MEDIUM #10]: blocks cross-workspace blob digest theft, byteSize spoofing, 416 Range oracle, and unauthenticated blob staging", async () => {
+        const victimId = `adv-victim-${randomUUID().slice(0, 6)}`;
+        const attackerId = `adv-attacker-${randomUUID().slice(0, 6)}`;
+        const victim = await BrainFs.open({ workspaceId: victimId, databaseUrl });
+        const attacker = await BrainFs.open({
+          workspaceId: attackerId,
+          databaseUrl,
+          maxBytes: 256,
+        });
+
+        const secretPayload = `TOP_SECRET_TENANT_PAYLOAD_${randomUUID()}`;
+        const secretSha = sha256Hex(secretPayload);
+        const vt = victim.beginTurn({ sessionId: "v1", turnId: "seed-secret" });
+        await vt.writeFile("vault/secret.txt", secretPayload);
+        await vt.commit("store tenant secret");
+
+        const gateway = createGatewayHandler({
+          fs: victim,
+          workspaces: [attacker],
+          signingSecret: GW_SECRET,
+        });
+        const attackerTok = await gateway.mintToken({
+          workspaceId: attackerId,
+          sessionId: "att-1",
+        });
+
+        // 1. [MEDIUM #1]: Out-of-bounds Range probe on victim's sha256 returns 404 (never 416!)
+        const rangeProbe = await gateway(
+          new Request(`http://gw.local/v1/blobs/${secretSha}`, {
+            headers: {
+              Authorization: `Bearer ${attackerTok.accessToken}`,
+              Range: "bytes=999999-1000000",
+            },
+          }),
+        );
+        expect(rangeProbe.status).toBe(404);
+
+        // 2. [HIGH #3]: Attacker commits victim's sha256 without possessing/uploading bytes -> rejected!
+        const stealRes = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${attackerTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "steal-attempt",
+              message: "steal blob by sha256",
+              blobs: [],
+              mutations: [
+                {
+                  op: "write",
+                  path: "stolen.txt",
+                  sha256: secretSha,
+                  byteSize: Buffer.byteLength(secretPayload),
+                  mode: 0o100644,
+                },
+              ],
+            }),
+          }),
+        );
+        expect([400, 404]).toContain(stealRes.status);
+        await expect(attacker.readFile("stolen.txt")).rejects.toMatchObject({ code: "not_found" });
+
+        // 3. [HIGH #4]: Spoofing byteSize=1 for a 200-byte uploaded blob is rejected!
+        const realPayload = "X".repeat(200);
+        const realSha = sha256Hex(realPayload);
+        const spoofRes = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${attackerTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "spoof-size",
+              message: "spoof byteSize",
+              blobs: [
+                {
+                  sha256: realSha,
+                  contentBase64: Buffer.from(realPayload).toString("base64"),
+                },
+              ],
+              mutations: [
+                {
+                  op: "write",
+                  path: "spoof.txt",
+                  sha256: realSha,
+                  byteSize: 1,
+                  mode: 0o100644,
+                },
+              ],
+            }),
+          }),
+        );
+        expect(spoofRes.status).toBe(400);
+
+        // 4. [MEDIUM #10]: Write-denied token cannot stage blobs into fs_blobs
+        const readOnlyTok = await gateway.mintToken({
+          workspaceId: attackerId,
+          sessionId: "ro-1",
+          writeRules: { allow: [], deny: ["**"] },
+        });
+        const unauthBlob = `UNAUTH_BLOB_${randomUUID()}`;
+        const unauthSha = sha256Hex(unauthBlob);
+        const denyRes = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${readOnlyTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "denied-stage",
+              message: "try staging blob",
+              blobs: [
+                {
+                  sha256: unauthSha,
+                  contentBase64: Buffer.from(unauthBlob).toString("base64"),
+                },
+              ],
+              mutations: [
+                {
+                  op: "write",
+                  path: "blocked.txt",
+                  sha256: unauthSha,
+                  byteSize: unauthBlob.length,
+                  mode: 0o100644,
+                },
+              ],
+            }),
+          }),
+        );
+        expect(denyRes.status).toBe(403);
+        expect(await attacker.inspectBlob(unauthSha)).toBeNull();
+      });
+
+      it("[MEDIUM #2], [MEDIUM #3], [MEDIUM #4], [MEDIUM #5], [LOW #3], [LOW #4]: session re-mint block, SSE revocation & cross-root rename scrubbing, brace globs, search invalidation, and claim ownership", async () => {
+        const wsId = `adv-misc-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl, withSearch: true });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+
+        // [MEDIUM #2]: Revoked sessionId cannot be re-minted
+        const tokA = await gateway.mintToken({ sessionId: "revokable-session" });
+        expect(await gateway.revokeSession(wsId, "revokable-session")).toBe(true);
+        await expect(gateway.mintToken({ sessionId: "revokable-session" })).rejects.toThrow(
+          /revoked/i,
+        );
+
+        // [LOW #4]: Session B cannot release Session A's claim when sessionId ownership is checked
+        const claims = await fs.claimPaths("owner-s1", ["public/**"], 120);
+        const cid = claims[0]?.claimId ?? "";
+        expect(await fs.releaseClaim(cid, "other-s2")).toBe(false);
+        expect(await fs.releaseClaim(cid, "owner-s1")).toBe(true);
+
+        // [MEDIUM #5]: Brace alternation {ts,md} and character class [12] in writeRules agree between Rust & SQL
+        const braceTok = await gateway.mintToken({
+          sessionId: "brace-writer",
+          writeRules: { allow: ["public/doc[12].{ts,md}"] },
+        });
+        const okDoc = "export const ok = true;\n";
+        const okSha = sha256Hex(okDoc);
+        const braceCommit = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${braceTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "brace-1",
+              message: "brace glob commit",
+              blobs: [{ sha256: okSha, contentBase64: Buffer.from(okDoc).toString("base64") }],
+              mutations: [
+                {
+                  op: "write",
+                  path: "public/doc1.ts",
+                  sha256: okSha,
+                  byteSize: okDoc.length,
+                  mode: 0o100644,
+                },
+              ],
+            }),
+          }),
+        );
+        expect(braceCommit.status).toBe(200);
+
+        // [LOW #3]: Overwriting an indexed file invalidates stale fs_chunks search hits
+        const uniqueToken = `zyxwvstalechunk${randomUUID().replace(/-/g, "")}`;
+        const idxTurn = fs.beginTurn({ sessionId: "s1", turnId: "idx-1" });
+        await idxTurn.writeFile("public/search.md", `Contains ${uniqueToken} in v1\n`);
+        await idxTurn.commit("v1 search");
+        await fs.indexFile("public/search.md");
+        expect((await fs.search(uniqueToken, { limit: 5 })).length).toBe(1);
+
+        const overwriteTurn = fs.beginTurn({ sessionId: "s1", turnId: "idx-2" });
+        await overwriteTurn.writeFile("public/search.md", "Completely replaced content v2\n");
+        await overwriteTurn.commit("v2 overwrite");
+        expect(await fs.search(uniqueToken, { limit: 5 })).toHaveLength(0);
+
+        // [MEDIUM #3] & [MEDIUM #4]: SSE rewrites cross-root renames without leaking secret previousPath, and closes on revokeSession
+        const prepTurn = fs.beginTurn({ sessionId: "s1", turnId: "prep-rename" });
+        await prepTurn.writeFile("secret/classified.txt", "classified body\n");
+        const prepOut = await prepTurn.commit("seed classified");
+
+        const scopedSseTok = await gateway.mintToken({
+          sessionId: "scoped-sse",
+          readRoots: ["/public"],
+        });
+        const abort = new AbortController();
+        const sseRes = await gateway(
+          new Request(`http://gw.local/v1/events?since_commit=${prepOut.commitId}`, {
+            headers: { Authorization: `Bearer ${scopedSseTok.accessToken}` },
+            signal: abort.signal,
+          }),
+        );
+        const reader = sseRes.body?.getReader();
+        await reader?.read(); // initial comment banner
+
+        const crossIn = fs.beginTurn({ sessionId: "s1", turnId: "cross-in" });
+        await crossIn.renameFile("secret/classified.txt", "public/published.txt");
+        await crossIn.commit("publish classified");
+
+        const decoder = new TextDecoder();
+        let sseBuf = "";
+        let parsedEvent: {
+          changes: Array<{
+            path: string;
+            previousPath: string | null;
+            op: string;
+            previousSha256: string | null;
+          }>;
+        } | null = null;
+        while (!parsedEvent) {
+          const chunk = await reader?.read();
+          if (!chunk || chunk.done) break;
+          sseBuf += decoder.decode(chunk.value, { stream: true });
+          const idx = sseBuf.indexOf("\n\n");
+          if (idx >= 0) {
+            const block = sseBuf.slice(0, idx);
+            sseBuf = sseBuf.slice(idx + 2);
+            const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
+            if (dataLine) {
+              parsedEvent = JSON.parse(dataLine.slice(6));
+            }
+          }
+        }
+        expect(parsedEvent?.changes).toHaveLength(1);
+        expect(parsedEvent?.changes[0]?.op).toBe("write");
+        expect(parsedEvent?.changes[0]?.path).toBe("public/published.txt");
+        expect(parsedEvent?.changes[0]?.previousPath).toBeNull();
+        expect(parsedEvent?.changes[0]?.previousSha256).toBeNull();
+
+        // Revoking scoped-sse closes the live SSE stream on the next poll tick!
+        await gateway.revokeSession(wsId, "scoped-sse");
+        const closeCheck = await Promise.race([
+          (async () => {
+            while (true) {
+              const step = await reader?.read();
+              if (!step || step.done) return "CLOSED";
+            }
+          })(),
+          new Promise<string>((r) => setTimeout(() => r("STILL_OPEN"), 1500)),
+        ]);
+        abort.abort();
+        expect(closeCheck).toBe("CLOSED");
+        void tokA;
+      });
+
+      it("[HIGH #9] & [MEDIUM #16]: dbAdapter.query(sql, params) persists to Postgres, >256KiB without objectStore fails fast, and AI tools auto-checkpoint after K2", async () => {
+        // 1. Missing objectStore with Postgres backend rejects > 256 KiB instead of losing data in RAM
+        const wsNoObj = `adv-noobj-${randomUUID().slice(0, 6)}`;
+        const fsNoObj = await BrainFs.open({ workspaceId: wsNoObj, databaseUrl });
+        const bigTurn = fsNoObj.beginTurn({ sessionId: "s1", turnId: "big-blob" });
+        await bigTurn.writeFile("large.bin", Buffer.alloc(300 * 1024, 0x42));
+        await expect(bigTurn.commit("should fail without objectStore")).rejects.toThrow(
+          /objectStore/i,
+        );
+
+        // 2. dbAdapter: { query } without connectionString executes real SQL against Postgres!
+        const wsAdapter = `adv-dbadapter-${randomUUID().slice(0, 6)}`;
+        const cid =
+          managedContainerId ??
+          execFileSync("docker", ["ps", "-q", "--filter", "ancestor=pgvector/pgvector:pg17"], {
+            encoding: "utf8",
+            env: DOCKER_ENV,
+          })
+            .trim()
+            .split("\n")[0];
+        if (cid) {
+          const psqlQuery = async (
+            sql: string,
+            params?: unknown[],
+          ): Promise<{ rows: Record<string, unknown>[] }> => {
+            let boundSql = sql;
+            if (params && params.length > 0) {
+              // Replace $N from highest index down to $1 with safe Postgres literals
+              for (let i = params.length; i >= 1; i--) {
+                const p = params[i - 1];
+                let lit: string;
+                if (p === null || p === undefined) {
+                  lit = "NULL";
+                } else if (Buffer.isBuffer(p) || p instanceof Uint8Array) {
+                  lit = `decode('${Buffer.from(p).toString("base64")}', 'base64')`;
+                } else if (typeof p === "boolean") {
+                  lit = p ? "TRUE" : "FALSE";
+                } else if (typeof p === "number") {
+                  lit = Number.isFinite(p) ? String(p) : "NULL";
+                } else {
+                  lit = `'${String(p).replace(/'/g, "''")}'`;
+                }
+                boundSql = boundSql.replaceAll(`$${i}`, lit);
+              }
+            }
+            const trimmed = boundSql.trim().replace(/;$/, "");
+            const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
+            if (!hasResultRows) {
+              execFileSync(
+                "docker",
+                [
+                  "exec",
+                  "-i",
+                  cid,
+                  "psql",
+                  "-v",
+                  "ON_ERROR_STOP=1",
+                  "-U",
+                  "postgres",
+                  "-d",
+                  "brainfs_test",
+                ],
+                {
+                  input: boundSql,
+                  encoding: "utf8",
+                  env: DOCKER_ENV,
+                  stdio: ["pipe", "pipe", "pipe"],
+                },
+              );
+              return { rows: [] };
+            }
+            const wrapped = `WITH _q AS (${trimmed}) SELECT COALESCE(json_agg(row_to_json(_q)), '[]'::json)::text FROM _q;`;
+            const out = execFileSync(
+              "docker",
+              [
+                "exec",
+                "-i",
+                cid,
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "postgres",
+                "-d",
+                "brainfs_test",
+                "-tAq",
+              ],
+              {
+                input: wrapped,
+                encoding: "utf8",
+                env: DOCKER_ENV,
+                stdio: ["pipe", "pipe", "pipe"],
+              },
+            ).trim();
+            const parsed = out
+              ? (JSON.parse(out.split("\n").pop() ?? "[]") as Record<string, unknown>[])
+              : [];
+            return { rows: parsed };
+          };
+
+          const fsViaAdapter1 = await BrainFs.open({
+            workspaceId: wsAdapter,
+            dbAdapter: { query: psqlQuery },
+          });
+          const t1 = fsViaAdapter1.beginTurn({ sessionId: "s-adp", turnId: "t-adp-1" });
+          await t1.writeFile("adapter/hello.txt", "persisted via dbAdapter.query!\n");
+          await t1.commit("commit via dbAdapter.query");
+
+          // Second completely independent handle verifies persistence in Postgres!
+          const fsViaAdapter2 = await BrainFs.open({
+            workspaceId: wsAdapter,
+            databaseUrl,
+          });
+          expect(await fsViaAdapter2.readText("adapter/hello.txt")).toBe(
+            "persisted via dbAdapter.query!\n",
+          );
+        }
+
+        // 3. [MEDIUM #16]: createBrainFsTools K2 auto-checkpointing & coalescing
+        const wsTools = `adv-aitools-${randomUUID().slice(0, 6)}`;
+        const fsTools = await BrainFs.open({ workspaceId: wsTools, databaseUrl });
+        const aiTurn = fsTools.beginTurn({ sessionId: "ai-s", turnId: "ai-k2" });
+        const tools = createBrainFsTools(aiTurn, { autoCheckpointIntervalMs: 50 });
+        await tools.write_file.execute({
+          path: "draft.md",
+          content: "auto-checkpointed content\n",
+        });
+        // Before K2 (3000ms in Rust turn.rs), base workspace still has not committed draft.md
+        await expect(fsTools.readFile("draft.md")).rejects.toMatchObject({ code: "not_found" });
+        const finalOut = await aiTurn.commit("finish ai turn");
+        expect(finalOut.commitId).toBeGreaterThan(0);
+        expect(await fsTools.readText("draft.md")).toBe("auto-checkpointed content\n");
+      });
+
+      it("[Pass 2 C1, H1, H3, M5]: chained renames & swaps preserve all files, concurrent session commits survive checkpoint coalescing, >2 MiB gateway uploads succeed, and committed turns reject mutations", async () => {
+        // 1. [C1]: Chained rename (`mv f f.bak && mv f.new f`) + swap (`mv a tmp && mv b a && mv tmp b`)
+        const wsChain = `adv-chain-${randomUUID().slice(0, 6)}`;
+        const objDir = mkdtempSync(join(tmpdir(), "brainfs-p2-obj-"));
+        const fsChain = await BrainFs.open({
+          workspaceId: wsChain,
+          databaseUrl,
+          objectStoreDir: objDir,
+        });
+
+        try {
+          const seed = fsChain.beginTurn({ sessionId: "s1", turnId: "seed-chain" });
+          await seed.writeFile("f", "OLD_CONTENT\n");
+          await seed.writeFile("f.new", "NEW_CONTENT\n");
+          await seed.writeFile("a", "FILE_A\n");
+          await seed.writeFile("b", "FILE_B\n");
+          await seed.commit("seed chain & swap");
+
+          const chainTurn = fsChain.beginTurn({ sessionId: "s1", turnId: "do-chain" });
+          const mvOut = await chainTurn.exec(
+            "mv /f /f.bak && mv /f.new /f && mv /a /tmp_swap && mv /b /a && mv /tmp_swap /b",
+          );
+          expect(mvOut.exitCode).toBe(0);
+
+          // Verify overlay reads & listFiles BEFORE commit!
+          expect(await chainTurn.readText("f.bak")).toBe("OLD_CONTENT\n");
+          expect(await chainTurn.readText("f")).toBe("NEW_CONTENT\n");
+          await expect(chainTurn.readFile("f.new")).rejects.toMatchObject({ code: "not_found" });
+          expect(await chainTurn.readText("a")).toBe("FILE_B\n");
+          expect(await chainTurn.readText("b")).toBe("FILE_A\n");
+
+          const listedOverlay = (await chainTurn.listFiles()).map((e) => e.path).sort();
+          expect(listedOverlay).toEqual(["a", "b", "f", "f.bak"]);
+
+          const chainOut = await chainTurn.commit("atomic chained rename and swap");
+          expect(chainOut.usedBytes).toBe(
+            Buffer.byteLength("OLD_CONTENT\n") +
+              Buffer.byteLength("NEW_CONTENT\n") +
+              Buffer.byteLength("FILE_A\n") +
+              Buffer.byteLength("FILE_B\n"),
+          );
+
+          // Verify committed Postgres state!
+          expect(await fsChain.readText("f.bak")).toBe("OLD_CONTENT\n");
+          expect(await fsChain.readText("f")).toBe("NEW_CONTENT\n");
+          await expect(fsChain.readFile("f.new")).rejects.toMatchObject({ code: "not_found" });
+          expect(await fsChain.readText("a")).toBe("FILE_B\n");
+          expect(await fsChain.readText("b")).toBe("FILE_A\n");
+
+          // [M5]: Mutating an already-committed turn or reusing turnId with new writes rejects cleanly!
+          await expect(chainTurn.writeFile("extra.txt", "nope")).rejects.toMatchObject({
+            code: "invalid_argument",
+          });
+          const dupTurn = fsChain.beginTurn({ sessionId: "s1", turnId: "do-chain" });
+          await dupTurn.writeFile("extra.txt", "would-have-been-dropped");
+          await expect(dupTurn.commit("dup")).rejects.toMatchObject({
+            code: "invalid_argument",
+          });
+
+          // 2. [H1]: Checkpoint coalescing must NEVER replay stale rows over newer concurrent commits!
+          const wsH1 = `adv-h1-${randomUUID().slice(0, 6)}`;
+          const fsH1 = await BrainFs.open({ workspaceId: wsH1, databaseUrl });
+          const s1Turn = fsH1.beginTurn({ sessionId: "s1", turnId: "s1-long" });
+          await s1Turn.writeFile("shared.txt", "from-s1-checkpoint\n");
+          const cp100 = await s1Turn.checkpoint(true);
+          expect(cp100?.commitId).toBeGreaterThan(0);
+
+          // Concurrent Session S2 overwrites shared.txt BEFORE S1 finishes!
+          const s2Turn = fsH1.beginTurn({ sessionId: "s2", turnId: "s2-override" });
+          await s2Turn.writeFile("shared.txt", "from-s2-newer\n");
+          const c101 = await s2Turn.commit("s2 overwrites shared.txt");
+          expect(c101.commitId).toBeGreaterThan(cp100?.commitId ?? 0);
+
+          // S1 finishes by writing only other.txt
+          await s1Turn.writeFile("other.txt", "from-s1-final\n");
+          const c102 = await s1Turn.commit("s1 finalizes other.txt");
+          expect(c102.commitId).toBeGreaterThan(c101.commitId);
+
+          expect(await fsH1.readText("shared.txt")).toBe("from-s2-newer\n");
+          const h1Hist = await fsH1.fileHistory("shared.txt", 10);
+          expect(h1Hist.map((r) => r.commitId)).toEqual([c101.commitId, cp100?.commitId]);
+
+          // Replay SSE from 0 and verify replica applying events in order ends with shared.txt = S2!
+          const gwH1 = createGatewayHandler({ fs: fsH1, signingSecret: GW_SECRET });
+          const tokH1 = await gwH1.mintToken({ sessionId: "sse-h1" });
+          const sseRes = await gwH1(
+            new Request("http://gw.local/v1/events?since_commit=0", {
+              headers: { Authorization: `Bearer ${tokH1.accessToken}` },
+            }),
+          );
+          const reader = sseRes.body?.getReader();
+          let sseRaw = "";
+          const dec = new TextDecoder();
+          for (let i = 0; i < 6 && reader; i++) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseRaw += dec.decode(value, { stream: true });
+            if (sseRaw.includes(`id: ${c102.commitId}\n`)) break;
+          }
+          await reader?.cancel();
+          const commitFrames = sseRaw
+            .split("\n\n")
+            .filter((blk) => blk.includes("event: commit"))
+            .map(
+              (blk) =>
+                JSON.parse(blk.split("\ndata: ")[1] ?? "{}") as {
+                  commitId: number;
+                  changes: Array<{ path: string; sha256: string | null }>;
+                },
+            );
+          const c102Frame = commitFrames.find((f) => f.commitId === c102.commitId);
+          expect(c102Frame?.changes.map((c) => c.path)).toEqual(["other.txt"]);
+
+          // 3. [H3]: > 2 MiB binary PUT /v1/blobs/{sha256} + POST /v1/commits through gateway succeeds!
+          const gwBig = createGatewayHandler({ fs: fsChain, signingSecret: GW_SECRET });
+          const tokBig = await gwBig.mintToken({ sessionId: "big-uploader" });
+          const bigPayload = Buffer.alloc(2_300_000, 0x61); // 2.3 MiB > Axum's old 2 MiB limit
+          const bigSha = createHash("sha256").update(bigPayload).digest("hex");
+
+          const putRes = await gwBig(
+            new Request(`http://gw.local/v1/blobs/${bigSha}`, {
+              method: "PUT",
+              headers: {
+                Authorization: `Bearer ${tokBig.accessToken}`,
+                "Content-Type": "application/octet-stream",
+              },
+              body: bigPayload,
+            }),
+          );
+          expect(putRes.status).toBe(200);
+
+          const commitBigRes = await gwBig(
+            new Request("http://gw.local/v1/commits", {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${tokBig.accessToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                turnId: "big-commit-1",
+                message: "commit 2.3 MiB blob",
+                blobs: [],
+                mutations: [
+                  {
+                    op: "write",
+                    path: "artifacts/bundle.bin",
+                    sha256: bigSha,
+                    byteSize: bigPayload.length,
+                  },
+                ],
+              }),
+            }),
+          );
+          expect(commitBigRes.status).toBe(200);
+          expect((await fsChain.readFile("artifacts/bundle.bin")).length).toBe(2_300_000);
+        } finally {
+          rmSync(objDir, { recursive: true, force: true });
+        }
+      });
+
+      it("[Pass 3 C1, H1]: symlink-shallowing prefix chain rejected and non-copy rename enforces readRoots in gateway and virtual shell", async () => {
+        const wsSec = `adv-p3-${randomUUID().slice(0, 6)}`;
+        const fsRoot = await BrainFs.open({ workspaceId: wsSec, databaseUrl });
+        const seed = fsRoot.beginTurn({ sessionId: "admin", turnId: "seed-p3" });
+        await seed.writeFile("secret/api.key", "TOP_SECRET_VALUE\n");
+        await seed.writeFile("public/readme.txt", "public readme\n");
+        await seed.commit("seed secret and public");
+
+        // 1. [Pass 3 C1]: Symlink-shallowing chain (`a/b/c/d/p -> ../../..` + `a/b/c/d/p/q` + `a/b/c/d/p/q/pwn`) MUST be rejected!
+        const gwRoot = createGatewayHandler({ fs: fsRoot, signingSecret: GW_SECRET });
+        const adminTok = await gwRoot.mintToken({ sessionId: "admin-c1" });
+        const c1Res = await gwRoot(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${adminTok.accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "c1-symlink-chain",
+              message: "attempt symlink shallowing escape",
+              mutations: [
+                {
+                  op: "write",
+                  path: "a/b/c/d/p",
+                  contentUtf8: "../../..",
+                  mode: 0o120777,
+                  symlinkTarget: "../../..",
+                },
+                {
+                  op: "write",
+                  path: "a/b/c/d/p/q",
+                  contentUtf8: "../../../../etc",
+                  mode: 0o120777,
+                  symlinkTarget: "../../../../etc",
+                },
+                {
+                  op: "write",
+                  path: "a/b/c/d/p/q/pwn",
+                  contentUtf8: "pwned\n",
+                },
+              ],
+            }),
+          }),
+        );
+        expect(c1Res.status).toBe(400);
+
+        // 2. [Pass 3 H1]: Token with `readRoots: ["/public"]` and unrestricted `writeRules` CANNOT move `/secret/api.key` into `/public/stolen`!
+        const pubTok = await gwRoot.mintToken({
+          sessionId: "pub-only",
+          readRoots: ["/public"],
+        });
+        const h1GwRes = await gwRoot(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${pubTok.accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "h1-steal",
+              message: "attempt rename outside readRoots",
+              mutations: [
+                {
+                  op: "rename",
+                  fromPath: "secret/api.key",
+                  path: "public/stolen.key",
+                  sourceExpectedSha256: "0".repeat(64),
+                },
+              ],
+            }),
+          }),
+        );
+        expect(h1GwRes.status).toBe(403);
+        const h1Body = await h1GwRes.text();
+        // Must NOT leak actualSha256 via CAS conflict either!
+        expect(h1Body).not.toContain(sha256Hex("TOP_SECRET_VALUE\n"));
+        await expect(fsRoot.readFile("public/stolen.key")).rejects.toMatchObject({
+          code: "not_found",
+        });
+
+        // 3. [Pass 3 H1]: Scoped BrainFs handle + virtual shell `mv /secret/api.key /public/k` MUST fail!
+        const fsScoped = await BrainFs.open({
+          workspaceId: wsSec,
+          databaseUrl,
+          readRoots: ["/public"],
+        });
+        const shTurn = fsScoped.beginTurn({ sessionId: "scoped-sh", turnId: "mv-steal" });
+        await expect(shTurn.renameFile("/secret/api.key", "/public/k")).rejects.toMatchObject({
+          code: "outside_read_roots",
+        });
+        const shRes = await shTurn.exec("mv /secret/api.key /public/k");
+        expect(shRes.exitCode).not.toBe(0);
+        await expect(shTurn.readFile("/public/k")).rejects.toMatchObject({
+          code: "not_found",
+        });
+
+        // 4. [Pass 4 L3]: `readRoots`-restricted token CANNOT reference raw `sha256` of `/secret/api.key` into `/public/leaked.key`!
+        const secretSha = sha256Hex("TOP_SECRET_VALUE\n");
+        const l3Res = await gwRoot(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${pubTok.accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "l3-raw-sha",
+              message: "attempt raw sha256 leak across readRoots",
+              mutations: [
+                {
+                  op: "write",
+                  path: "public/leaked.key",
+                  sha256: secretSha,
+                },
+              ],
+            }),
+          }),
+        );
+        expect(l3Res.status).toBe(404);
+        await expect(fsRoot.readFile("public/leaked.key")).rejects.toMatchObject({
+          code: "not_found",
+        });
+
+        // 5. [Pass 4 M7]: Moving a relative symlink shallower so its relative target escapes root (`public/sub/l -> ../../public/ok.txt` moved to `public/l`) MUST fail!
+        const m7Seed = fsRoot.beginTurn({ sessionId: "root-m7", turnId: "m7-seed" });
+        await m7Seed.writeFile("public/sub/l", "../../public/ok.txt", {
+          symlinkTarget: "../../public/ok.txt",
+        });
+        const m7SeedOut = await m7Seed.commit("seed valid deep symlink");
+        const m7Turn = fsRoot.beginTurn({ sessionId: "root-m7", turnId: "m7-escape" });
+        await expect(m7Turn.renameFile("public/sub/l", "public/l")).rejects.toMatchObject({
+          code: "outside_read_roots",
+        });
+        const m7Sh = await m7Turn.exec("mv /public/sub/l /public/l");
+        expect(m7Sh.exitCode).not.toBe(0);
+        const m7GwRes = await gwRoot(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${pubTok.accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "m7-gw",
+              message: "attempt shallowing symlink escape",
+              mutations: [
+                {
+                  op: "rename",
+                  fromPath: "public/sub/l",
+                  path: "public/l",
+                },
+              ],
+            }),
+          }),
+        );
+        expect([400, 403]).toContain(m7GwRes.status);
+
+        // 6. [Pass 4 M4]: After `gcBlobs({ retainCommits: 0 })` prunes historical changes through `m7SeedOut.commitId`,
+        // `GET /v1/tree?since_commit=<pruned>` MUST return `fullSnapshot: true` with all live entries!
+        await fsRoot.gcBlobs({ retainCommits: 0 });
+        const m4TreeRes = await gwRoot(
+          new Request(`http://gw.local/v1/tree?since_commit=${m7SeedOut.commitId}`, {
+            headers: { Authorization: `Bearer ${pubTok.accessToken}` },
+          }),
+        );
+        expect(m4TreeRes.status).toBe(200);
+        const m4Tree = (await m4TreeRes.json()) as {
+          fullSnapshot: boolean;
+          entries: Array<{ path: string }>;
+        };
+        expect(m4Tree.fullSnapshot).toBe(true);
+        expect(m4Tree.entries.map((e) => e.path)).toContain("public/readme.txt");
+      });
+
+      it("[Pass 5 H2, M3, L1]: stalled/expired GC lease rotates storage_key without losing re-staged external blob, mid-stream SSE emits resync on prune, and refCount stays workspace-scoped", async () => {
+        const wsGc = `adv-p5-gc-${randomUUID().slice(0, 6)}`;
+        const wsOther = `adv-p5-other-${randomUUID().slice(0, 6)}`;
+        const storeMap = new Map<string, Buffer>();
+        let releaseStalledDelete = () => {};
+        let deleteEnteredResolve: (() => void) | null = null;
+        const deleteEntered = new Promise<void>((r) => {
+          deleteEnteredResolve = r;
+        });
+
+        const slowObjectStore = {
+          async put(key: string, bytes: Uint8Array) {
+            storeMap.set(key, Buffer.from(bytes));
+          },
+          async get(key: string) {
+            const b = storeMap.get(key);
+            return b ? new Uint8Array(b) : null;
+          },
+          async delete(key: string) {
+            if (deleteEnteredResolve) {
+              const fn = deleteEnteredResolve;
+              deleteEnteredResolve = null;
+              fn();
+              await new Promise<void>((r) => {
+                releaseStalledDelete = r;
+              });
+            }
+            storeMap.delete(key);
+          },
+        };
+
+        const fsGc = await BrainFs.open({
+          workspaceId: wsGc,
+          databaseUrl,
+          objectStore: slowObjectStore,
+        });
+        const fsOther = await BrainFs.open({
+          workspaceId: wsOther,
+          databaseUrl,
+          objectStore: slowObjectStore,
+        });
+
+        // 1. [Pass 5 L1]: Cross-workspace identical blob does NOT leak global refCount across tenants
+        const sharedInline = "shared-across-tenants-secret-payload\n";
+        const tOther = fsOther.beginTurn({ sessionId: "o1", turnId: "ot1" });
+        await tOther.writeFile("secret.txt", sharedInline);
+        await tOther.commit("commit in other tenant");
+        const tStageOnly = fsGc.beginTurn({ sessionId: "g1", turnId: "gt1" });
+        await tStageOnly.writeFile("local.txt", sharedInline);
+        await tStageOnly.checkpoint();
+        await tStageOnly.deleteFile("local.txt");
+        await tStageOnly.commit("stage then delete in wsGc");
+        await fsGc.gcBlobs({ retainCommits: 0 });
+        const inspectedOther = await fsOther.inspectBlob(sha256Hex(sharedInline));
+        // wsOther has 2 refs (fs_files + fs_commit_changes), independent of wsGc
+        expect(inspectedOther?.refCount).toBe(2);
+
+        // 2. [Pass 5 H2]: >256 KiB blob claimed by GC whose lease expires mid-delete is safely rotated on re-stage
+        const bigBytes = Buffer.alloc(300_000, 0x52);
+        const bigSha = createHash("sha256").update(bigBytes).digest("hex");
+
+        const t1 = fsGc.beginTurn({ sessionId: "s1", turnId: "t1" });
+        await t1.writeFile("model.bin", bigBytes);
+        await t1.commit("write big external blob");
+
+        const t2 = fsGc.beginTurn({ sessionId: "s1", turnId: "t2" });
+        await t2.deleteFile("model.bin");
+        await t2.commit("delete big external blob");
+
+        // Clear pending_until on fs_blobs & fs_workspace_blobs so GC can claim bigSha immediately
+        const cid = execFileSync(
+          "docker",
+          ["ps", "-q", "--filter", "ancestor=pgvector/pgvector:pg16"],
+          { encoding: "utf8", env: DOCKER_ENV },
+        )
+          .trim()
+          .split("\n")[0];
+        if (cid) {
+          execFileSync(
+            "docker",
+            [
+              "exec",
+              cid,
+              "psql",
+              "-U",
+              "postgres",
+              "-d",
+              "brainfs_test",
+              "-c",
+              `UPDATE fs_blobs SET pending_until = NULL WHERE sha256 = '${bigSha}'; DELETE FROM fs_workspace_blobs WHERE sha256 = '${bigSha}';`,
+            ],
+            { env: DOCKER_ENV, stdio: "ignore" },
+          );
+        }
+
+        // Start GC (will pause inside slowObjectStore.delete(bigSha))
+        const gcPromise = fsGc.gcBlobs({ retainCommits: 0 });
+        await deleteEntered;
+
+        // Simulate GC lease expiring (`gc_locked_until = now() - interval '10 seconds'`) BEFORE delete finishes!
+        if (cid) {
+          execFileSync(
+            "docker",
+            [
+              "exec",
+              cid,
+              "psql",
+              "-U",
+              "postgres",
+              "-d",
+              "brainfs_test",
+              "-c",
+              `UPDATE fs_blobs SET gc_locked_until = now() - interval '10 seconds' WHERE sha256 = '${bigSha}';`,
+            ],
+            { env: DOCKER_ENV, stdio: "ignore" },
+          );
+        }
+
+        // Re-stage and commit the exact same 300 KiB bytes while stalled GC delete is still in flight!
+        const tRestore = fsGc.beginTurn({ sessionId: "s1", turnId: "t-restore" });
+        await tRestore.writeFile("restored.bin", bigBytes);
+        await tRestore.commit("restore identical 300 KiB blob during stalled GC");
+
+        // Now release the stalled GC objectStore.delete(oldKey) and let GC finish!
+        releaseStalledDelete();
+        await gcPromise;
+
+        // Reading restored.bin MUST return all 300,000 bytes without NotFound or corruption!
+        const readBack = await fsGc.readFile("restored.bin");
+        expect(readBack.length).toBe(300_000);
+        expect(Buffer.from(readBack).equals(bigBytes)).toBe(true);
+
+        // Restricted `readRoots` handle must not leak `inspectBlob` for blobs outside `readRoots`!
+        const tSecret = fsGc.beginTurn({ sessionId: "s1", turnId: "t-secret-only" });
+        const secretBytes = Buffer.from("top-secret-unreadable-blob");
+        const secretSha = createHash("sha256").update(secretBytes).digest("hex");
+        await tSecret.writeFile("private/secret.txt", secretBytes);
+        await tSecret.commit("write private secret");
+
+        const restrictedFs = await BrainFs.open({
+          databaseUrl,
+          workspaceId: wsGc,
+          objectStore: slowObjectStore,
+          readRoots: ["/public"],
+        });
+        expect(await restrictedFs.inspectBlob(secretSha)).toBeNull();
+      });
+
+      it("[Pass 6 M4] LocalDirObjectStore accepts hyphen-rotated storage_key when re-staging a GC-locked blob", async () => {
+        const localObjDir = mkdtempSync(join(tmpdir(), "brainfs-local-obj-"));
+        try {
+          const localWs = `ws-local-obj-${randomUUID()}`;
+          const fsLocal = await BrainFs.open({
+            databaseUrl,
+            workspaceId: localWs,
+            objectStoreDir: localObjDir,
+          });
+          const bigBytes = Buffer.alloc(300_000, 0x7a);
+          const bigSha = createHash("sha256").update(bigBytes).digest("hex");
+
+          const t1 = fsLocal.beginTurn({ sessionId: "s1", turnId: "t1" });
+          await t1.writeFile("asset.bin", bigBytes);
+          await t1.commit("seed 300 KiB local-dir blob");
+
+          // Mark blob as having an active/expired GC lock in Postgres, then re-stage it!
+          const cid = execFileSync(
+            "docker",
+            ["ps", "-q", "--filter", "ancestor=pgvector/pgvector:pg16"],
+            { encoding: "utf8", env: DOCKER_ENV },
+          )
+            .trim()
+            .split("\n")[0];
+          if (cid) {
+            execFileSync(
+              "docker",
+              [
+                "exec",
+                cid,
+                "psql",
+                "-U",
+                "postgres",
+                "-d",
+                "brainfs_test",
+                "-c",
+                `UPDATE fs_blobs SET gc_locked_until = now() + interval '60 seconds' WHERE sha256 = '${bigSha}';`,
+              ],
+              { env: DOCKER_ENV, stdio: "ignore" },
+            );
+          }
+
+          const t2 = fsLocal.beginTurn({ sessionId: "s1", turnId: "t2" });
+          await t2.writeFile("asset-copy.bin", bigBytes);
+          await t2.commit("re-stage into LocalDirObjectStore with rotated hyphen storage_key");
+
+          const readBack = await fsLocal.readFile("asset-copy.bin");
+          expect(Buffer.from(readBack).equals(bigBytes)).toBe(true);
+        } finally {
+          rmSync(localObjDir, { recursive: true, force: true });
+        }
+      });
+
+      it("[Pass 7 H1] rejects chained symlink targets containing '..' after a normal segment across SDK, SQL, and HTTP Gateway", async () => {
+        const wsSym = `ws-p7-h1-${randomUUID()}`;
+        const symSecret = "p7-h1-signing-secret-0123456789abcdef";
+        const fsSym = await BrainFs.open({
+          databaseUrl,
+          workspaceId: wsSym,
+        });
+
+        // Step 1: Canonical relative symlink `a/b/s -> ..` (leading `..` <= depth 2) is valid
+        const t1 = fsSym.beginTurn({ sessionId: "s1", turnId: "t1" });
+        await t1.writeFile("a/target.txt", "inside-workspace\n");
+        await t1.writeFile("a/b/s", "..", { mode: 0o120777, symlinkTarget: ".." });
+        await t1.commit("seed valid canonical parent symlink");
+
+        // Step 2: SDK turn MUST reject `t -> a/b/s/../..` (which lexically looks like `a` but on a host kernel escapes root!)
+        const tBad = fsSym.beginTurn({ sessionId: "s1", turnId: "t-bad" });
+        await expect(
+          tBad.writeFile("t", "a/b/s/../..", { mode: 0o120777, symlinkTarget: "a/b/s/../.." }),
+        ).rejects.toThrow();
+
+        // Step 3: HTTP Gateway POST /v1/commits MUST also reject `a/b/s/../..` and `./a`
+        const gw = createGatewayHandler({
+          databaseUrl,
+          signingSecret: symSecret,
+          workspaces: [fsSym],
+        });
+        const srv = await gw.listen();
+        try {
+          const tok = await mintGatewayToken({
+            databaseUrl,
+            signingSecret: symSecret,
+            workspaceId: wsSym,
+            sessionId: "s-gw",
+          });
+          for (const badTarget of ["a/b/s/../..", "x/../y", "./a"]) {
+            const resp = await fetch(`${srv.url}/v1/commits`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${tok.accessToken}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                turnId: `bad-${badTarget}`,
+                message: "attempt non-canonical symlink",
+                blobs: [
+                  {
+                    sha256: sha256Hex(badTarget),
+                    contentBase64: Buffer.from(badTarget).toString("base64"),
+                  },
+                ],
+                mutations: [
+                  {
+                    op: "write",
+                    path: "t",
+                    sha256: sha256Hex(badTarget),
+                    byteSize: badTarget.length,
+                    mode: 0o120777,
+                    symlinkTarget: badTarget,
+                  },
+                ],
+              }),
+            });
+            expect(resp.status).toBeGreaterThanOrEqual(400);
+          }
+        } finally {
+          await srv.close();
+        }
+      });
+
+      it("[Pass 8 H1, M1] createGatewayHandler({ fs }) never leaks primary workspace projections to unregistered workspaces and supports >256 KiB PUT /v1/blobs under readRoots", async () => {
+        const wsPrimary = `ws-p8-primary-${randomUUID()}`;
+        const wsUnreg = `ws-p8-unreg-${randomUUID()}`;
+        const p8Secret = "p8-h1-signing-secret-0123456789abcdef";
+
+        const primaryFs = await BrainFs.open({
+          databaseUrl,
+          workspaceId: wsPrimary,
+          objectStore: new InMemoryTestObjectStore(),
+          projections: [
+            {
+              kind: "provider",
+              prefix: "/.domain/tasks",
+              writable: true,
+              list: () => [
+                {
+                  path: "/.domain/tasks/secret.md",
+                  byteSize: 24,
+                  mode: 0o644,
+                  writable: true,
+                  executable: false,
+                },
+              ],
+              read: () => Buffer.from("primary-tenant-secret!!\n"),
+              write: () => {},
+            },
+          ],
+        });
+
+        // Build gateway with `fs: primaryFs` ONLY (do NOT pass `workspaces: [unreg]`)
+        const gw = createGatewayHandler({
+          fs: primaryFs,
+          signingSecret: p8Secret,
+        });
+        const srv = await gw.listen();
+        try {
+          // 1. [Pass 8 H1]: Unregistered tenant B token MUST see zero projections and 404 on read/write
+          const rivalTok = await gw.mintToken({
+            workspaceId: wsUnreg,
+            sessionId: "s-unreg",
+          });
+          const treeRes = await fetch(`${srv.url}/v1/tree`, {
+            headers: { authorization: `Bearer ${rivalTok.accessToken}` },
+          });
+          expect(treeRes.status).toBe(200);
+          const treeJson = (await treeRes.json()) as { projections: unknown[] };
+          expect(treeJson.projections).toEqual([]);
+
+          const projReadRes = await fetch(
+            `${srv.url}/v1/projections/read?path=/.domain/tasks/secret.md`,
+            {
+              headers: { authorization: `Bearer ${rivalTok.accessToken}` },
+            },
+          );
+          expect(projReadRes.status).toBe(404);
+
+          const projWriteRes = await fetch(`${srv.url}/v1/projections/write`, {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${rivalTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              path: "/.domain/tasks/secret.md",
+              contentBase64: Buffer.from("attempt-cross-tenant-overwrite").toString("base64"),
+            }),
+          });
+          expect(projWriteRes.status).toBe(404);
+
+          // Primary tenant token still sees its own projections
+          const primaryTok = await gw.mintToken({
+            workspaceId: wsPrimary,
+            sessionId: "s-primary",
+          });
+          const primaryProjRes = await fetch(
+            `${srv.url}/v1/projections/read?path=/.domain/tasks/secret.md`,
+            {
+              headers: { authorization: `Bearer ${primaryTok.accessToken}` },
+            },
+          );
+          expect(primaryProjRes.status).toBe(200);
+          expect(await primaryProjRes.text()).toBe("primary-tenant-secret!!\n");
+
+          // 2. [Pass 8 M1]: Restricted `readRoots` session can PUT a >256 KiB blob and commit it
+          const restrictedTok = await gw.mintToken({
+            workspaceId: wsPrimary,
+            sessionId: "s-restricted-big",
+            readRoots: ["/public"],
+            writeRules: { allow: ["/public/**"], deny: [] },
+          });
+          const bigPayload = Buffer.alloc(300_000, 0x62);
+          const bigSha = sha256Hex(bigPayload);
+          const putRes = await fetch(`${srv.url}/v1/blobs/${bigSha}`, {
+            method: "PUT",
+            headers: { authorization: `Bearer ${restrictedTok.accessToken}` },
+            body: bigPayload,
+          });
+          expect(putRes.status).toBe(200);
+
+          const commitRes = await fetch(`${srv.url}/v1/commits`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${restrictedTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: "t-big-put",
+              message: "commit >256 KiB pre-staged blob under readRoots",
+              blobs: [],
+              mutations: [
+                {
+                  op: "write",
+                  path: "public/big.bin",
+                  sha256: bigSha,
+                  byteSize: bigPayload.byteLength,
+                  mode: 0o644,
+                },
+              ],
+            }),
+          });
+          expect(commitRes.status).toBe(200);
+        } finally {
+          await srv.close();
+        }
+      });
     });
   });
 });

@@ -36,6 +36,8 @@ pub struct WorkspaceStat {
     pub max_bytes: u64,
     pub used_bytes: u64,
     pub head_commit_id: i64,
+    #[serde(default)]
+    pub pruned_through_commit_id: i64,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -75,6 +77,10 @@ pub struct RawMutation {
     pub check_expected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub check_source_expected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_expected_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,11 +283,23 @@ pub trait BrainFsStore: Send + Sync {
 
     async fn stage_blob(
         &self,
+        workspace_id: &str,
         bytes: &[u8],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<BlobInfo, BrainFsError>;
 
-    async fn inspect_blob(&self, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError>;
+    async fn inspect_blob(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+    ) -> Result<Option<BlobInfo>, BrainFsError>;
+
+    async fn max_checkpoint_seq(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<i32, BrainFsError>;
 
     async fn read_blob_authorized(
         &self,
@@ -320,8 +338,12 @@ pub trait BrainFsStore: Send + Sync {
         ttl_secs: u64,
     ) -> Result<Vec<PathClaim>, BrainFsError>;
 
-    async fn release_claim(&self, workspace_id: &str, claim_id: Uuid)
-    -> Result<bool, BrainFsError>;
+    async fn release_claim(
+        &self,
+        workspace_id: &str,
+        claim_id: Uuid,
+        session_id: Option<&str>,
+    ) -> Result<bool, BrainFsError>;
 
     async fn list_active_claims(&self, workspace_id: &str) -> Result<Vec<PathClaim>, BrainFsError>;
 
@@ -468,7 +490,7 @@ impl BrainFsStore for PostgresStore {
                 "INSERT INTO fs_workspaces (workspace_id, max_bytes)
                  VALUES ($1, $2)
                  ON CONFLICT (workspace_id) DO UPDATE SET max_bytes = fs_workspaces.max_bytes
-                 RETURNING workspace_id, max_bytes, used_bytes, head_commit_id, updated_at",
+                 RETURNING workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at",
                 &[&workspace_id, &max_i64],
             )
             .await
@@ -478,7 +500,8 @@ impl BrainFsStore for PostgresStore {
             max_bytes: row.get::<_, i64>(1) as u64,
             used_bytes: row.get::<_, i64>(2) as u64,
             head_commit_id: row.get(3),
-            updated_at: row.get(4),
+            pruned_through_commit_id: row.get(4),
+            updated_at: row.get(5),
         })
     }
 
@@ -492,7 +515,7 @@ impl BrainFsStore for PostgresStore {
             })?;
         let row = client
             .query_opt(
-                "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, updated_at
+                "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
                  FROM fs_workspaces
                  WHERE workspace_id = $1",
                 &[&workspace_id],
@@ -504,12 +527,14 @@ impl BrainFsStore for PostgresStore {
             max_bytes: r.get::<_, i64>(1) as u64,
             used_bytes: r.get::<_, i64>(2) as u64,
             head_commit_id: r.get(3),
-            updated_at: r.get(4),
+            pruned_through_commit_id: r.get(4),
+            updated_at: r.get(5),
         }))
     }
 
     async fn stage_blob(
         &self,
+        workspace_id: &str,
         bytes: &[u8],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<BlobInfo, BrainFsError> {
@@ -521,28 +546,49 @@ impl BrainFsStore for PostgresStore {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
             })?;
 
-        if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
-            let row = client
-                .query_one(
-                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until)
-                     VALUES ($1, $2, $3, NULL, 0, now() + interval '15 minutes')
+        client
+            .execute(
+                "INSERT INTO fs_workspaces (workspace_id) VALUES ($1) ON CONFLICT (workspace_id) DO NOTHING",
+                &[&workspace_id],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("ensure workspace for stage_blob failed: {e}")))?;
+
+        let ws_refs_row = client
+            .query_one(
+                "SELECT (
+                   (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                   + (SELECT count(*) FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND (cc.sha256 = $2 OR cc.previous_sha256 = $2))
+                 ) AS ws_refs",
+                &[&workspace_id, &digest],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("query workspace blob refs failed: {e}")))?;
+        let ws_refs: i64 = ws_refs_row.get(0);
+
+        let info = if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
+            client
+                .execute(
+                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                     VALUES ($1, $2, $3, NULL, 0, now() + interval '15 minutes', NULL)
                      ON CONFLICT (sha256) DO UPDATE
-                     SET pending_until = CASE
-                       WHEN fs_blobs.ref_count = 0 THEN now() + interval '15 minutes'
-                       ELSE fs_blobs.pending_until
-                     END
-                     RETURNING ref_count",
+                     SET content = EXCLUDED.content,
+                         gc_locked_until = NULL,
+                         pending_until = CASE
+                           WHEN fs_blobs.ref_count = 0 OR fs_blobs.gc_locked_until IS NOT NULL THEN now() + interval '15 minutes'
+                           ELSE fs_blobs.pending_until
+                         END",
                     &[&digest, &size_i64, &bytes],
                 )
                 .await
                 .map_err(|e| BrainFsError::Storage(format!("stage inline blob failed: {e}")))?;
-            Ok(BlobInfo {
-                sha256: digest,
+            BlobInfo {
+                sha256: digest.clone(),
                 byte_size,
                 inline_bytes: bytes.len(),
                 storage_key: None,
-                ref_count: row.get(0),
-            })
+                ref_count: ws_refs,
+            }
         } else {
             let Some(store) = object_store else {
                 return Err(BrainFsError::Storage(format!(
@@ -550,43 +596,103 @@ impl BrainFsStore for PostgresStore {
                     K1_INLINE_BLOB_THRESHOLD
                 )));
             };
-            let storage_key = digest.clone();
             let row = client
                 .query_one(
-                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until)
-                     VALUES ($1, $2, NULL, $3, 0, now() + interval '15 minutes')
+                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                     VALUES ($1, $2, NULL, $3, 0, now() + interval '15 minutes', NULL)
                      ON CONFLICT (sha256) DO UPDATE
                      SET pending_until = CASE
                        WHEN fs_blobs.ref_count = 0 THEN now() + interval '15 minutes'
                        ELSE fs_blobs.pending_until
                      END
-                     RETURNING ref_count",
-                    &[&digest, &size_i64, &storage_key],
+                     RETURNING storage_key, (gc_locked_until IS NOT NULL) AS is_gc_locked",
+                    &[&digest, &size_i64, &digest],
                 )
                 .await
                 .map_err(|e| BrainFsError::Storage(format!("reserve storage blob failed: {e}")))?;
-            store.put(&storage_key, bytes).await?;
-            Ok(BlobInfo {
-                sha256: digest,
+            let existing_key: Option<String> = row.get(0);
+            let is_gc_locked: bool = row.get(1);
+
+            // If an active or stalled GC worker holds `gc_locked_until` on the old storage_key,
+            // allocate a fresh generation storage_key and upload to it BEFORE clearing
+            // `gc_locked_until` so a late/stalled `store.delete(old_key)` can never delete
+            // the newly staged object.
+            let final_key = if is_gc_locked {
+                let fresh_key = format!("{digest}-{}", uuid::Uuid::new_v4().simple());
+                store.put(&fresh_key, bytes).await?;
+                client
+                    .execute(
+                        "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                         VALUES ($1, $2, NULL, $3, 0, now() + interval '15 minutes', NULL)
+                         ON CONFLICT (sha256) DO UPDATE
+                         SET storage_key = $3,
+                             gc_locked_until = NULL,
+                             pending_until = now() + interval '15 minutes'",
+                        &[&digest, &size_i64, &fresh_key],
+                    )
+                    .await
+                    .map_err(|e| BrainFsError::Storage(format!("rotate gc-locked storage_key failed: {e}")))?;
+                fresh_key
+            } else {
+                let key = existing_key.unwrap_or_else(|| digest.clone());
+                store.put(&key, bytes).await?;
+                key
+            };
+            BlobInfo {
+                sha256: digest.clone(),
                 byte_size,
                 inline_bytes: 0,
-                storage_key: Some(storage_key),
-                ref_count: row.get(0),
-            })
-        }
+                storage_key: Some(final_key),
+                ref_count: ws_refs,
+            }
+        };
+
+        client
+            .execute(
+                "INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+                 VALUES ($1, $2, now(), now() + interval '15 minutes')
+                 ON CONFLICT (workspace_id, sha256) DO UPDATE
+                 SET staged_at = now(),
+                     pending_until = now() + interval '15 minutes'",
+                &[&workspace_id, &digest],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("authorize workspace blob failed: {e}")))?;
+
+        Ok(info)
     }
 
-    async fn inspect_blob(&self, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError> {
+    async fn inspect_blob(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+    ) -> Result<Option<BlobInfo>, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
             })?;
         let row = client
             .query_opt(
-                "SELECT sha256, byte_size, COALESCE(octet_length(content), 0), storage_key, ref_count
-                 FROM fs_blobs
-                 WHERE sha256 = $1",
-                &[&sha256],
+                "SELECT b.sha256,
+                        b.byte_size,
+                        COALESCE(octet_length(b.content), 0),
+                        b.storage_key,
+                        (
+                          (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                          + (SELECT count(*) FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND (cc.sha256 = $2 OR cc.previous_sha256 = $2))
+                        ) AS ws_refs
+                 FROM fs_blobs b
+                 WHERE b.sha256 = $2
+                   AND b.gc_locked_until IS NULL
+                   AND (
+                     EXISTS (SELECT 1 FROM fs_workspace_blobs wb WHERE wb.workspace_id = $1 AND wb.sha256 = $2)
+                     OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                     OR EXISTS (
+                       SELECT 1 FROM fs_commit_changes cc
+                       WHERE cc.workspace_id = $1 AND (cc.sha256 = $2 OR cc.previous_sha256 = $2)
+                     )
+                   )",
+                &[&workspace_id, &sha256],
             )
             .await
             .map_err(|e| BrainFsError::Storage(format!("inspect_blob failed: {e}")))?;
@@ -597,6 +703,28 @@ impl BrainFsStore for PostgresStore {
             storage_key: r.get(3),
             ref_count: r.get(4),
         }))
+    }
+
+    async fn max_checkpoint_seq(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<i32, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let row = client
+            .query_one(
+                "SELECT COALESCE(MAX(checkpoint_seq), 0)
+                 FROM fs_commits
+                 WHERE workspace_id = $1 AND session_id = $2 AND turn_id = $3",
+                &[&workspace_id, &session_id, &turn_id],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("max_checkpoint_seq failed: {e}")))?;
+        Ok(row.get(0))
     }
 
     async fn read_blob_authorized(
@@ -810,69 +938,184 @@ impl BrainFsStore for PostgresStore {
         .await
         .map_err(|e| BrainFsError::Storage(format!("gc advisory lock failed: {e}")))?;
 
-        let head_opt = tx
+        let offset_i64 = i64::try_from(retain_commits).unwrap_or(i64::MAX);
+        let cutoff_opt = tx
             .query_opt(
-                "SELECT head_commit_id FROM fs_workspaces WHERE workspace_id = $1",
-                &[&workspace_id],
+                "SELECT commit_id
+                 FROM fs_commits
+                 WHERE workspace_id = $1 AND superseded_by IS NULL
+                 ORDER BY commit_id DESC
+                 OFFSET $2
+                 LIMIT 1",
+                &[&workspace_id, &offset_i64],
             )
             .await
-            .map_err(|e| BrainFsError::Storage(format!("gc read head failed: {e}")))?;
+            .map_err(|e| BrainFsError::Storage(format!("gc read workspace cutoff failed: {e}")))?;
 
-        if let Some(head_row) = head_opt {
-            let head: i64 = head_row.get(0);
-            let cutoff = head.saturating_sub(retain_commits as i64);
-            // Prune historical change rows at or before cutoff that are no longer live in fs_files
+        let mut candidate_shas: BTreeSet<String> = BTreeSet::new();
+
+        if let Some(cutoff_row) = cutoff_opt {
+            let cutoff: i64 = cutoff_row.get(0);
             tx.execute(
-                "DELETE FROM fs_commit_changes cc
-                 WHERE cc.workspace_id = $1
-                   AND cc.commit_id <= $2
-                   AND NOT EXISTS (
-                     SELECT 1 FROM fs_files f
-                     WHERE f.workspace_id = cc.workspace_id
-                       AND f.path = cc.path
-                       AND f.sha256 = cc.sha256
-                   )",
+                "UPDATE fs_workspaces
+                 SET pruned_through_commit_id = GREATEST(pruned_through_commit_id, $2)
+                 WHERE workspace_id = $1",
                 &[&workspace_id, &cutoff],
             )
             .await
-            .map_err(|e| BrainFsError::Storage(format!("gc prune history failed: {e}")))?;
+            .map_err(|e| {
+                BrainFsError::Storage(format!("gc update pruned watermark failed: {e}"))
+            })?;
+            // Prune historical change rows at or before per-workspace cutoff that are no longer live in fs_files
+            let pruned = tx
+                .query(
+                    "DELETE FROM fs_commit_changes cc
+                     WHERE cc.workspace_id = $1
+                       AND cc.commit_id <= $2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM fs_files f
+                         WHERE f.workspace_id = cc.workspace_id
+                           AND f.path = cc.path
+                           AND f.sha256 = cc.sha256
+                       )
+                     RETURNING cc.sha256, cc.previous_sha256",
+                    &[&workspace_id, &cutoff],
+                )
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("gc prune history failed: {e}")))?;
+            for r in pruned {
+                if let Some(s) = r.get::<_, Option<String>>(0) {
+                    candidate_shas.insert(s);
+                }
+                if let Some(s) = r.get::<_, Option<String>>(1) {
+                    candidate_shas.insert(s);
+                }
+            }
         }
 
-        // Reconcile ref_count across unreferenced blobs
-        let rows = tx
+        // Prune expired staging authorizations no longer referenced in this workspace
+        let pruned_wb = tx
             .query(
-                "SELECT b.sha256, b.storage_key
-                 FROM fs_blobs b
-                 WHERE (b.pending_until IS NULL OR b.pending_until < now())
-                   AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
+                "DELETE FROM fs_workspace_blobs wb
+                 WHERE wb.workspace_id = $1
+                   AND wb.staged_at <= now() - interval '15 minutes'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = wb.sha256
+                   )
                    AND NOT EXISTS (
                      SELECT 1 FROM fs_commit_changes cc
-                     WHERE cc.sha256 = b.sha256 OR cc.previous_sha256 = b.sha256
+                     WHERE cc.workspace_id = $1 AND (cc.sha256 = wb.sha256 OR cc.previous_sha256 = wb.sha256)
                    )
-                 FOR UPDATE OF b SKIP LOCKED",
+                 RETURNING wb.sha256",
+                &[&workspace_id],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("gc prune workspace_blobs failed: {e}")))?;
+        for r in pruned_wb {
+            candidate_shas.insert(r.get(0));
+        }
+
+        // Also include zero-ref blobs staged in this workspace or orphaned with ref_count <= 0
+        let zero_ref_rows = tx
+            .query(
+                "SELECT b.sha256 FROM fs_blobs b
+                 WHERE b.ref_count <= 0
+                   AND (b.pending_until IS NULL OR b.pending_until <= now())",
                 &[],
             )
             .await
-            .map_err(|e| BrainFsError::Storage(format!("gc select candidates failed: {e}")))?;
-
-        let mut deleted_blobs = Vec::new();
-        for row in rows {
-            let sha: String = row.get(0);
-            let storage_key: Option<String> = row.get(1);
-            if let Some(key) = storage_key
-                && let Some(store) = object_store
-            {
-                store.delete(&key).await?;
-            }
-            tx.execute("DELETE FROM fs_blobs WHERE sha256 = $1", &[&sha])
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("gc delete blob row failed: {e}")))?;
-            deleted_blobs.push(sha);
+            .map_err(|e| BrainFsError::Storage(format!("gc read zero-ref blobs failed: {e}")))?;
+        for r in zero_ref_rows {
+            candidate_shas.insert(r.get(0));
         }
 
+        let candidate_vec: Vec<String> = candidate_shas.into_iter().collect();
+        if !candidate_vec.is_empty() {
+            // Reconcile ref_count ONLY on candidate blobs (avoids cross-tenant global fs_blobs lock)
+            tx.execute(
+                "UPDATE fs_blobs b
+                 SET ref_count = (
+                   (SELECT count(*) FROM fs_files f WHERE f.sha256 = b.sha256)
+                   + (SELECT count(*) FROM fs_commit_changes cc WHERE cc.sha256 = b.sha256 OR cc.previous_sha256 = b.sha256)
+                 )
+                 WHERE b.sha256 = ANY($1)",
+                &[&candidate_vec],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("gc recompute ref_count failed: {e}")))?;
+        }
+
+        // Commit history/workspace-blob pruning BEFORE claiming individual candidate blobs
+        // so external `object_store.delete` calls never run inside an open SQL transaction
+        // and each candidate's lease starts immediately before its own delete.
         tx.commit()
             .await
-            .map_err(|e| BrainFsError::Storage(format!("gc commit failed: {e}")))?;
+            .map_err(|e| BrainFsError::Storage(format!("gc commit prune failed: {e}")))?;
+
+        let mut deleted_blobs = Vec::new();
+        for sha in candidate_vec {
+            let claimed = client
+                .query_opt(
+                    "UPDATE fs_blobs b
+                     SET gc_locked_until = now() + interval '60 seconds'
+                     WHERE b.sha256 = $1
+                       AND b.ref_count <= 0
+                       AND (b.pending_until IS NULL OR b.pending_until <= now())
+                       AND (b.gc_locked_until IS NULL OR b.gc_locked_until <= now())
+                       AND NOT EXISTS (
+                         SELECT 1 FROM fs_workspace_blobs wb
+                         WHERE wb.sha256 = b.sha256
+                           AND wb.pending_until IS NOT NULL
+                           AND wb.pending_until > now()
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM fs_commit_changes cc
+                         WHERE cc.sha256 = b.sha256 OR cc.previous_sha256 = b.sha256
+                       )
+                     RETURNING b.storage_key",
+                    &[&sha],
+                )
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("gc claim candidate failed: {e}")))?;
+            let Some(row) = claimed else {
+                continue;
+            };
+            let storage_key: Option<String> = row.get(0);
+            if let Some(ref key) = storage_key
+                && let Some(store) = object_store
+                && let Err(err) = store.delete(key).await
+            {
+                let _ = client
+                    .execute(
+                        "UPDATE fs_blobs
+                         SET gc_locked_until = NULL
+                         WHERE sha256 = $1 AND storage_key IS NOT DISTINCT FROM $2",
+                        &[&sha, &storage_key],
+                    )
+                    .await;
+                return Err(err);
+            }
+            let del = client
+                .query_opt(
+                    "DELETE FROM fs_blobs b
+                     WHERE b.sha256 = $1
+                       AND b.gc_locked_until IS NOT NULL
+                       AND b.storage_key IS NOT DISTINCT FROM $2
+                       AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM fs_commit_changes cc
+                         WHERE cc.sha256 = b.sha256 OR cc.previous_sha256 = b.sha256
+                       )
+                     RETURNING b.sha256",
+                    &[&sha, &storage_key],
+                )
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("gc delete blob row failed: {e}")))?;
+            if del.is_some() {
+                deleted_blobs.push(sha);
+            }
+        }
 
         Ok(GcResult { deleted_blobs })
     }
@@ -975,18 +1218,27 @@ impl BrainFsStore for PostgresStore {
         &self,
         workspace_id: &str,
         claim_id: Uuid,
+        session_id: Option<&str>,
     ) -> Result<bool, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
             })?;
-        let count = client
-            .execute(
-                "DELETE FROM fs_path_claims WHERE workspace_id = $1 AND claim_id = $2",
-                &[&workspace_id, &claim_id],
-            )
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("release_claim failed: {e}")))?;
+        let count = match session_id {
+            Some(sid) => client
+                .execute(
+                    "DELETE FROM fs_path_claims WHERE workspace_id = $1 AND claim_id = $2 AND session_id = $3",
+                    &[&workspace_id, &claim_id, &sid],
+                )
+                .await,
+            None => client
+                .execute(
+                    "DELETE FROM fs_path_claims WHERE workspace_id = $1 AND claim_id = $2",
+                    &[&workspace_id, &claim_id],
+                )
+                .await,
+        }
+        .map_err(|e| BrainFsError::Storage(format!("release_claim failed: {e}")))?;
         Ok(count > 0)
     }
 
@@ -1081,7 +1333,15 @@ impl BrainFsStore for PostgresStore {
                      WHERE cc.workspace_id = $1
                        AND cc.path = $2
                        AND cc.commit_id < $3
-                       AND c.superseded_by IS NULL
+                       AND (
+                         c.superseded_by IS NULL
+                         OR NOT EXISTS (
+                           SELECT 1 FROM fs_commit_changes cc2
+                           WHERE cc2.workspace_id = cc.workspace_id
+                             AND cc2.commit_id = c.superseded_by
+                             AND cc2.path = cc.path
+                         )
+                       )
                      ORDER BY cc.commit_id DESC",
                     &[&workspace_id, &current_path, &before_commit],
                 )
@@ -1179,12 +1439,17 @@ impl BrainFsStore for PostgresStore {
         let lim = limit.max(1) as i64;
         let commit_rows = client
             .query(
-                "SELECT commit_id, workspace_id, session_id, turn_id, message, created_at
-                 FROM fs_commits
-                 WHERE workspace_id = $1
-                   AND commit_id > $2
-                   AND superseded_by IS NULL
-                 ORDER BY commit_id ASC
+                "SELECT c.commit_id, c.workspace_id, c.session_id, c.turn_id, c.message, c.created_at
+                 FROM fs_commits c
+                 WHERE c.workspace_id = $1
+                   AND c.commit_id > $2
+                   AND EXISTS (
+                     SELECT 1 FROM fs_commit_changes ch
+                     WHERE ch.workspace_id = c.workspace_id
+                       AND ch.commit_id = c.commit_id
+                       AND NOT ch.is_coalesced
+                   )
+                 ORDER BY c.commit_id ASC
                  LIMIT $3",
                 &[&workspace_id, &since_commit_id, &lim],
             )
@@ -1194,7 +1459,37 @@ impl BrainFsStore for PostgresStore {
         let mut events = Vec::with_capacity(commit_rows.len());
         for crow in commit_rows {
             let cid: i64 = crow.get(0);
-            let changes = self.commit_changes(workspace_id, cid).await?;
+            let change_rows = client
+                .query(
+                    "SELECT commit_id, workspace_id, path,
+                            CASE WHEN physical_op IS NOT NULL THEN NULL ELSE previous_path END AS previous_path,
+                            COALESCE(physical_op, op) AS op,
+                            sha256, previous_sha256, mode, symlink_target, byte_size
+                     FROM fs_commit_changes
+                     WHERE workspace_id = $1 AND commit_id = $2 AND NOT is_coalesced
+                     ORDER BY path ASC",
+                    &[&workspace_id, &cid],
+                )
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("commits_since changes failed: {e}")))?;
+            let changes: Vec<CommitChange> = change_rows
+                .into_iter()
+                .map(|r| CommitChange {
+                    commit_id: r.get(0),
+                    workspace_id: r.get(1),
+                    path: r.get(2),
+                    previous_path: r.get(3),
+                    op: r.get(4),
+                    sha256: r.get(5),
+                    previous_sha256: r.get(6),
+                    mode: r.get(7),
+                    symlink_target: r.get(8),
+                    byte_size: r.get::<_, i64>(9) as u64,
+                })
+                .collect();
+            if changes.is_empty() {
+                continue;
+            }
             events.push(CommitEvent {
                 commit_id: cid,
                 workspace_id: crow.get(1),
@@ -1226,23 +1521,45 @@ impl BrainFsStore for PostgresStore {
             .await
             .map_err(|e| BrainFsError::Storage(format!("ensure workspace for session failed: {e}")))?;
 
+        let existing = client
+            .query_opt(
+                "SELECT revoked_at FROM fs_gateway_sessions WHERE workspace_id = $1 AND session_id = $2",
+                &[&workspace_id, &session_id],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("check gateway session failed: {e}")))?;
+        if let Some(ex) = existing {
+            let rev: Option<DateTime<Utc>> = ex.get(0);
+            if rev.is_some() {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "gateway session '{session_id}' has been revoked and cannot be re-minted"
+                )));
+            }
+        }
+
         let row = client
             .query_one(
                 "INSERT INTO fs_gateway_sessions (workspace_id, session_id, max_expires_at)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (workspace_id, session_id) DO UPDATE
                  SET max_expires_at = EXCLUDED.max_expires_at,
-                     revoked_at = NULL
+                     revoked_at = fs_gateway_sessions.revoked_at
                  RETURNING workspace_id, session_id, max_expires_at, revoked_at, created_at",
                 &[&workspace_id, &session_id, &max_expires_at],
             )
             .await
             .map_err(|e| BrainFsError::Storage(format!("upsert_gateway_session failed: {e}")))?;
+        let revoked_at: Option<DateTime<Utc>> = row.get(3);
+        if revoked_at.is_some() {
+            return Err(BrainFsError::InvalidArgument(format!(
+                "gateway session '{session_id}' has been revoked and cannot be re-minted"
+            )));
+        }
         Ok(GatewaySessionRecord {
             workspace_id: row.get(0),
             session_id: row.get(1),
             max_expires_at: row.get(2),
-            revoked_at: row.get(3),
+            revoked_at,
             created_at: row.get(4),
         })
     }
@@ -1324,7 +1641,11 @@ impl BrainFsStore for PostgresStore {
                 let lit = format_pgvector_literal(&norm);
                 tx.execute(
                     "INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6::text::vector, now())",
+                     SELECT $1, $2, $3, $4, $5, $6::text::vector, now()
+                     WHERE EXISTS (
+                         SELECT 1 FROM fs_files f
+                         WHERE f.workspace_id = $1 AND f.path = $2 AND f.sha256 = $4
+                     )",
                     &[&workspace_id, &rel_path, &ch.chunk_index, &sha256, &ch.content, &lit],
                 )
                 .await
@@ -1332,7 +1653,11 @@ impl BrainFsStore for PostgresStore {
             } else {
                 tx.execute(
                     "INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, NULL, now())",
+                     SELECT $1, $2, $3, $4, $5, NULL, now()
+                     WHERE EXISTS (
+                         SELECT 1 FROM fs_files f
+                         WHERE f.workspace_id = $1 AND f.path = $2 AND f.sha256 = $4
+                     )",
                     &[&workspace_id, &rel_path, &ch.chunk_index, &sha256, &ch.content],
                 )
                 .await
@@ -1364,11 +1689,15 @@ impl BrainFsStore for PostgresStore {
         } else {
             client
                 .query(
-                    "SELECT path, chunk_index, sha256, content
-                     FROM fs_chunks
-                     WHERE workspace_id = $1
-                       AND tsv @@ websearch_to_tsquery('english', $2)
-                     ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', $2)) DESC, path ASC, chunk_index ASC
+                    "SELECT c.path, c.chunk_index, c.sha256, c.content
+                     FROM fs_chunks c
+                     INNER JOIN fs_files f
+                       ON f.workspace_id = c.workspace_id
+                      AND f.path = c.path
+                      AND f.sha256 = c.sha256
+                     WHERE c.workspace_id = $1
+                       AND c.tsv @@ websearch_to_tsquery('english', $2)
+                     ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
                      LIMIT $3",
                     &[&workspace_id, &query, &candidate_cap],
                 )
@@ -1386,10 +1715,14 @@ impl BrainFsStore for PostgresStore {
             let lit = format_pgvector_literal(&norm);
             let vec_rows = client
                 .query(
-                    "SELECT path, chunk_index, sha256, content
-                     FROM fs_chunks
-                     WHERE workspace_id = $1 AND embedding IS NOT NULL
-                     ORDER BY embedding <=> $2::text::vector ASC, path ASC, chunk_index ASC
+                    "SELECT c.path, c.chunk_index, c.sha256, c.content
+                     FROM fs_chunks c
+                     INNER JOIN fs_files f
+                       ON f.workspace_id = c.workspace_id
+                      AND f.path = c.path
+                      AND f.sha256 = c.sha256
+                     WHERE c.workspace_id = $1 AND c.embedding IS NOT NULL
+                     ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
                      LIMIT $3",
                     &[&workspace_id, &lit, &candidate_cap],
                 )
@@ -1472,6 +1805,12 @@ pub fn parse_commit_rpc_result(res: Value) -> Result<CommitTurnOutcome, BrainFsE
                 .unwrap_or("")
                 .to_string(),
         }),
+        "invalid_argument" => Err(BrainFsError::InvalidArgument(
+            res.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid commit mutation")
+                .to_string(),
+        )),
         other => Err(BrainFsError::Storage(format!(
             "commit turn returned error '{other}': {res}"
         ))),
@@ -1486,10 +1825,15 @@ pub fn parse_commit_rpc_result(res: Value) -> Result<CommitTurnOutcome, BrainFsE
 struct MemoryState {
     next_commit_id: i64,
     blobs: BTreeMap<String, MemoryBlob>,
+    workspace_blobs: BTreeSet<(String, String)>,
+    workspace_blob_pending: BTreeMap<(String, String), DateTime<Utc>>,
     workspaces: BTreeMap<String, WorkspaceStat>,
     files: BTreeMap<(String, String), FileEntry>,
     commits: Vec<CommitSummary>,
+    commit_req_sha: BTreeMap<i64, String>,
     changes: Vec<CommitChange>,
+    coalesced_keys: BTreeSet<(i64, String)>,
+    physical_ops: BTreeMap<(i64, String), String>,
     claims: Vec<PathClaim>,
     sessions: BTreeMap<(String, String), GatewaySessionRecord>,
     chunks: BTreeMap<(String, String, i32), MemoryChunk>,
@@ -1501,6 +1845,7 @@ struct MemoryBlob {
     inline: Option<Vec<u8>>,
     storage_key: Option<String>,
     pending_until: Option<DateTime<Utc>>,
+    gc_locked_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -1541,6 +1886,7 @@ impl BrainFsStore for MemoryStore {
                 max_bytes,
                 used_bytes: 0,
                 head_commit_id: 0,
+                pruned_through_commit_id: 0,
                 updated_at: Utc::now(),
             });
         Ok(entry.clone())
@@ -1556,6 +1902,7 @@ impl BrainFsStore for MemoryStore {
 
     async fn stage_blob(
         &self,
+        workspace_id: &str,
         bytes: &[u8],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<BlobInfo, BrainFsError> {
@@ -1563,20 +1910,41 @@ impl BrainFsStore for MemoryStore {
         let byte_size = bytes.len() as u64;
         if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
             let mut st = self.state.lock().await;
-            st.blobs
-                .entry(digest.clone())
-                .or_insert_with(|| MemoryBlob {
+            let ws_refs = st
+                .files
+                .values()
+                .filter(|f| f.workspace_id == workspace_id && f.sha256 == digest)
+                .count()
+                + st.changes
+                    .iter()
+                    .filter(|c| {
+                        c.workspace_id == workspace_id
+                            && (c.sha256.as_deref() == Some(digest.as_str())
+                                || c.previous_sha256.as_deref() == Some(digest.as_str()))
+                    })
+                    .count();
+            st.blobs.insert(
+                digest.clone(),
+                MemoryBlob {
                     byte_size,
                     inline: Some(bytes.to_vec()),
                     storage_key: None,
                     pending_until: Some(Utc::now() + Duration::minutes(15)),
-                });
+                    gc_locked_until: None,
+                },
+            );
+            st.workspace_blobs
+                .insert((workspace_id.to_string(), digest.clone()));
+            st.workspace_blob_pending.insert(
+                (workspace_id.to_string(), digest.clone()),
+                Utc::now() + Duration::minutes(15),
+            );
             Ok(BlobInfo {
                 sha256: digest,
                 byte_size,
                 inline_bytes: bytes.len(),
                 storage_key: None,
-                ref_count: 0,
+                ref_count: ws_refs as i64,
             })
         } else {
             let Some(store) = object_store else {
@@ -1584,39 +1952,120 @@ impl BrainFsStore for MemoryStore {
                     "blob '{digest}' exceeds inline threshold and no objectStore configured"
                 )));
             };
+            let (target_key, was_gc_locked, ws_refs) = {
+                let mut st = self.state.lock().await;
+                let ws_refs = st
+                    .files
+                    .values()
+                    .filter(|f| f.workspace_id == workspace_id && f.sha256 == digest)
+                    .count()
+                    + st.changes
+                        .iter()
+                        .filter(|c| {
+                            c.workspace_id == workspace_id
+                                && (c.sha256.as_deref() == Some(digest.as_str())
+                                    || c.previous_sha256.as_deref() == Some(digest.as_str()))
+                        })
+                        .count();
+                if let Some(existing) = st.blobs.get_mut(&digest) {
+                    if existing.gc_locked_until.is_some() {
+                        (
+                            format!("{digest}-{}", uuid::Uuid::new_v4().simple()),
+                            true,
+                            ws_refs,
+                        )
+                    } else {
+                        existing.pending_until = Some(Utc::now() + Duration::minutes(15));
+                        let key = existing
+                            .storage_key
+                            .clone()
+                            .unwrap_or_else(|| digest.clone());
+                        (key, false, ws_refs)
+                    }
+                } else {
+                    st.blobs.insert(
+                        digest.clone(),
+                        MemoryBlob {
+                            byte_size,
+                            inline: None,
+                            storage_key: Some(digest.clone()),
+                            pending_until: Some(Utc::now() + Duration::minutes(15)),
+                            gc_locked_until: None,
+                        },
+                    );
+                    (digest.clone(), false, ws_refs)
+                }
+            };
+            store.put(&target_key, bytes).await?;
             {
                 let mut st = self.state.lock().await;
-                st.blobs
-                    .entry(digest.clone())
-                    .or_insert_with(|| MemoryBlob {
-                        byte_size,
-                        inline: None,
-                        storage_key: Some(digest.clone()),
-                        pending_until: Some(Utc::now() + Duration::minutes(15)),
-                    });
+                if was_gc_locked || !st.blobs.contains_key(&digest) {
+                    st.blobs.insert(
+                        digest.clone(),
+                        MemoryBlob {
+                            byte_size,
+                            inline: None,
+                            storage_key: Some(target_key.clone()),
+                            pending_until: Some(Utc::now() + Duration::minutes(15)),
+                            gc_locked_until: None,
+                        },
+                    );
+                }
+                st.workspace_blobs
+                    .insert((workspace_id.to_string(), digest.clone()));
+                st.workspace_blob_pending.insert(
+                    (workspace_id.to_string(), digest.clone()),
+                    Utc::now() + Duration::minutes(15),
+                );
             }
-            store.put(&digest, bytes).await?;
             Ok(BlobInfo {
-                sha256: digest.clone(),
+                sha256: digest,
                 byte_size,
                 inline_bytes: 0,
-                storage_key: Some(digest),
-                ref_count: 0,
+                storage_key: Some(target_key),
+                ref_count: ws_refs as i64,
             })
         }
     }
 
-    async fn inspect_blob(&self, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError> {
+    async fn inspect_blob(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+    ) -> Result<Option<BlobInfo>, BrainFsError> {
         let st = self.state.lock().await;
+        let authorized = st
+            .workspace_blobs
+            .contains(&(workspace_id.to_string(), sha256.to_string()))
+            || st
+                .files
+                .values()
+                .any(|f| f.workspace_id == workspace_id && f.sha256 == sha256)
+            || st.changes.iter().any(|c| {
+                c.workspace_id == workspace_id
+                    && (c.sha256.as_deref() == Some(sha256)
+                        || c.previous_sha256.as_deref() == Some(sha256))
+            });
+        if !authorized {
+            return Ok(None);
+        }
         let Some(b) = st.blobs.get(sha256) else {
             return Ok(None);
         };
-        let refs = st.files.values().filter(|f| f.sha256 == sha256).count()
+        if b.gc_locked_until.is_some() {
+            return Ok(None);
+        }
+        let refs = st
+            .files
+            .values()
+            .filter(|f| f.workspace_id == workspace_id && f.sha256 == sha256)
+            .count()
             + st.changes
                 .iter()
                 .filter(|c| {
-                    c.sha256.as_deref() == Some(sha256)
-                        || c.previous_sha256.as_deref() == Some(sha256)
+                    c.workspace_id == workspace_id
+                        && (c.sha256.as_deref() == Some(sha256)
+                            || c.previous_sha256.as_deref() == Some(sha256))
                 })
                 .count();
         Ok(Some(BlobInfo {
@@ -1626,6 +2075,24 @@ impl BrainFsStore for MemoryStore {
             storage_key: b.storage_key.clone(),
             ref_count: refs as i64,
         }))
+    }
+
+    async fn max_checkpoint_seq(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<i32, BrainFsError> {
+        let st = self.state.lock().await;
+        Ok(st
+            .commits
+            .iter()
+            .filter(|c| {
+                c.workspace_id == workspace_id && c.session_id == session_id && c.turn_id == turn_id
+            })
+            .map(|c| c.checkpoint_seq)
+            .max()
+            .unwrap_or(0))
     }
 
     async fn read_blob_authorized(
@@ -1725,9 +2192,19 @@ impl BrainFsStore for MemoryStore {
                 max_bytes: input.default_max_bytes,
                 used_bytes: 0,
                 head_commit_id: 0,
+                pruned_through_commit_id: 0,
                 updated_at: now,
             })
             .clone();
+
+        let req_sha = sha256_hex(
+            format!(
+                "{}\n{}",
+                input.message,
+                serde_json::to_string(&input.mutations).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
 
         if let Some(existing) = st.commits.iter().find(|c| {
             c.workspace_id == input.workspace_id
@@ -1735,6 +2212,16 @@ impl BrainFsStore for MemoryStore {
                 && c.turn_id == input.turn_id
                 && c.checkpoint_seq == input.checkpoint_seq
         }) {
+            if st
+                .commit_req_sha
+                .get(&existing.commit_id)
+                .is_some_and(|prev| prev != &req_sha)
+            {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "turn '{}' for session '{}' was already committed with different mutations; use a distinct turnId",
+                    input.turn_id, input.session_id
+                )));
+            }
             return Ok(CommitTurnOutcome {
                 commit_id: existing.commit_id,
                 parent_commit_id: existing.parent_commit_id,
@@ -1744,19 +2231,39 @@ impl BrainFsStore for MemoryStore {
             });
         }
 
+        let mut seen_mut_paths = BTreeSet::new();
+        for m in &input.mutations {
+            if !seen_mut_paths.insert(m.path.clone()) {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "duplicate target path '{}' in commit mutations",
+                    m.path
+                )));
+            }
+        }
         st.claims.retain(|c| c.expires_at > now);
         for m in &input.mutations {
             let abs = format!("/{}", m.path);
             for claim in &st.claims {
-                if claim.workspace_id == input.workspace_id
-                    && claim.session_id != input.session_id
-                    && pattern_matches_abs_path(&claim.pattern, &abs)?
+                if claim.workspace_id == input.workspace_id && claim.session_id != input.session_id
                 {
-                    return Err(BrainFsError::PathClaimed {
-                        path: m.path.clone(),
-                        session_id: claim.session_id.clone(),
-                        pattern: claim.pattern.clone(),
-                    });
+                    if pattern_matches_abs_path(&claim.pattern, &abs)? {
+                        return Err(BrainFsError::PathClaimed {
+                            path: m.path.clone(),
+                            session_id: claim.session_id.clone(),
+                            pattern: claim.pattern.clone(),
+                        });
+                    }
+                    if m.op == "rename"
+                        && !m.copy_source
+                        && let Some(from_p) = &m.from_path
+                        && pattern_matches_abs_path(&claim.pattern, &format!("/{from_p}"))?
+                    {
+                        return Err(BrainFsError::PathClaimed {
+                            path: from_p.clone(),
+                            session_id: claim.session_id.clone(),
+                            pattern: claim.pattern.clone(),
+                        });
+                    }
                 }
             }
             if m.check_expected {
@@ -1772,19 +2279,124 @@ impl BrainFsStore for MemoryStore {
                     });
                 }
             }
+            if m.op == "rename" {
+                let from_path = m.from_path.clone().unwrap_or_default();
+                let Some(src) = st
+                    .files
+                    .get(&(input.workspace_id.clone(), from_path.clone()))
+                else {
+                    return Err(BrainFsError::NotFound { path: from_path });
+                };
+                if m.check_source_expected
+                    && m.source_expected_sha256.as_deref() != Some(src.sha256.as_str())
+                {
+                    return Err(BrainFsError::CasConflict {
+                        path: from_path,
+                        expected: m.source_expected_sha256.clone(),
+                        actual: Some(src.sha256.clone()),
+                    });
+                }
+                if let Some(ref sym_t) = m
+                    .symlink_target
+                    .clone()
+                    .or_else(|| src.symlink_target.clone())
+                {
+                    crate::vfs::resolve_symlink_rel(
+                        &m.path,
+                        sym_t,
+                        crate::PathViolationContext::Write,
+                    )?;
+                }
+                if m.sha256.is_none()
+                    && st
+                        .blobs
+                        .get(&src.sha256)
+                        .is_none_or(|b| b.gc_locked_until.is_some())
+                {
+                    return Err(BrainFsError::NotFound { path: from_path });
+                }
+            }
+            if m.op == "write" || (m.op == "rename" && m.sha256.is_some()) {
+                if let Some(ref sym_t) = m.symlink_target {
+                    crate::vfs::resolve_symlink_rel(
+                        &m.path,
+                        sym_t,
+                        crate::PathViolationContext::Write,
+                    )?;
+                }
+                let Some(sha) = &m.sha256 else {
+                    return Err(BrainFsError::InvalidArgument(
+                        "write mutation requires sha256".to_string(),
+                    ));
+                };
+                let Some(blob) = st.blobs.get(sha) else {
+                    return Err(BrainFsError::NotFound {
+                        path: m.path.clone(),
+                    });
+                };
+                if blob.gc_locked_until.is_some() {
+                    return Err(BrainFsError::NotFound {
+                        path: m.path.clone(),
+                    });
+                }
+                let authorized = st
+                    .workspace_blobs
+                    .contains(&(input.workspace_id.clone(), sha.clone()))
+                    || st
+                        .files
+                        .values()
+                        .any(|f| f.workspace_id == input.workspace_id && &f.sha256 == sha)
+                    || st.changes.iter().any(|c| {
+                        c.workspace_id == input.workspace_id
+                            && (c.sha256.as_ref() == Some(sha)
+                                || c.previous_sha256.as_ref() == Some(sha))
+                    });
+                if !authorized {
+                    return Err(BrainFsError::NotFound {
+                        path: m.path.clone(),
+                    });
+                }
+                if let Some(client_sz) = m.byte_size
+                    && client_sz != blob.byte_size
+                {
+                    return Err(BrainFsError::InvalidArgument(format!(
+                        "byteSize mismatch for {sha}: got {client_sz}, actual {}",
+                        blob.byte_size
+                    )));
+                }
+            }
         }
 
+        let pre_files = st.files.clone();
         let mut next_files = st.files.clone();
         let commit_id = st.next_commit_id + 1;
-        let mut staged_changes = Vec::new();
+        let mut staged_by_path: BTreeMap<String, CommitChange> = BTreeMap::new();
+        let mut new_coalesced_keys: BTreeSet<(i64, String)> = BTreeSet::new();
+        let mut new_physical_ops: BTreeMap<(i64, String), String> = BTreeMap::new();
+
+        // Vacate non-copy rename sources before applying writes/renames into targets
+        for m in &input.mutations {
+            if m.op == "rename"
+                && !m.copy_source
+                && let Some(from_p) = &m.from_path
+                && from_p != &m.path
+            {
+                next_files.remove(&(input.workspace_id.clone(), from_p.clone()));
+            }
+        }
 
         for m in &input.mutations {
             match m.op.as_str() {
                 "write" => {
                     let sha = m.sha256.clone().unwrap_or_default();
-                    let sz = m.byte_size.unwrap_or(0);
-                    let mode = m.mode.unwrap_or(MODE_FILE_DEFAULT);
-                    let prev = next_files
+                    let sz = st.blobs.get(&sha).map_or(0, |b| b.byte_size);
+                    let default_mode = if m.symlink_target.is_some() {
+                        crate::vfs::MODE_SYMLINK
+                    } else {
+                        MODE_FILE_DEFAULT
+                    };
+                    let mode = m.mode.unwrap_or(default_mode);
+                    let prev = pre_files
                         .get(&(input.workspace_id.clone(), m.path.clone()))
                         .map(|f| f.sha256.clone());
                     next_files.insert(
@@ -1800,52 +2412,66 @@ impl BrainFsStore for MemoryStore {
                             updated_at: now,
                         },
                     );
-                    staged_changes.push(CommitChange {
-                        commit_id,
-                        workspace_id: input.workspace_id.clone(),
-                        path: m.path.clone(),
-                        previous_path: None,
-                        op: "write".to_string(),
-                        sha256: Some(sha),
-                        previous_sha256: prev,
-                        mode,
-                        symlink_target: m.symlink_target.clone(),
-                        byte_size: sz,
-                    });
-                }
-                "delete" => {
-                    if let Some(removed) =
-                        next_files.remove(&(input.workspace_id.clone(), m.path.clone()))
-                    {
-                        staged_changes.push(CommitChange {
+                    st.workspace_blobs
+                        .insert((input.workspace_id.clone(), sha.clone()));
+                    staged_by_path.insert(
+                        m.path.clone(),
+                        CommitChange {
                             commit_id,
                             workspace_id: input.workspace_id.clone(),
                             path: m.path.clone(),
                             previous_path: None,
-                            op: "delete".to_string(),
-                            sha256: None,
-                            previous_sha256: Some(removed.sha256),
-                            mode: removed.mode,
-                            symlink_target: removed.symlink_target,
-                            byte_size: 0,
-                        });
+                            op: "write".to_string(),
+                            sha256: Some(sha),
+                            previous_sha256: prev,
+                            mode,
+                            symlink_target: m.symlink_target.clone(),
+                            byte_size: sz,
+                        },
+                    );
+                }
+                "delete" => {
+                    let _ = next_files.remove(&(input.workspace_id.clone(), m.path.clone()));
+                    if let Some(removed) =
+                        pre_files.get(&(input.workspace_id.clone(), m.path.clone()))
+                        && !staged_by_path
+                            .get(&m.path)
+                            .is_some_and(|ch| ch.op != "delete")
+                    {
+                        staged_by_path.insert(
+                            m.path.clone(),
+                            CommitChange {
+                                commit_id,
+                                workspace_id: input.workspace_id.clone(),
+                                path: m.path.clone(),
+                                previous_path: None,
+                                op: "delete".to_string(),
+                                sha256: None,
+                                previous_sha256: Some(removed.sha256.clone()),
+                                mode: removed.mode,
+                                symlink_target: removed.symlink_target.clone(),
+                                byte_size: 0,
+                            },
+                        );
                     }
                 }
                 "rename" => {
                     let from_path = m.from_path.clone().unwrap_or_default();
-                    let Some(src) = next_files
+                    let Some(src) = pre_files
                         .get(&(input.workspace_id.clone(), from_path.clone()))
                         .cloned()
                     else {
                         return Err(BrainFsError::NotFound { path: from_path });
                     };
-                    if !m.copy_source && from_path != m.path {
-                        next_files.remove(&(input.workspace_id.clone(), from_path.clone()));
-                    }
-                    let sha = m.sha256.clone().unwrap_or_else(|| src.sha256.clone());
-                    let sz = m.byte_size.unwrap_or(src.byte_size);
+                    let (sha, sz) = match &m.sha256 {
+                        Some(s) => {
+                            let bsz = st.blobs.get(s).map_or(src.byte_size, |b| b.byte_size);
+                            (s.clone(), bsz)
+                        }
+                        None => (src.sha256.clone(), src.byte_size),
+                    };
                     let mode = m.mode.unwrap_or(src.mode);
-                    let prev_target = next_files
+                    let prev_target = pre_files
                         .get(&(input.workspace_id.clone(), m.path.clone()))
                         .map(|f| f.sha256.clone())
                         .or(Some(src.sha256));
@@ -1862,22 +2488,127 @@ impl BrainFsStore for MemoryStore {
                             updated_at: now,
                         },
                     );
-                    staged_changes.push(CommitChange {
-                        commit_id,
-                        workspace_id: input.workspace_id.clone(),
-                        path: m.path.clone(),
-                        previous_path: Some(from_path),
-                        op: "rename".to_string(),
-                        sha256: Some(sha),
-                        previous_sha256: prev_target,
-                        mode,
-                        symlink_target: m.symlink_target.clone().or(src.symlink_target),
-                        byte_size: sz,
-                    });
+                    st.workspace_blobs
+                        .insert((input.workspace_id.clone(), sha.clone()));
+                    staged_by_path.insert(
+                        m.path.clone(),
+                        CommitChange {
+                            commit_id,
+                            workspace_id: input.workspace_id.clone(),
+                            path: m.path.clone(),
+                            previous_path: Some(from_path),
+                            op: "rename".to_string(),
+                            sha256: Some(sha),
+                            previous_sha256: prev_target,
+                            mode,
+                            symlink_target: m.symlink_target.clone().or(src.symlink_target),
+                            byte_size: sz,
+                        },
+                    );
                 }
                 _ => {}
             }
         }
+
+        // Enforce POSIX file/directory prefix exclusivity across next_files
+        for m in &input.mutations {
+            if m.op == "delete" {
+                continue;
+            }
+            let p = &m.path;
+            let p_slash = format!("{p}/");
+            for (ws_k, other_p) in next_files.keys() {
+                if ws_k != &input.workspace_id || other_p == p {
+                    continue;
+                }
+                let other_slash = format!("{other_p}/");
+                if p.starts_with(&other_slash) || other_p.starts_with(&p_slash) {
+                    return Err(BrainFsError::InvalidArgument(format!(
+                        "path '{p}' conflicts with existing file or symlink prefix '{other_p}'"
+                    )));
+                }
+            }
+        }
+
+        if input.checkpoint_seq == 0 {
+            let mut cp_commits: Vec<(i32, i64)> = st
+                .commits
+                .iter()
+                .filter(|c| {
+                    c.workspace_id == input.workspace_id
+                        && c.session_id == input.session_id
+                        && c.turn_id == input.turn_id
+                        && c.checkpoint_seq >= 1
+                        && c.superseded_by.is_none()
+                })
+                .map(|c| (c.checkpoint_seq, c.commit_id))
+                .collect();
+            cp_commits.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            for (_, cp_cid) in cp_commits {
+                let cp_changes: Vec<CommitChange> = st
+                    .changes
+                    .iter()
+                    .filter(|cc| cc.workspace_id == input.workspace_id && cc.commit_id == cp_cid)
+                    .cloned()
+                    .collect();
+                for ch in cp_changes {
+                    let overridden_externally = st.changes.iter().any(|ext_cc| {
+                        ext_cc.workspace_id == input.workspace_id
+                            && (ext_cc.path == ch.path
+                                || ext_cc.previous_path.as_deref() == Some(ch.path.as_str()))
+                            && ext_cc.commit_id > cp_cid
+                            && st
+                                .commits
+                                .iter()
+                                .find(|c| c.commit_id == ext_cc.commit_id)
+                                .is_some_and(|c| {
+                                    !(c.session_id == input.session_id
+                                        && c.turn_id == input.turn_id)
+                                })
+                    });
+                    let vacated_later_in_turn = st.changes.iter().any(|self_cc| {
+                        self_cc.workspace_id == input.workspace_id
+                            && self_cc.commit_id > cp_cid
+                            && (self_cc.previous_path.as_deref() == Some(ch.path.as_str())
+                                || (self_cc.path == ch.path && self_cc.op == "delete"))
+                            && st
+                                .commits
+                                .iter()
+                                .find(|c| c.commit_id == self_cc.commit_id)
+                                .is_some_and(|c| {
+                                    c.session_id == input.session_id && c.turn_id == input.turn_id
+                                })
+                    }) || staged_by_path.values().any(|cur| {
+                        cur.previous_path.as_deref() == Some(ch.path.as_str())
+                            || (cur.path == ch.path && cur.op == "delete")
+                    });
+                    if overridden_externally || vacated_later_in_turn {
+                        continue;
+                    }
+                    if let Some(cur) = staged_by_path.get_mut(&ch.path) {
+                        if cur.op != "delete" && ch.previous_path.is_some() {
+                            let key = (commit_id, ch.path.clone());
+                            if !new_coalesced_keys.contains(&key) {
+                                new_physical_ops
+                                    .entry(key)
+                                    .or_insert_with(|| cur.op.clone());
+                            }
+                            if cur.previous_path.is_none() {
+                                cur.previous_path = ch.previous_path;
+                            }
+                            if ch.op == "rename" && cur.op == "write" {
+                                cur.op = "rename".to_string();
+                            }
+                        }
+                    } else {
+                        new_coalesced_keys.insert((commit_id, ch.path.clone()));
+                        staged_by_path.insert(ch.path.clone(), CommitChange { commit_id, ..ch });
+                    }
+                }
+            }
+        }
+        let staged_changes: Vec<CommitChange> = staged_by_path.into_values().collect();
 
         let new_used: u64 = next_files
             .values()
@@ -1905,11 +2636,23 @@ impl BrainFsStore for MemoryStore {
             }
         }
         for ch in &staged_changes {
-            if let Some(sha) = &ch.sha256
-                && let Some(b) = st.blobs.get_mut(sha)
-            {
-                b.pending_until = None;
+            if let Some(sha) = &ch.sha256 {
+                if let Some(b) = st.blobs.get_mut(sha) {
+                    b.pending_until = None;
+                }
+                st.workspace_blob_pending
+                    .remove(&(input.workspace_id.clone(), sha.clone()));
             }
+        }
+        st.commit_req_sha.insert(commit_id, req_sha);
+        let invalidated_paths: BTreeSet<String> = staged_changes
+            .iter()
+            .flat_map(|ch| std::iter::once(ch.path.clone()).chain(ch.previous_path.iter().cloned()))
+            .collect();
+        if !invalidated_paths.is_empty() {
+            let ws_id = input.workspace_id.clone();
+            st.chunks
+                .retain(|(ws, p, _), _| !(ws == &ws_id && invalidated_paths.contains(p)));
         }
         st.commits.push(CommitSummary {
             commit_id,
@@ -1923,6 +2666,8 @@ impl BrainFsStore for MemoryStore {
             message: input.message,
             created_at: now,
         });
+        st.coalesced_keys.extend(new_coalesced_keys);
+        st.physical_ops.extend(new_physical_ops);
         st.changes.extend(staged_changes);
         if let Some(ws_mut) = st.workspaces.get_mut(&input.workspace_id) {
             ws_mut.used_bytes = new_used;
@@ -1945,20 +2690,33 @@ impl BrainFsStore for MemoryStore {
         retain_commits: usize,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<GcResult, BrainFsError> {
-        let to_delete: Vec<(String, Option<String>)> = {
+        let to_delete: Vec<String> = {
             let mut st = self.state.lock().await;
-            let head = st
-                .workspaces
-                .get(workspace_id)
-                .map_or(0, |w| w.head_commit_id);
-            let cutoff = head.saturating_sub(retain_commits as i64);
+            let ws_non_superseded: Vec<i64> = st
+                .commits
+                .iter()
+                .rev()
+                .filter(|c| c.workspace_id == workspace_id && c.superseded_by.is_none())
+                .map(|c| c.commit_id)
+                .collect();
+            let cutoff_opt = ws_non_superseded.get(retain_commits).copied();
+            if let Some(cutoff) = cutoff_opt
+                && let Some(ws_mut) = st.workspaces.get_mut(workspace_id)
+                && cutoff > ws_mut.pruned_through_commit_id
+            {
+                ws_mut.pruned_through_commit_id = cutoff;
+            }
             let live_pairs: BTreeSet<(String, String, String)> = st
                 .files
                 .values()
                 .map(|f| (f.workspace_id.clone(), f.path.clone(), f.sha256.clone()))
                 .collect();
             st.changes.retain(|cc| {
-                if cc.workspace_id != workspace_id || cc.commit_id > cutoff {
+                if cc.workspace_id != workspace_id {
+                    return true;
+                }
+                let prune_cutoff = cutoff_opt.is_some_and(|cutoff| cc.commit_id <= cutoff);
+                if !prune_cutoff {
                     return true;
                 }
                 cc.sha256.as_ref().is_some_and(|sha| {
@@ -1978,27 +2736,84 @@ impl BrainFsStore for MemoryStore {
                 )
                 .collect();
 
+            let ws_pending_shas: BTreeSet<String> = st
+                .workspace_blob_pending
+                .iter()
+                .filter(|(_, exp)| **exp > now)
+                .map(|((_, s), _)| s.clone())
+                .collect();
+
             let mut candidates = Vec::new();
             for (sha, b) in &st.blobs {
-                let pending = b.pending_until.is_some_and(|p| p > now);
+                let pending = b.pending_until.is_some_and(|p| p > now)
+                    || b.gc_locked_until.is_some_and(|l| l > now)
+                    || ws_pending_shas.contains(sha);
                 if !pending && !referenced.contains(sha) {
-                    candidates.push((sha.clone(), b.storage_key.clone()));
+                    candidates.push(sha.clone());
                 }
-            }
-            for (sha, _) in &candidates {
-                st.blobs.remove(sha);
             }
             candidates
         };
 
         let mut deleted_blobs = Vec::with_capacity(to_delete.len());
-        for (sha, storage_key) in to_delete {
-            if let Some(key) = storage_key
-                && let Some(store) = object_store
-            {
-                store.delete(&key).await?;
+        for sha in to_delete {
+            let claimed_key = {
+                let mut st = self.state.lock().await;
+                let now = Utc::now();
+                let still_ref = st.files.values().any(|f| f.sha256 == sha)
+                    || st.changes.iter().any(|c| {
+                        c.sha256.as_ref() == Some(&sha) || c.previous_sha256.as_ref() == Some(&sha)
+                    })
+                    || st
+                        .workspace_blob_pending
+                        .iter()
+                        .any(|((_, s), exp)| s == &sha && *exp > now);
+                if still_ref {
+                    continue;
+                }
+                let Some(b) = st.blobs.get_mut(&sha) else {
+                    continue;
+                };
+                if b.pending_until.is_some_and(|p| p > now)
+                    || b.gc_locked_until.is_some_and(|l| l > now)
+                {
+                    continue;
+                }
+                if b.storage_key.is_none() {
+                    st.blobs.remove(&sha);
+                    deleted_blobs.push(sha);
+                    continue;
+                }
+                b.gc_locked_until = Some(now + Duration::seconds(60));
+                b.storage_key.clone()
+            };
+            if let Some(key) = claimed_key {
+                if let Some(store) = object_store
+                    && let Err(err) = store.delete(&key).await
+                {
+                    let mut st = self.state.lock().await;
+                    if let Some(b) = st.blobs.get_mut(&sha)
+                        && b.storage_key.as_deref() == Some(key.as_str())
+                    {
+                        b.gc_locked_until = None;
+                    }
+                    return Err(err);
+                }
+                let mut st = self.state.lock().await;
+                let still_ref = st.files.values().any(|f| f.sha256 == sha)
+                    || st.changes.iter().any(|c| {
+                        c.sha256.as_ref() == Some(&sha) || c.previous_sha256.as_ref() == Some(&sha)
+                    });
+                if !still_ref
+                    && st.blobs.get(&sha).is_some_and(|b| {
+                        b.gc_locked_until.is_some()
+                            && b.storage_key.as_deref() == Some(key.as_str())
+                    })
+                {
+                    st.blobs.remove(&sha);
+                    deleted_blobs.push(sha);
+                }
             }
-            deleted_blobs.push(sha);
         }
         Ok(GcResult { deleted_blobs })
     }
@@ -2054,11 +2869,15 @@ impl BrainFsStore for MemoryStore {
         &self,
         workspace_id: &str,
         claim_id: Uuid,
+        session_id: Option<&str>,
     ) -> Result<bool, BrainFsError> {
         let mut st = self.state.lock().await;
         let before = st.claims.len();
-        st.claims
-            .retain(|c| !(c.workspace_id == workspace_id && c.claim_id == claim_id));
+        st.claims.retain(|c| {
+            !(c.workspace_id == workspace_id
+                && c.claim_id == claim_id
+                && session_id.is_none_or(|sid| c.session_id == sid))
+        });
         Ok(st.claims.len() < before)
     }
 
@@ -2096,11 +2915,10 @@ impl BrainFsStore for MemoryStore {
         limit: usize,
     ) -> Result<Vec<FileRevision>, BrainFsError> {
         let st = self.state.lock().await;
-        let superseded: BTreeSet<i64> = st
+        let superseded_map: BTreeMap<i64, i64> = st
             .commits
             .iter()
-            .filter(|c| c.superseded_by.is_some())
-            .map(|c| c.commit_id)
+            .filter_map(|c| c.superseded_by.map(|sup| (c.commit_id, sup)))
             .collect();
 
         let mut current = rel_path.to_string();
@@ -2116,7 +2934,13 @@ impl BrainFsStore for MemoryStore {
                     cc.workspace_id == workspace_id
                         && cc.path == current
                         && cc.commit_id < before_commit
-                        && !superseded.contains(&cc.commit_id)
+                        && superseded_map.get(&cc.commit_id).is_none_or(|sup_cid| {
+                            !st.changes.iter().any(|cc2| {
+                                cc2.workspace_id == workspace_id
+                                    && cc2.commit_id == *sup_cid
+                                    && cc2.path == cc.path
+                            })
+                        })
                 })
                 .collect();
             if matching.is_empty() {
@@ -2180,26 +3004,39 @@ impl BrainFsStore for MemoryStore {
         Ok(st
             .commits
             .iter()
-            .filter(|c| {
-                c.workspace_id == workspace_id
-                    && c.commit_id > since_commit_id
-                    && c.superseded_by.is_none()
-            })
-            .take(limit.max(1))
-            .map(|c| CommitEvent {
-                commit_id: c.commit_id,
-                workspace_id: c.workspace_id.clone(),
-                session_id: c.session_id.clone(),
-                turn_id: c.turn_id.clone(),
-                message: c.message.clone(),
-                created_at: c.created_at,
-                changes: st
+            .filter(|c| c.workspace_id == workspace_id && c.commit_id > since_commit_id)
+            .filter_map(|c| {
+                let changes: Vec<CommitChange> = st
                     .changes
                     .iter()
-                    .filter(|ch| ch.workspace_id == workspace_id && ch.commit_id == c.commit_id)
-                    .cloned()
-                    .collect(),
+                    .filter(|ch| {
+                        ch.workspace_id == workspace_id
+                            && ch.commit_id == c.commit_id
+                            && !st.coalesced_keys.contains(&(ch.commit_id, ch.path.clone()))
+                    })
+                    .map(|ch| {
+                        let mut mapped = ch.clone();
+                        if let Some(phys) = st.physical_ops.get(&(ch.commit_id, ch.path.clone())) {
+                            mapped.op = phys.clone();
+                            mapped.previous_path = None;
+                        }
+                        mapped
+                    })
+                    .collect();
+                if changes.is_empty() {
+                    return None;
+                }
+                Some(CommitEvent {
+                    commit_id: c.commit_id,
+                    workspace_id: c.workspace_id.clone(),
+                    session_id: c.session_id.clone(),
+                    turn_id: c.turn_id.clone(),
+                    message: c.message.clone(),
+                    created_at: c.created_at,
+                    changes,
+                })
             })
+            .take(limit.max(1))
             .collect())
     }
 
@@ -2210,17 +3047,26 @@ impl BrainFsStore for MemoryStore {
         max_expires_at: DateTime<Utc>,
     ) -> Result<GatewaySessionRecord, BrainFsError> {
         let mut st = self.state.lock().await;
+        let key = (workspace_id.to_string(), session_id.to_string());
+        if let Some(existing) = st.sessions.get(&key)
+            && existing.revoked_at.is_some()
+        {
+            return Err(BrainFsError::InvalidArgument(format!(
+                "gateway session '{session_id}' has been revoked and cannot be re-minted"
+            )));
+        }
+        let created_at = st
+            .sessions
+            .get(&key)
+            .map_or_else(Utc::now, |ex| ex.created_at);
         let rec = GatewaySessionRecord {
             workspace_id: workspace_id.to_string(),
             session_id: session_id.to_string(),
             max_expires_at,
             revoked_at: None,
-            created_at: Utc::now(),
+            created_at,
         };
-        st.sessions.insert(
-            (workspace_id.to_string(), session_id.to_string()),
-            rec.clone(),
-        );
+        st.sessions.insert(key, rec.clone());
         Ok(rec)
     }
 

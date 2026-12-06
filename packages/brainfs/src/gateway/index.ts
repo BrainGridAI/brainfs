@@ -195,7 +195,9 @@ export function createGatewayHandler(options: CreateGatewayOptions): GatewayFetc
       const rawLastId =
         url.searchParams.get("Last-Event-ID") ??
         url.searchParams.get("last_event_id") ??
-        url.searchParams.get("lastEventId");
+        url.searchParams.get("lastEventId") ??
+        url.searchParams.get("since_commit") ??
+        url.searchParams.get("sinceCommit");
       const parsedLastId =
         rawLastId !== null && rawLastId.trim() !== "" ? Number.parseInt(rawLastId, 10) : null;
       const lastEventId =

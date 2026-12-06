@@ -82,6 +82,7 @@ struct CoreTreeState {
     workspace_id: String,
     head_commit_id: i64,
     files: BTreeMap<String, MountFileNode>,
+    dirty_pins: BTreeMap<String, String>,
     explicit_dirs: BTreeSet<String>,
     deleted_expected: BTreeMap<String, Option<String>>,
     ignore: BrainFsIgnore,
@@ -118,6 +119,7 @@ impl MountVfsCore {
                 workspace_id: workspace_id.into(),
                 head_commit_id: 0,
                 files: BTreeMap::new(),
+                dirty_pins: BTreeMap::new(),
                 explicit_dirs,
                 deleted_expected: BTreeMap::new(),
                 ignore: BrainFsIgnore::default(),
@@ -189,30 +191,36 @@ impl MountVfsCore {
         } else {
             "object".to_string()
         };
-        let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
-        if commit_id > guard.head_commit_id {
-            guard.head_commit_id = commit_id;
+        let prev_pin = {
+            let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+            ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
+            if commit_id > guard.head_commit_id {
+                guard.head_commit_id = commit_id;
+            }
+            guard.files.insert(
+                rel.clone(),
+                MountFileNode {
+                    path: rel.clone(),
+                    sha256: sha256.to_string(),
+                    byte_size,
+                    mode,
+                    symlink_target: None,
+                    commit_id,
+                    mtime_ns,
+                    dirty: false,
+                    tier,
+                    claim: String::new(),
+                    is_projection: false,
+                    is_executable_tool: false,
+                    expected_sha256: Some(sha256.to_string()),
+                    custom_xattrs: BTreeMap::new(),
+                },
+            );
+            guard.dirty_pins.remove(&rel)
+        };
+        if let Some(old_sha) = prev_pin {
+            self.cache.unpin_blob(&old_sha);
         }
-        guard.files.insert(
-            rel.clone(),
-            MountFileNode {
-                path: rel,
-                sha256: sha256.to_string(),
-                byte_size,
-                mode,
-                symlink_target: None,
-                commit_id,
-                mtime_ns,
-                dirty: false,
-                tier,
-                claim: String::new(),
-                is_projection: false,
-                is_executable_tool: false,
-                expected_sha256: Some(sha256.to_string()),
-                custom_xattrs: BTreeMap::new(),
-            },
-        );
     }
 
     pub fn set_custom_xattr(
@@ -320,9 +328,17 @@ impl MountVfsCore {
 
     pub fn apply_remote_commit_event(&self, event: &CommitEvent, observed_now_ns: i64) {
         let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        if event.commit_id > guard.head_commit_id {
-            guard.head_commit_id = event.commit_id;
+        if event.commit_id <= guard.head_commit_id {
+            return;
         }
+        guard.head_commit_id = event.commit_id;
+
+        let written_paths_in_event: BTreeSet<String> = event
+            .changes
+            .iter()
+            .filter(|ch| ch.op != "delete")
+            .map(|ch| normalize_mount_rel(&ch.path))
+            .collect();
 
         for ch in &event.changes {
             let rel = normalize_mount_rel(&ch.path);
@@ -340,7 +356,7 @@ impl MountVfsCore {
                 && let Some(prev) = &ch.previous_path
             {
                 let prev_rel = normalize_mount_rel(prev);
-                if prev_rel != rel {
+                if prev_rel != rel && !written_paths_in_event.contains(&prev_rel) {
                     let is_dirty = guard.files.get(&prev_rel).is_some_and(|n| n.dirty);
                     if !is_dirty {
                         guard.files.remove(&prev_rel);
@@ -469,6 +485,9 @@ impl MountVfsCore {
         let empty_sha = sha256_hex(b"");
         {
             let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+            if guard.files.get(&rel).is_some_and(|n| n.is_projection) {
+                return Err(MountErrno::Eacces);
+            }
             if exclusive && guard.files.contains_key(&rel) {
                 return Err(MountErrno::Eexist);
             }
@@ -506,7 +525,16 @@ impl MountVfsCore {
         }
 
         let _ = self.cache.put_clean_blob(&empty_sha, Vec::new());
+        // Pin once for the open handle and once for the uncommitted dirty tree node
         self.cache.pin_blob(&empty_sha);
+        self.cache.pin_blob(&empty_sha);
+        let prev_tree_pin = {
+            let mut tguard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+            tguard.dirty_pins.insert(rel.clone(), empty_sha.clone())
+        };
+        if let Some(old_sha) = prev_tree_pin {
+            self.cache.unpin_blob(&old_sha);
+        }
 
         let flags = OpenBehaviorFlags {
             keep_cache: true,
@@ -571,28 +599,40 @@ impl MountVfsCore {
 
         entry.dirty_written = true;
         let path_clone = entry.path.clone();
-        drop(hguard);
-
         let new_sha = sha256_hex(&new_bytes);
         let new_len = new_bytes.len() as u64;
         let _ = self.cache.put_clean_blob(&new_sha, new_bytes);
+        // Pin once for the open handle and once for the uncommitted dirty tree node
+        self.cache.pin_blob(&new_sha);
+        self.cache.pin_blob(&new_sha);
+        let prev_pinned = entry.pinned_sha256.replace(new_sha.clone());
+        drop(hguard);
+        if let Some(old_sha) = prev_pinned {
+            self.cache.unpin_blob(&old_sha);
+        }
 
-        let mut tguard = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        let ignored = tguard.ignore.is_ignored(&path_clone);
-        if let Some(node) = tguard.files.get_mut(&path_clone) {
-            if node.sha256 != new_sha {
-                node.mtime_ns = now_ns.max(node.mtime_ns + 1_000_000);
-                node.sha256 = new_sha;
+        let prev_tree_pin = {
+            let mut tguard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+            let ignored = tguard.ignore.is_ignored(&path_clone);
+            if let Some(node) = tguard.files.get_mut(&path_clone) {
+                if node.sha256 != new_sha {
+                    node.mtime_ns = now_ns.max(node.mtime_ns + 1_000_000);
+                    node.sha256 = new_sha.clone();
+                }
+                node.byte_size = new_len;
+                node.dirty = !ignored;
+                node.tier = if ignored {
+                    "local-ignored".to_string()
+                } else if new_len as usize <= K1_INLINE_BLOB_THRESHOLD {
+                    "inline".to_string()
+                } else {
+                    "object".to_string()
+                };
             }
-            node.byte_size = new_len;
-            node.dirty = !ignored;
-            node.tier = if ignored {
-                "local-ignored".to_string()
-            } else if new_len as usize <= K1_INLINE_BLOB_THRESHOLD {
-                "inline".to_string()
-            } else {
-                "object".to_string()
-            };
+            tguard.dirty_pins.insert(path_clone, new_sha)
+        };
+        if let Some(old_tree_sha) = prev_tree_pin {
+            self.cache.unpin_blob(&old_tree_sha);
         }
 
         Ok(data.len())
@@ -931,5 +971,127 @@ mod tests {
                 .unwrap_err(),
             MountErrno::E2big
         );
+
+        // 5. Transient fetch failure is NOT permanently cached & dirty blobs survive eviction ([LOW #8], [LOW #10])
+        struct FlakyFetcher {
+            attempts: AtomicUsize,
+            target_sha: String,
+        }
+        #[async_trait]
+        impl BlobFetcher for FlakyFetcher {
+            async fn fetch_blob(&self, sha256: &str) -> Result<Vec<u8>, MountErrno> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if sha256 == self.target_sha && n == 0 {
+                    Err(MountErrno::Eio)
+                } else {
+                    Ok(b"eventual-ok".to_vec())
+                }
+            }
+        }
+
+        let d_retry = sha256_hex(b"eventual-ok");
+        let flaky_fetcher: Arc<dyn BlobFetcher> = Arc::new(FlakyFetcher {
+            attempts: AtomicUsize::new(0),
+            target_sha: d_retry.clone(),
+        });
+        let core2 = MountVfsCore::new(
+            "kernos",
+            MountBudgetConfig {
+                max_open_files: 16,
+                max_ram_bytes: 262_144,
+                max_cache_bytes: 64,
+                max_inflight_fetches: 4,
+            },
+            flaky_fetcher,
+            None,
+        );
+        core2.apply_tree_snapshot(
+            5,
+            &[FileEntry {
+                workspace_id: "kernos".to_string(),
+                path: "flaky.txt".to_string(),
+                sha256: d_retry.clone(),
+                byte_size: 11,
+                mode: 0o100644,
+                symlink_target: None,
+                commit_id: 5,
+                updated_at: chrono::Utc::now(),
+            }],
+            &[ProjectionEntry {
+                path: "/mem/injected.txt".to_string(),
+                mode: 0o100444,
+                byte_size: 0,
+                writable: false,
+                executable: false,
+                description: None,
+                input_schema: None,
+            }],
+            1000,
+        );
+        // First open fails with Eio
+        assert_eq!(
+            core2.open_file("/flaky.txt", false).await.unwrap_err(),
+            MountErrno::Eio
+        );
+        // Second open retries and succeeds instead of caching error permanently
+        let (fh_ok, _) = core2.open_file("/flaky.txt", false).await.unwrap();
+        assert_eq!(core2.read_handle(fh_ok, 0, 64).unwrap(), b"eventual-ok");
+        core2.release_handle(fh_ok).unwrap();
+
+        // create_file on a projection path is rejected with Eacces ([LOW #10])
+        assert_eq!(
+            core2.create_file("/mem/injected.txt", 0o644, false, 2000),
+            Err(MountErrno::Eacces)
+        );
+
+        // Dirty file blob stays pinned even after handle closes while clean cache evicts/rejects ([LOW #10])
+        let (dirty_fh, _) = core2.create_file("/dirty.txt", 0o644, false, 2000).unwrap();
+        core2.write_handle(dirty_fh, 0, &[b'D'; 48], 2001).unwrap();
+        core2.release_handle(dirty_fh).unwrap();
+        // Clean 14-byte blob fits by evicting flaky.txt (11B), keeping dirty.txt (48B + 14B = 62B <= 64B)
+        core2
+            .cache()
+            .put_clean_blob(&sha256_hex(&[b'A'; 14]), vec![b'A'; 14])
+            .unwrap();
+        // Oversized 60-byte clean blob returns Enospc rather than evicting pinned dirty.txt!
+        assert_eq!(
+            core2
+                .cache()
+                .put_clean_blob(&sha256_hex(&[b'C'; 60]), vec![b'C'; 60])
+                .unwrap_err(),
+            MountErrno::Enospc
+        );
+        let (reopen_dirty, _) = core2.open_file("/dirty.txt", false).await.unwrap();
+        assert_eq!(
+            core2.read_handle(reopen_dirty, 0, 64).unwrap(),
+            vec![b'D'; 48]
+        );
+        core2.release_handle(reopen_dirty).unwrap();
+
+        // Stale remote commit event (commit_id <= head_commit_id=5) is ignored ([LOW #10])
+        core2.apply_remote_commit_event(
+            &brainfs_core::history::CommitEvent {
+                commit_id: 3,
+                workspace_id: "kernos".to_string(),
+                session_id: "s".to_string(),
+                turn_id: "t".to_string(),
+                message: "stale".to_string(),
+                created_at: chrono::Utc::now(),
+                changes: vec![brainfs_core::history::CommitChange {
+                    commit_id: 3,
+                    workspace_id: "kernos".to_string(),
+                    path: "flaky.txt".to_string(),
+                    previous_path: None,
+                    op: "delete".to_string(),
+                    sha256: None,
+                    previous_sha256: Some(d_retry),
+                    mode: 0o644,
+                    symlink_target: None,
+                    byte_size: 0,
+                }],
+            },
+            3000,
+        );
+        assert!(core2.stat_node("/flaky.txt").is_ok());
     }
 }

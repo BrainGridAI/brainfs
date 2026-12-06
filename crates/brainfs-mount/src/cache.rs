@@ -16,7 +16,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::budget::{MountBudgetTracker, MountErrno};
 
@@ -34,6 +34,8 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "**/.git/objects/pack/tmp_*",
     ".brainfs.tmp.*",
     "**/.brainfs.tmp.*",
+    "*.brainfs-conflict",
+    "**/*.brainfs-conflict",
     "._*",
     "**/._*",
 ];
@@ -117,9 +119,13 @@ pub struct GatewayTokenBundle {
 pub struct RemoteTreeSnapshot {
     pub workspace_id: String,
     pub head_commit_id: i64,
+    #[serde(default)]
+    pub full_snapshot: bool,
     pub entries: Vec<FileEntry>,
     #[serde(default)]
     pub projections: Vec<ProjectionEntry>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,6 +154,10 @@ pub struct RemoteMutation {
     pub check_expected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub check_source_expected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_expected_sha256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -316,6 +326,38 @@ impl GatewayRemoteClient {
         ))
     }
 
+    pub async fn put_blob_bytes(&self, sha256: &str, bytes: &[u8]) -> Result<(), String> {
+        let url = format!("{}/v1/blobs/{sha256}", self.base_url);
+        for attempt in 0..2 {
+            let tok = if attempt == 0 {
+                self.current_access_token().await?
+            } else {
+                self.force_refresh().await?
+            };
+            let resp = self
+                .http
+                .put(&url)
+                .bearer_auth(&tok)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("PUT /v1/blobs/{sha256} failed: {e}"))?;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("PUT /v1/blobs/{sha256} returned {status}: {body}"));
+            }
+            return Ok(());
+        }
+        Err(format!(
+            "PUT /v1/blobs/{sha256} unauthorized after token refresh"
+        ))
+    }
+
     pub async fn commit_mutations(
         &self,
         turn_id: &str,
@@ -331,21 +373,34 @@ impl GatewayRemoteClient {
             "mutations": mutations,
         });
 
-        for attempt in 0..2 {
-            let tok = if attempt == 0 {
-                self.current_access_token().await?
-            } else {
+        let mut refreshed = false;
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            let tok = if refreshed {
                 self.force_refresh().await?
+            } else {
+                self.current_access_token().await?
             };
-            let resp = self
+            let send_res = self
                 .http
                 .post(&url)
                 .bearer_auth(&tok)
                 .json(&payload)
                 .send()
-                .await
-                .map_err(|e| format!("POST /v1/commits failed: {e}"))?;
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                .await;
+            let resp = match send_res {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("POST /v1/commits failed: {e}");
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            if resp.status() == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
                 continue;
             }
             if !resp.status().is_success() {
@@ -353,12 +408,23 @@ impl GatewayRemoteClient {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(format!("POST /v1/commits returned {status}: {body}"));
             }
-            return resp
-                .json::<CommitTurnOutcome>()
-                .await
-                .map_err(|e| format!("decode POST /v1/commits failed: {e}"));
+            match resp.json::<CommitTurnOutcome>().await {
+                Ok(outcome) => return Ok(outcome),
+                Err(e) => {
+                    last_err = format!("decode POST /v1/commits failed: {e}");
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
         }
-        Err("POST /v1/commits unauthorized after token refresh".to_string())
+        Err(if last_err.is_empty() {
+            "POST /v1/commits unauthorized after token refresh".to_string()
+        } else {
+            last_err
+        })
     }
 
     pub async fn invoke_projection(
@@ -533,6 +599,9 @@ impl GatewayRemoteClient {
                             while let Some(idx) = buffer.find("\n\n") {
                                 let raw_frame = buffer[..idx].to_string();
                                 buffer.drain(..idx + 2);
+                                if raw_frame.lines().any(|l| l.trim() == "event: resync") {
+                                    return Err("SSE resync required after history prune".to_string());
+                                }
                                 if let Some(data_line) = raw_frame.lines().find(|l| l.starts_with("data: "))
                                     && let Ok(ev) = serde_json::from_str::<CommitEvent>(&data_line[6..])
                                 {
@@ -572,7 +641,31 @@ struct CachedBlobMeta {
     pin_count: usize,
 }
 
-type SharedHydrationCell = Arc<OnceCell<Result<Arc<Vec<u8>>, MountErrno>>>;
+struct InflightHydration {
+    result: Mutex<Option<Result<Arc<Vec<u8>>, MountErrno>>>,
+    notify: Notify,
+}
+
+type SharedHydrationCell = Arc<InflightHydration>;
+
+struct LeaderInflightDropGuard<'a> {
+    inflight: &'a Mutex<BTreeMap<String, SharedHydrationCell>>,
+    sha256: String,
+    cell: SharedHydrationCell,
+    completed: bool,
+}
+
+impl Drop for LeaderInflightDropGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.sha256);
+        }
+        if !self.completed {
+            self.cell.notify.notify_waiters();
+        }
+    }
+}
 
 pub struct SingleflightBlobCache {
     budget: Arc<MountBudgetTracker>,
@@ -650,43 +743,81 @@ impl SingleflightBlobCache {
     }
 
     /// Coalesces concurrent hydrations of `sha256` into a single `fetcher.fetch_blob` call.
+    /// Cancellation-safe: if the leader task is cancelled, followers wake up and retry cleanly;
+    /// transient errors are NOT permanently cached across subsequent attempts.
     pub async fn get_or_hydrate(&self, sha256: &str) -> Result<Arc<Vec<u8>>, MountErrno> {
-        if let Some(hit) = self.get_if_cached(sha256) {
-            return Ok(hit);
-        }
-
-        let (cell, is_leader) = {
-            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(sha256) {
-                (Arc::clone(existing), false)
-            } else {
-                let created = Arc::new(OnceCell::new());
-                guard.insert(sha256.to_string(), Arc::clone(&created));
-                (created, true)
+        loop {
+            if let Some(hit) = self.get_if_cached(sha256) {
+                return Ok(hit);
             }
-        };
 
-        let sha_owned = sha256.to_string();
-        let res = cell
-            .get_or_init(|| async {
-                let _permit = self.budget.acquire_inflight_fetch()?;
-                let downloaded = self.fetcher.fetch_blob(&sha_owned).await?;
-                self.put_clean_blob(&sha_owned, downloaded)
-            })
-            .await
-            .clone();
+            let (cell, is_leader, notified) = {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(sha256) {
+                    let c = Arc::clone(existing);
+                    drop(guard);
+                    (Arc::clone(&c), false, Some(c))
+                } else {
+                    let created = Arc::new(InflightHydration {
+                        result: Mutex::new(None),
+                        notify: Notify::new(),
+                    });
+                    guard.insert(sha256.to_string(), Arc::clone(&created));
+                    (created, true, None)
+                }
+            };
 
-        if is_leader {
-            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(sha256);
+            if is_leader {
+                let mut leader_guard = LeaderInflightDropGuard {
+                    inflight: &self.inflight,
+                    sha256: sha256.to_string(),
+                    cell: Arc::clone(&cell),
+                    completed: false,
+                };
+
+                let res = async {
+                    let _permit = self.budget.acquire_inflight_fetch()?;
+                    let downloaded = self.fetcher.fetch_blob(sha256).await?;
+                    self.put_clean_blob(sha256, downloaded)
+                }
+                .await;
+
+                {
+                    let mut rguard = cell.result.lock().unwrap_or_else(|e| e.into_inner());
+                    *rguard = Some(res.clone());
+                }
+                leader_guard.completed = true;
+                drop(leader_guard);
+                cell.notify.notify_waiters();
+                return res;
+            }
+
+            if let Some(wait_cell) = notified {
+                let fut = wait_cell.notify.notified();
+                {
+                    let rguard = wait_cell.result.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(done) = rguard.as_ref() {
+                        return done.clone();
+                    }
+                }
+                fut.await;
+                let rguard = wait_cell.result.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(done) = rguard.as_ref() {
+                    return done.clone();
+                }
+                // Leader dropped/cancelled without publishing a result -> loop and elect new leader!
+            }
         }
+    }
 
-        res
+    pub fn in_ram_limit(&self) -> u64 {
+        let cfg = self.budget.config();
+        cfg.max_cache_bytes.min(cfg.max_ram_bytes)
     }
 
     fn insert_into_lru(&self, sha256: &str, bytes: Arc<Vec<u8>>) -> Result<(), MountErrno> {
         let len = bytes.len() as u64;
-        let max_cache = self.budget.config().max_cache_bytes;
+        let max_cache = self.in_ram_limit();
         if len > max_cache {
             return Err(MountErrno::Enospc);
         }

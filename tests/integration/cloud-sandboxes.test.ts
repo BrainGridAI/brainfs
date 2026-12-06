@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_pro
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -9,6 +10,11 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import {
+  readFile as readFileAsync,
+  stat as statAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises";
 import {
   type AddressInfo,
   createConnection,
@@ -227,6 +233,7 @@ async function startNgrokHttpsTunnel(localPort: number): Promise<{
 }
 
 class PausableTcpProxy {
+  public blobGetCount = 0;
   private paused = false;
   private readonly sockets = new Set<Socket>();
   private readonly server = createTcpServer((clientSock) => {
@@ -234,6 +241,12 @@ class PausableTcpProxy {
       clientSock.destroy();
       return;
     }
+    clientSock.on("data", (chunk: Buffer) => {
+      const matches = chunk.toString("latin1").match(/GET \/v1\/blobs\//g);
+      if (matches) {
+        this.blobGetCount += matches.length;
+      }
+    });
     const upstream = createConnection({ host: "127.0.0.1", port: this.targetPort });
     this.sockets.add(clientSock);
     this.sockets.add(upstream);
@@ -833,6 +846,133 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
     it("BFS-1 AC17.2: EPERM because CAP_SYS_ADMIN is dropped", async () => {
       await verifyAutoFallback("eperm");
     });
+
+    it("Opus 5.5 Pass 5 H1: brainfs sync preserves offline local edits and pre-existing untracked files at startup", async () => {
+      const ws = `kernos-p5-h1-${randomUUID().slice(0, 6)}`;
+      const secret = "gateway-p5-h1-signing-secret-0123456789";
+
+      const hostFs = await BrainFs.open({ workspaceId: ws, databaseUrl });
+      const seed = hostFs.beginTurn({ sessionId: "seed", turnId: "t1" });
+      await seed.writeFile("notes.md", "remote-v1\n");
+      await seed.writeFile("collide.txt", "remote-collide-v1\n");
+      await seed.commit("seed notes and collide");
+
+      const gateway = createGatewayHandler({
+        databaseUrl,
+        signingSecret: secret,
+        workspaces: [hostFs],
+      });
+      const server = await gateway.listen();
+      const minted = await mintGatewayToken({
+        databaseUrl,
+        signingSecret: secret,
+        workspaceId: ws,
+        sessionId: "sync-p5-h1",
+      });
+
+      const parentDir = mkdtempSync(join(tmpdir(), "brainfs-p5-h1-"));
+      const syncDir = join(parentDir, "ws1");
+      const collideDir = join(parentDir, "ws2");
+      const sandboxEnv: Record<string, string> = {
+        PATH: `/usr/bin:/bin:/usr/sbin:/sbin`,
+        HOME: parentDir,
+        TMPDIR: tmpdir(),
+        BRAINFS_GATEWAY_URL: server.url,
+        BRAINFS_TOKEN: minted.accessToken,
+        BRAINFS_REFRESH_TOKEN: minted.refreshToken,
+      };
+
+      try {
+        // 1. Initial sync pulls notes.md ("remote-v1\n") and records sync_baseline.json
+        runCli(["sync", syncDir], { env: sandboxEnv });
+        expect(readFileSync(join(syncDir, "notes.md"), "utf8")).toBe("remote-v1\n");
+
+        // 2. User edits notes.md offline while daemon is NOT running
+        writeFileSync(join(syncDir, "notes.md"), "offline-local-edit-v2\n");
+
+        // 3. Re-running `brainfs sync` MUST preserve local edit AND commit it upstream!
+        runCli(["sync", syncDir], { env: sandboxEnv });
+        expect(readFileSync(join(syncDir, "notes.md"), "utf8")).toBe("offline-local-edit-v2\n");
+        expect(await hostFs.readText("notes.md")).toBe("offline-local-edit-v2\n");
+
+        // 4. Pre-existing untracked local file colliding with remote path in a fresh directory
+        // is NEVER clobbered silently; `sync --watch` preserves it as `.brainfs-conflict`!
+        mkdirSync(collideDir, { recursive: true });
+        writeFileSync(join(collideDir, "collide.txt"), "preexisting-local-untracked\n");
+        runCli(["sync", "--watch", "--daemon", collideDir], { env: sandboxEnv });
+        await waitUntil(() => existsSync(join(collideDir, "collide.txt.brainfs-conflict")), 8_000);
+        expect(readFileSync(join(collideDir, "collide.txt.brainfs-conflict"), "utf8")).toBe(
+          "preexisting-local-untracked\n",
+        );
+        expect(readFileSync(join(collideDir, "collide.txt"), "utf8")).toBe("remote-collide-v1\n");
+      } finally {
+        try {
+          runCli(["unmount", collideDir], { env: sandboxEnv });
+        } catch {
+          // ignore
+        }
+        server.close();
+        rmSync(parentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("Opus 5.5 Pass 7 H2: macOS mount and flush never delete or corrupt case-colliding remote files", async () => {
+      const ws = `kernos-p7-h2-${randomUUID().slice(0, 6)}`;
+      const secret = "gateway-p7-h2-signing-secret-0123456789";
+
+      const hostFs = await BrainFs.open({ workspaceId: ws, databaseUrl });
+      const seed = hostFs.beginTurn({ sessionId: "seed", turnId: "t1" });
+      await seed.writeFile("Readme.md", "mixed-case-content-A\n");
+      await seed.writeFile("README.md", "upper-case-content-B\n");
+      await seed.writeFile("src/foo.txt", "lower-dir-foo\n");
+      await seed.writeFile("SRC/bar.txt", "upper-dir-bar\n");
+      await seed.commit("seed case-colliding files and dirs");
+
+      const gateway = createGatewayHandler({
+        databaseUrl,
+        signingSecret: secret,
+        workspaces: [hostFs],
+      });
+      const server = await gateway.listen();
+      const minted = await mintGatewayToken({
+        databaseUrl,
+        signingSecret: secret,
+        workspaceId: ws,
+        sessionId: "mount-p7-h2",
+      });
+
+      const parentDir = mkdtempSync(join(tmpdir(), "brainfs-p7-h2-"));
+      const mntDir = join(parentDir, "mnt");
+      mkdirSync(mntDir, { recursive: true });
+      const sandboxEnv: Record<string, string> = {
+        PATH: `/usr/bin:/bin:/usr/sbin:/sbin`,
+        HOME: parentDir,
+        TMPDIR: tmpdir(),
+        BRAINFS_GATEWAY_URL: server.url,
+        BRAINFS_TOKEN: minted.accessToken,
+        BRAINFS_REFRESH_TOKEN: minted.refreshToken,
+      };
+
+      try {
+        runCli(["mount", "--auto", "--daemon", mntDir], { env: sandboxEnv });
+        runCli(["flush", mntDir], { env: sandboxEnv });
+        runCli(["unmount", mntDir], { env: sandboxEnv });
+
+        // All 4 remote files MUST survive untouched with zero spurious deletes or renames!
+        expect(await hostFs.readText("Readme.md")).toBe("mixed-case-content-A\n");
+        expect(await hostFs.readText("README.md")).toBe("upper-case-content-B\n");
+        expect(await hostFs.readText("src/foo.txt")).toBe("lower-dir-foo\n");
+        expect(await hostFs.readText("SRC/bar.txt")).toBe("upper-dir-bar\n");
+      } finally {
+        try {
+          runCli(["unmount", "--force", mntDir], { env: sandboxEnv });
+        } catch {
+          // ignore
+        }
+        server.close();
+        rmSync(parentDir, { recursive: true, force: true });
+      }
+    });
   });
 
   it("BFS-1 AC20: Flush durability and token/SSE recovery survive simulated VM suspend and resume", async () => {
@@ -908,6 +1048,158 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         await runCliAsync(["unmount", wsDir], { env: sandboxEnv });
       } catch {
         // ignore
+      }
+      await proxy.close();
+      server.close();
+      rmSync(parentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Opus 5.5 lazy hydration: 0 blob fetches on mount, accurate stat size, unhydrated directory rename, and non-zero unmount on flush failure", async () => {
+    const ws = `adv-lazy-mnt-${randomUUID().slice(0, 6)}`;
+    const secret = "lazy-mount-gateway-signing-secret-01234";
+    const parentDir = mkdtempSync(join(tmpdir(), "brainfs-lazy-"));
+    const objStoreDir = join(parentDir, "objstore");
+    const hostFs = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl,
+      objectStoreDir: objStoreDir,
+    });
+
+    const seed = hostFs.beginTurn({ sessionId: "seed", turnId: "seed-lazy" });
+    await seed.writeFile("pkg/alpha.txt", "alpha-lazy-payload-12345\n");
+    await seed.writeFile("pkg/beta.txt", "beta-lazy-payload-67890\n");
+    await seed.writeFile("other/untouched.txt", "never-opened-at-all\n");
+    await seed.commit("seed lazy tree");
+
+    const gateway = createGatewayHandler({ fs: hostFs, signingSecret: secret });
+    const server = await gateway.listen();
+    const proxy = new PausableTcpProxy(server.port);
+    const proxyPort = await proxy.start();
+
+    const wsDir = join(parentDir, "workspace");
+    const minted = await mintGatewayToken({
+      databaseUrl,
+      signingSecret: secret,
+      workspaceId: ws,
+      sessionId: "lazy-client",
+    });
+
+    const sandboxEnv: Record<string, string> = {
+      PATH: `/usr/bin:/bin:/usr/sbin:/sbin`,
+      HOME: parentDir,
+      TMPDIR: tmpdir(),
+      BRAINFS_GATEWAY_URL: `http://127.0.0.1:${proxyPort}`,
+      BRAINFS_TOKEN: minted.accessToken,
+      BRAINFS_REFRESH_TOKEN: minted.refreshToken,
+    };
+
+    try {
+      await runCliAsync(["mount", "--daemon", wsDir], { env: sandboxEnv });
+
+      // 1. [HIGH #7]: Mounting fetches ZERO blobs up front while reporting exact remote byte_size!
+      expect(proxy.blobGetCount).toBe(0);
+      expect((await statAsync(join(wsDir, "pkg/alpha.txt"))).size).toBe(25);
+      expect((await statAsync(join(wsDir, "other/untouched.txt"))).size).toBe(20);
+      expect(proxy.blobGetCount).toBe(0);
+
+      // 2. [MEDIUM #17]: Renaming a directory of unhydrated files preserves lazy metadata without fetching blobs!
+      await execFileAsync("mv", [join(wsDir, "pkg"), join(wsDir, "renamed_pkg")]);
+      expect(proxy.blobGetCount).toBe(0);
+      expect((await statAsync(join(wsDir, "renamed_pkg/alpha.txt"))).size).toBe(25);
+
+      // Reading ONE file inside the renamed directory hydrates ONLY that 1 blob!
+      // (Use async fs.promises so Node's JS event loop remains free to forward PausableTcpProxy sockets.)
+      expect(await readFileAsync(join(wsDir, "renamed_pkg/alpha.txt"), "utf8")).toBe(
+        "alpha-lazy-payload-12345\n",
+      );
+      expect(proxy.blobGetCount).toBe(1);
+
+      // Flushing after directory rename commits BOTH renamed_pkg/alpha.txt AND unhydrated renamed_pkg/beta.txt
+      // with ZERO additional blob downloads!
+      await runCliAsync(["flush", wsDir], { env: sandboxEnv });
+      expect(proxy.blobGetCount).toBe(1);
+      expect(await hostFs.readText("renamed_pkg/beta.txt")).toBe("beta-lazy-payload-67890\n");
+
+      // [Pass 3 H2]: Remote rename of `other/untouched.txt -> other/moved.txt` while `other/untouched.txt`
+      // has unflushed local edits MUST preserve the local edits at `other/untouched.txt`!
+      await writeFileAsync(join(wsDir, "other/untouched.txt"), "local-unflushed-edit-keep-me\n");
+      const extRename = hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ext-mv-h2" });
+      await extRename.renameFile("other/untouched.txt", "other/moved.txt");
+      await extRename.commit("remote agent moves other/untouched.txt");
+      // Catch up + flush on mount must upload our preserved local edit AND materialize other/moved.txt!
+      await runCliAsync(["flush", wsDir], { env: sandboxEnv });
+      expect(await readFileAsync(join(wsDir, "other/untouched.txt"), "utf8")).toBe(
+        "local-unflushed-edit-keep-me\n",
+      );
+      expect(await hostFs.readText("other/untouched.txt")).toBe("local-unflushed-edit-keep-me\n");
+      expect(await hostFs.readText("other/moved.txt")).toBe("never-opened-at-all\n");
+
+      // [Pass 4 H3]: Creating a brand-new local file with NO baseline yet (`other/new-untracked.txt`),
+      // while a remote commit writes to that exact same path BEFORE local flush, MUST NOT overwrite
+      // the unflushed local file!
+      await writeFileAsync(join(wsDir, "other/new-untracked.txt"), "local-brand-new-keep-me\n");
+      const extCollide = hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ext-collide-h3" });
+      await extCollide.writeFile("other/new-untracked.txt", "remote-would-clobber\n");
+      await extCollide.commit("remote creates colliding path");
+      // Wait for SSE / catch-up and verify local brand-new file was NOT clobbered!
+      await new Promise((r) => setTimeout(r, 350));
+      expect(await readFileAsync(join(wsDir, "other/new-untracked.txt"), "utf8")).toBe(
+        "local-brand-new-keep-me\n",
+      );
+      // Remove colliding untracked file after verifying preservation so subsequent clean flush tests proceed
+      rmSync(join(wsDir, "other/new-untracked.txt"), { force: true });
+      const extClean = hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ext-collide-clean" });
+      await extClean.deleteFile("other/new-untracked.txt");
+      await extClean.commit("clean up colliding remote test file");
+      await runCliAsync(["flush", wsDir], { env: sandboxEnv });
+
+      // [Pass 5 H3]: Moving a directory containing a deep relative symlink shallower so that the
+      // contained symlink would escape the workspace root MUST be rejected!
+      await execFileAsync("mkdir", ["-p", join(wsDir, "deep/sub")]);
+      await execFileAsync("ln", [
+        "-s",
+        "../../renamed_pkg/alpha.txt",
+        join(wsDir, "deep/sub/ok_link"),
+      ]);
+      await expect(
+        execFileAsync("mv", [join(wsDir, "deep/sub"), join(wsDir, "moved_shallow")]),
+      ).rejects.toThrow();
+      rmSync(join(wsDir, "deep"), { recursive: true, force: true });
+
+      // [Pass 2 H3]: Flushing a > 2 MiB file over the kernel mount streams via PUT /v1/blobs/{sha256} without 413!
+      const largeBuf = Buffer.alloc(2_200_000, 0x7a);
+      await writeFileAsync(join(wsDir, "renamed_pkg/large.bin"), largeBuf);
+      await runCliAsync(["flush", wsDir], { env: sandboxEnv });
+      expect((await hostFs.readFile("renamed_pkg/large.bin")).length).toBe(2_200_000);
+
+      // 3. [HIGH #8] & [Pass 2 H2]: Write-ahead dirty_marker is written BEFORE unmount/SIGKILL,
+      // and unmounting without --force while gateway is unreachable exits non-zero!
+      await writeFileAsync(
+        join(wsDir, "renamed_pkg/dirty_local.txt"),
+        "uncommitted-important-work\n",
+      );
+      const rtDir = mountRuntimeDirFor(wsDir);
+      expect(existsSync(join(rtDir, "dirty_marker"))).toBe(true);
+      proxy.pause();
+
+      await expect(runCliAsync(["unmount", wsDir], { env: sandboxEnv })).rejects.toThrow();
+
+      // Forced unmount succeeds cleanly without hanging on paused network
+      await runCliAsync(["unmount", "--force", wsDir], { env: sandboxEnv });
+
+      // Next mount preserves uncommitted staging files instead of deleting them!
+      proxy.resume();
+      await runCliAsync(["mount", "--daemon", wsDir], { env: sandboxEnv });
+      const rtEntries = readdirSync(rtDir);
+      const preservedDir = rtEntries.find((n) => n.startsWith("preserved-dirty-"));
+      expect(preservedDir).toBeDefined();
+      await runCliAsync(["unmount", "--force", wsDir], { env: sandboxEnv });
+    } finally {
+      try {
+        await runCliAsync(["unmount", "--force", wsDir], { env: sandboxEnv });
+      } catch {
+        // already unmounted
       }
       await proxy.close();
       server.close();

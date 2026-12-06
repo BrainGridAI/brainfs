@@ -227,7 +227,7 @@ interface NativeFsBinding {
   ): Promise<string | null>;
   listFiles(prefix?: string | null): Promise<string>;
   claimPaths(sessionId: string, patterns: string[], ttlSecs: number): Promise<string>;
-  releaseClaim(claimId: string): Promise<boolean>;
+  releaseClaim(claimId: string, sessionId?: string | null): Promise<boolean>;
   gcBlobs(retainCommits: number): Promise<string>;
   fileHistory(path: string, limit: number): Promise<string>;
   restoreFile(sessionId: string, turnId: string, path: string, commitId: number): Promise<string>;
@@ -284,6 +284,7 @@ export interface NativeModule {
       objectStoreCb?: ((reqJson: string) => Promise<string>) | null,
       projectionsJson?: string | null,
       projectionCb?: ((reqJson: string) => Promise<string>) | null,
+      dbQueryCb?: ((reqJson: string) => Promise<string>) | null,
     ): Promise<NativeFsBinding>;
   };
   NativeGateway: {
@@ -526,6 +527,62 @@ function createProjectionBridge(registrations: ProjectionRegistration[]): {
   return { specsJson: JSON.stringify(specs), cb };
 }
 
+function serializeDbRowValue(val: unknown): unknown {
+  if (val === null || val === undefined) {
+    return null;
+  }
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return { __brainfsB64: Buffer.from(val).toString("base64") };
+  }
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  if (typeof val === "bigint") {
+    return val.toString();
+  }
+  return val;
+}
+
+function createDbAdapterBridge(
+  queryFn: NonNullable<BrainFsDbAdapter["query"]>,
+): (reqJson: string) => Promise<string> {
+  return async (reqJson: string): Promise<string> => {
+    try {
+      const req = JSON.parse(reqJson) as {
+        sql: string;
+        params?: unknown[];
+      };
+      const rawParams = req.params ?? [];
+      const decodedParams = rawParams.map((p) => {
+        if (
+          p &&
+          typeof p === "object" &&
+          "__brainfsB64" in p &&
+          typeof (p as { __brainfsB64: unknown }).__brainfsB64 === "string"
+        ) {
+          return Buffer.from((p as { __brainfsB64: string }).__brainfsB64, "base64");
+        }
+        return p;
+      });
+      const res =
+        decodedParams.length > 0 ? await queryFn(req.sql, decodedParams) : await queryFn(req.sql);
+      const rows = (res?.rows ?? []).map((row) => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) {
+          out[k] = serializeDbRowValue(v);
+        }
+        return out;
+      });
+      return JSON.stringify({ ok: true, data: rows });
+    } catch (err) {
+      return JSON.stringify({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+}
+
 export class BrainFsTurn {
   readonly sessionId: string;
   readonly turnId: string;
@@ -533,6 +590,8 @@ export class BrainFsTurn {
   readonly _native: NativeTurnBinding;
   /** @internal */
   readonly _fs: BrainFs;
+  /** @internal */
+  private _commitCleanups: Array<() => void> = [];
 
   /** @internal */
   constructor(fs: BrainFs, sessionId: string, turnId: string, native: NativeTurnBinding) {
@@ -540,6 +599,11 @@ export class BrainFsTurn {
     this.sessionId = sessionId;
     this.turnId = turnId;
     this._native = native;
+  }
+
+  /** @internal */
+  _onCommitCleanup(fn: () => void): void {
+    this._commitCleanups.push(fn);
   }
 
   async readFile(path: string): Promise<Buffer> {
@@ -650,6 +714,9 @@ export class BrainFsTurn {
   }
 
   async commit(message = ""): Promise<CommitTurnOutcome> {
+    for (const cleanup of this._commitCleanups.splice(0)) {
+      cleanup();
+    }
     try {
       const raw = await this._native.commit(message);
       return JSON.parse(raw) as CommitTurnOutcome;
@@ -691,7 +758,17 @@ export class BrainFs {
 
   static async open(options: BrainFsOptions): Promise<BrainFs> {
     const nativeMod = loadNativeModule();
+    if (options.dbAdapter && !options.dbAdapter.connectionString && !options.dbAdapter.query) {
+      throw new BrainFsSdkError(
+        "invalid_argument",
+        "dbAdapter must provide either connectionString or query(sql, params)",
+      );
+    }
     const databaseUrl = options.databaseUrl ?? options.dbAdapter?.connectionString;
+    const dbQueryCb =
+      !databaseUrl && options.dbAdapter?.query
+        ? createDbAdapterBridge(options.dbAdapter.query)
+        : null;
 
     const mapProjections: Array<{
       prefix: string;
@@ -739,6 +816,7 @@ export class BrainFs {
         objectStoreCb,
         projBridge?.specsJson ?? null,
         projBridge?.cb ?? null,
+        dbQueryCb,
       );
       return new BrainFs(options.workspaceId, native, options.shellLimits);
     } catch (err) {
@@ -827,9 +905,9 @@ export class BrainFs {
     }
   }
 
-  async releaseClaim(claimId: string): Promise<boolean> {
+  async releaseClaim(claimId: string, sessionId?: string): Promise<boolean> {
     try {
-      return await this._native.releaseClaim(claimId);
+      return await this._native.releaseClaim(claimId, sessionId ?? null);
     } catch (err) {
       unwrapNativeError(err);
     }

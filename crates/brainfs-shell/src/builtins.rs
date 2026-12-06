@@ -32,8 +32,18 @@ impl Builtin for ProjectionInvokeBuiltin {
             .map(|s| s.text_lossy().into_owned())
             .unwrap_or_default();
 
+        let policy = self.turn.handle().policy();
+        let rel = match policy.check_read(tool_path) {
+            Ok(r) => r,
+            Err(err) => return Ok(ExecResult::err(format!("{tool_path}: {err}\n"), 126)),
+        };
+        if let Err(err) = policy.check_write(tool_path) {
+            return Ok(ExecResult::err(format!("{tool_path}: {err}\n"), 126));
+        }
+        let norm_abs = brainfs_core::vfs::to_abs_path(&rel);
+
         let projections = self.turn.handle().projections();
-        let Some((provider, sub_path)) = projections.resolve(tool_path) else {
+        let Some((provider, sub_path)) = projections.resolve(&norm_abs) else {
             return Ok(ExecResult::err(
                 format!("{tool_path}: projected tool not found\n"),
                 127,
@@ -44,22 +54,23 @@ impl Builtin for ProjectionInvokeBuiltin {
             .list()
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let matching = entries
-            .iter()
-            .find(|e| e.path == *tool_path)
-            .or_else(|| entries.first());
+        let Some(matching) = entries.iter().find(|e| e.path == norm_abs) else {
+            return Ok(ExecResult::err(
+                format!("{tool_path}: projected tool not found\n"),
+                127,
+            ));
+        };
 
-        let description = matching
-            .and_then(|e| e.description.as_deref())
-            .unwrap_or("");
+        let description = matching.description.as_deref().unwrap_or("");
         let schema = matching
-            .and_then(|e| e.input_schema.clone())
+            .input_schema
+            .clone()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
 
         let parsed_args = match parse_tool_invocation_args(rest_args, &stdin_str, Some(&schema)) {
             Ok(None) => {
                 // --help / -h: render local schema help without invoking host callback!
-                let help = render_tool_help(tool_path, description, &schema);
+                let help = render_tool_help(&norm_abs, description, &schema);
                 return Ok(ExecResult::ok(help));
             }
             Ok(Some(v)) => v,
@@ -67,6 +78,11 @@ impl Builtin for ProjectionInvokeBuiltin {
                 return Ok(ExecResult::err(format!("{tool_path}: {err}\n"), 2));
             }
         };
+
+        // Invoking a projected tool executes host side effects, so enforce write_rules too.
+        if let Err(err) = policy.check_write(tool_path) {
+            return Ok(ExecResult::err(format!("{tool_path}: {err}\n"), 126));
+        }
 
         match provider.invoke(&sub_path, parsed_args).await {
             Ok(ProjectionInvokeOutcome::Json(val)) => {

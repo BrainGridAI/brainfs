@@ -35,7 +35,7 @@ flowchart LR
 | `crates/brainfs-core` | Storage trait (`BrainFsStore`), Postgres pool + JS `dbAdapter` bridge, content-addressed blob tiering, atomic `app_commit_fs_turn`, path claims, rename-aware `.history/`, hybrid RRF search, and `ProjectionProvider`. |
 | `crates/brainfs-shell` | Turn-scoped virtual Bash (`everruns/bashkit`) with native Rust `rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`, K5 execution limits, and `0555` projected tool shims. |
 | `crates/brainfs-gateway` | Stateless Axum/Fetch HTTP + SSE Mount Gateway, HMAC-SHA256 bearer + rolling refresh tokens, `fs_gateway_sessions` revocation check, ranged blob reads, and `Last-Event-ID` commit replay. |
-| `crates/brainfs-mount` | OS-independent mount VFS engine (`cache.rs`, `budget.rs`, open-fd snapshots, singleflight `OnceCell` hydration, xattrs, `.brainfsignore`), plus `fuse_linux.rs`, `nfs_macos.rs`, and `sync_watch.rs`. |
+| `crates/brainfs-mount` | OS-independent mount VFS engine (`cache.rs`, `budget.rs`, open-fd snapshots, cancellation-safe singleflight hydration, xattrs, `.brainfsignore`), plus `fuse_linux.rs`, `nfs_macos.rs`, and `sync_watch.rs`. |
 | `crates/brainfs-cli` | Standalone `brainfs` binary (`migrate`, `serve`, `token`, `ls`, `tree`, `cat`, `push`, `pull`, `mv`, `log`, `diff`, `restore`, `index`, `search`, `exec`, `mount`, `sync`, `flush`, `status`, `unmount`). |
 
 Every network client in the workspace compiles against `rustls`. `Cargo.lock` contains zero occurrences of `openssl-sys` or `native-tls`, so `cargo zigbuild --release --target x86_64-unknown-linux-musl` produces a single self-contained Linux binary.
@@ -44,7 +44,7 @@ Every network client in the workspace compiles against `rustls`. `Cargo.lock` co
 
 Two timestamped SQL migrations define the storage engine:
 
-1. `migrations/20261206060000_brainfs_core.sql` creates `fs_workspaces`, `fs_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_file_history`, `fs_path_claims`, `fs_gateway_sessions`, and the `app_commit_fs_turn` PL/pgSQL function.
+1. `migrations/20261206060000_brainfs_core.sql` creates `fs_workspaces`, `fs_blobs`, `fs_workspace_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_path_claims`, `fs_gateway_sessions`, and the `app_commit_fs_turn` PL/pgSQL function.
 2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) and creates `fs_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index when `withSearch: true` (or `brainfs migrate`) is run.
 
 ### How `app_commit_fs_turn` serializes mutations
@@ -81,7 +81,9 @@ Sandboxes never receive `DATABASE_URL`, object-storage credentials, or third-par
 | `/v1/token/refresh` | `POST` | Exchanges a non-revoked `refreshToken` within `max_expires_at` for a fresh `accessToken` and rotated `refreshToken`. |
 | `/v1/tree` | `GET` | Returns `head_commit_id`, workspace file entries filtered by token `read_roots`, and active projections. |
 | `/v1/blobs/{sha256}` | `GET` | Streams blob bytes (supports `Range: bytes=start-end`) only when `sha256` is reachable within the workspace and allowed `read_roots`. |
-| `/v1/commits` | `POST` | Uploads inline blobs and commits a turn atomically after validating token `write_rules`. |
+| `/v1/blobs/{sha256}` | `PUT` | Streams raw binary blobs up to 256 MiB, verifies SHA-256 integrity, and stages workspace blob authorization prior to `POST /v1/commits`. |
+| `/v1/commits` | `POST` | Uploads small inline blobs and commits a turn atomically after validating token `write_rules`, `read_roots`, and active path claims. |
 | `/v1/projections/read` | `GET` | Reads dynamic bytes from a host `ProjectionProvider`. |
+| `/v1/projections/write` | `POST` | Writes dynamic bytes through a writable host `ProjectionProvider` when permitted by `read_roots` and `write_rules`. |
 | `/v1/projections/invoke` | `POST` | Executes `ProjectionProvider::invoke` on the host and returns structured JSON, text, or exit code to the caller. |
 | `/v1/events` | `GET` | Server-Sent Events stream replaying commits after `Last-Event-ID` from `fs_commits` before streaming live notifications. |

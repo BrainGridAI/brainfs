@@ -52,10 +52,54 @@ export interface BrainFsAiTools {
   edit_file: Tool<EditFileToolInput, { path: string; updated: boolean }>;
 }
 
+export const K2_AUTO_CHECKPOINT_INTERVAL_MS = 3_000;
+
 export function createBrainFsTools(
   turn: BrainFsTurn,
-  opts: { shellLimits?: ShellLimits } = {},
+  opts: { shellLimits?: ShellLimits; autoCheckpointIntervalMs?: number } = {},
 ): BrainFsAiTools {
+  const intervalMs = opts.autoCheckpointIntervalMs ?? K2_AUTO_CHECKPOINT_INTERVAL_MS;
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  const clearTimer = (): void => {
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+  };
+
+  turn._onCommitCleanup(() => {
+    closed = true;
+    clearTimer();
+  });
+
+  const scheduleOrFlushCheckpoint = async (): Promise<void> => {
+    if (closed || intervalMs <= 0) {
+      return;
+    }
+    try {
+      const flushed = await turn.checkpoint(false);
+      if (flushed) {
+        clearTimer();
+        return;
+      }
+    } catch {
+      // Non-fatal mid-turn checkpoint check; final commit surfaces any hard error.
+    }
+    if (pendingTimer === null && !closed) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (!closed) {
+          void turn.checkpoint(false).catch(() => {});
+        }
+      }, intervalMs);
+      if (typeof pendingTimer.unref === "function") {
+        pendingTimer.unref();
+      }
+    }
+  };
+
   const bashSchema: JsonObjectSchema = {
     type: "object",
     properties: {
@@ -107,7 +151,11 @@ export function createBrainFsTools(
         "Execute a bounded virtual Bash command or pipeline (rg, jq, yq, awk, sed, find, xargs, xan, sqlite3, html-to-markdown, changes) in Rust memory against the current workspace turn.",
       inputSchema: { jsonSchema: bashSchema },
       parameters: bashSchema,
-      execute: async ({ command }) => turn.exec(command, opts.shellLimits),
+      execute: async ({ command }) => {
+        const out = await turn.exec(command, opts.shellLimits);
+        await scheduleOrFlushCheckpoint();
+        return out;
+      },
     },
     read_file: {
       description: "Read a workspace file (whole file or 1-indexed inclusive line range).",
@@ -130,6 +178,7 @@ export function createBrainFsTools(
       parameters: writeFileSchema,
       execute: async ({ path, content, mode }) => {
         await turn.writeFile(path, content, mode !== undefined ? { mode } : {});
+        await scheduleOrFlushCheckpoint();
         return { path, byteLength: Buffer.byteLength(content, "utf8") };
       },
     },
@@ -139,6 +188,7 @@ export function createBrainFsTools(
       parameters: editFileSchema,
       execute: async ({ path, oldText, newText }) => {
         await turn.editFile(path, oldText, newText);
+        await scheduleOrFlushCheckpoint();
         return { path, updated: true };
       },
     },

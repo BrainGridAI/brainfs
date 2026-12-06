@@ -262,7 +262,12 @@ enum Commands {
     },
 
     /// Flush dirty writes, unmount, and stop the mount/sync daemon for a directory
-    Unmount { mountpoint: PathBuf },
+    Unmount {
+        mountpoint: PathBuf,
+        /// Unmount even when flushing dirty local changes fails (preserving staging files on disk)
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Internal trampoline invoked by `0555` projected tools inside mounted workspaces
     #[command(name = "__invoke-projection", hide = true)]
@@ -758,6 +763,8 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                             symlink_target: None,
                             check_expected: false,
                             expected_sha256: None,
+                            check_source_expected: false,
+                            source_expected_sha256: None,
                         }],
                     )
                     .await?;
@@ -1060,9 +1067,32 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             }
 
             let runtime_dir = mount_runtime_dir(&abs_mp);
+            brainfs_mount::sync_watch::ensure_secure_runtime_dir(&runtime_dir)?;
             let staging_dir = runtime_dir.join("staging");
-            if staging_dir.exists() {
-                let _ = std::fs::remove_dir_all(&staging_dir);
+            if let Ok(st_meta) = std::fs::symlink_metadata(&staging_dir) {
+                if st_meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&staging_dir);
+                } else {
+                    let dirty_marker = runtime_dir.join("dirty_marker");
+                    if std::fs::symlink_metadata(&dirty_marker).is_ok() {
+                        let backup = runtime_dir.join(format!(
+                            "preserved-dirty-{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        ));
+                        if std::fs::rename(&staging_dir, &backup).is_ok() {
+                            let _ = std::fs::remove_file(&dirty_marker);
+                            eprintln!(
+                                "brainfs: preserved uncommitted staging files at '{}'",
+                                backup.display()
+                            );
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                    }
+                }
             }
 
             #[cfg(target_os = "macos")]
@@ -1075,7 +1105,7 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                     staging_dir,
                     "nfs-macos",
                     budget_cfg,
-                    false,
+                    true,
                 )
                 .await?;
                 match brainfs_mount::nfs_macos::mount_nfs_macos(Arc::clone(&daemon)).await {
@@ -1103,7 +1133,7 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                         "fuse3-linux"
                     },
                     budget_cfg,
-                    false,
+                    true,
                 )
                 .await?;
 
@@ -1198,9 +1228,18 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             Ok(0)
         }
 
-        Commands::Unmount { mountpoint } => {
+        Commands::Unmount { mountpoint, force } => {
             let abs = std::fs::canonicalize(&mountpoint).unwrap_or(mountpoint);
-            let resp = send_control_request(&abs, &json!({ "cmd": "unmount" })).await?;
+            let resp =
+                send_control_request(&abs, &json!({ "cmd": "unmount", "force": force })).await?;
+            let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                let err = resp
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unmount flush failed");
+                return Err(err.to_string());
+            }
             println!("{resp}");
             Ok(0)
         }
@@ -1210,7 +1249,7 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             tool_path,
             tool_args,
         } => {
-            if tool_args.iter().any(|a| a == "--help" || a == "-h") {
+            if tool_args.len() == 1 && (tool_args[0] == "--help" || tool_args[0] == "-h") {
                 let resp = send_control_request_by_sock(
                     &control_sock,
                     &json!({
@@ -1324,6 +1363,7 @@ async fn run_sync_mode(
     .await?;
 
     if !watch && subcommand.is_empty() {
+        daemon.flush_dirty("brainfs sync").await?;
         return Ok(0);
     }
 
@@ -1341,17 +1381,68 @@ async fn finish_mount_lifecycle(
             .current_dir(&daemon.user_mountpoint)
             .status()
             .map_err(|e| format!("execute '{}' failed: {e}", subcommand[0]))?;
-        let _ = daemon.flush_dirty("subcommand exit flush").await;
-        let _ = send_control_request(&daemon.user_mountpoint, &json!({ "cmd": "unmount" })).await;
-        let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+        let flush_res = daemon.flush_dirty("subcommand exit flush").await;
+        if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
+            daemon.mark_local_dirty();
+        }
+        let _ = send_control_request(
+            &daemon.user_mountpoint,
+            &json!({ "cmd": "unmount", "force": true }),
+        )
+        .await;
+        let mut code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+        if let Err(flush_err) = flush_res {
+            eprintln!("brainfs: final flush before unmount failed: {flush_err}");
+            if code == 0 {
+                code = 1;
+            }
+        }
         return Ok(code);
     }
 
     let mut shutdown_rx = daemon.subscribe_shutdown();
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("install SIGTERM handler failed: {e}"))?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            let _ = daemon.flush_dirty("sigint flush").await;
-            let _ = send_control_request(&daemon.user_mountpoint, &json!({ "cmd": "unmount" })).await;
+            let flush_res = daemon.flush_dirty("sigint flush").await;
+            if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
+                daemon.mark_local_dirty();
+            }
+            let _ = send_control_request(
+                &daemon.user_mountpoint,
+                &json!({ "cmd": "unmount", "force": true }),
+            )
+            .await;
+            if let Err(flush_err) = flush_res {
+                eprintln!("brainfs: sigint flush failed: {flush_err}");
+                return Ok(1);
+            }
+        }
+        _ = async {
+            #[cfg(unix)]
+            {
+                let _ = sigterm.recv().await;
+            }
+            #[cfg(not(unix))]
+            {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            let flush_res = daemon.flush_dirty("sigterm flush").await;
+            if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
+                daemon.mark_local_dirty();
+            }
+            let _ = send_control_request(
+                &daemon.user_mountpoint,
+                &json!({ "cmd": "unmount", "force": true }),
+            )
+            .await;
+            if let Err(flush_err) = flush_res {
+                eprintln!("brainfs: sigterm flush failed: {flush_err}");
+                return Ok(1);
+            }
         }
         _ = async {
             loop {

@@ -171,13 +171,15 @@ impl BrainFsBuilder {
             registry.register(p)?;
         }
 
+        let has_custom_store = self.store.is_some();
         let store: Arc<dyn BrainFsStore> = match self.store {
             Some(s) => s,
             None => Arc::new(MemoryStore::new()),
         };
         let object_store: Option<Arc<dyn ObjectStoreBackend>> = match self.object_store {
             Some(os) => Some(os),
-            None => Some(Arc::new(MemoryObjectStore::new())),
+            None if !has_custom_store => Some(Arc::new(MemoryObjectStore::new())),
+            None => None,
         };
 
         store.ensure_workspace(&ws, self.max_bytes).await?;
@@ -287,7 +289,34 @@ impl BrainFsHandle {
     }
 
     pub async fn inspect_blob(&self, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError> {
-        self.store().inspect_blob(sha256).await
+        if self.policy().is_read_restricted() {
+            let readable_files = self.list_files(None).await?;
+            if !readable_files.iter().any(|f| f.sha256 == sha256) {
+                return Ok(None);
+            }
+        }
+        self.store().inspect_blob(self.workspace_id(), sha256).await
+    }
+
+    fn filter_revisions_for_policy(&self, revs: Vec<FileRevision>) -> Vec<FileRevision> {
+        if !self.policy().is_read_restricted() {
+            return revs;
+        }
+        let mut out = Vec::with_capacity(revs.len());
+        for mut rev in revs {
+            if !self.policy().is_readable_abs(&to_abs_path(&rev.path)) {
+                break;
+            }
+            if let Some(prev) = &rev.previous_path
+                && !self.policy().is_readable_abs(&to_abs_path(prev))
+            {
+                rev.previous_path = None;
+                out.push(rev);
+                break;
+            }
+            out.push(rev);
+        }
+        out
     }
 
     pub async fn read_file(&self, raw_path: &str) -> Result<Vec<u8>, BrainFsError> {
@@ -300,7 +329,8 @@ impl BrainFsHandle {
                         .store()
                         .file_history(self.workspace_id(), &checked, 100)
                         .await?;
-                    let json = serde_json::to_vec_pretty(&revs)
+                    let filtered = self.filter_revisions_for_policy(revs);
+                    let json = serde_json::to_vec_pretty(&filtered)
                         .map_err(|e| BrainFsError::Storage(e.to_string()))?;
                     Ok(json)
                 }
@@ -413,8 +443,16 @@ impl BrainFsHandle {
     }
 
     pub async fn release_claim(&self, claim_id: Uuid) -> Result<bool, BrainFsError> {
+        self.release_claim_for_session(claim_id, None).await
+    }
+
+    pub async fn release_claim_for_session(
+        &self,
+        claim_id: Uuid,
+        session_id: Option<&str>,
+    ) -> Result<bool, BrainFsError> {
         self.store()
-            .release_claim(self.workspace_id(), claim_id)
+            .release_claim(self.workspace_id(), claim_id, session_id)
             .await
     }
 
@@ -430,9 +468,11 @@ impl BrainFsHandle {
         limit: usize,
     ) -> Result<Vec<FileRevision>, BrainFsError> {
         let rel = self.policy().check_read(raw_path)?;
-        self.store()
+        let revs = self
+            .store()
             .file_history(self.workspace_id(), &rel, limit)
-            .await
+            .await?;
+        Ok(self.filter_revisions_for_policy(revs))
     }
 
     pub async fn read_file_at_commit(
@@ -445,7 +485,8 @@ impl BrainFsHandle {
             .store()
             .file_history(self.workspace_id(), &rel, 1_000)
             .await?;
-        let rev = revs
+        let rev = self
+            .filter_revisions_for_policy(revs)
             .into_iter()
             .find(|r| r.commit_id <= commit_id)
             .ok_or_else(|| BrainFsError::NotFound {
@@ -534,6 +575,7 @@ impl BrainFsHandle {
         args: Value,
     ) -> Result<ProjectionInvokeOutcome, BrainFsError> {
         let rel = self.policy().check_read(raw_path)?;
+        let _ = self.policy().check_write(raw_path)?;
         let abs = to_abs_path(&rel);
         let Some((provider, sub)) = self.projections().resolve(&abs) else {
             return Err(BrainFsError::NotFound { path: abs });

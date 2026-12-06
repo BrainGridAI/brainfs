@@ -1,4 +1,4 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +20,7 @@ pub struct WriteRules {
 
 #[derive(Debug, Clone, Default)]
 pub struct AccessPolicy {
+    has_read_roots: bool,
     read_roots: Vec<String>,
     allow_set: Option<GlobSet>,
     deny_set: Option<GlobSet>,
@@ -31,16 +32,16 @@ impl AccessPolicy {
         read_roots: Option<Vec<String>>,
         write_rules: Option<WriteRules>,
     ) -> Result<Self, BrainFsError> {
-        let normalized_roots = match read_roots {
-            Some(roots) if !roots.is_empty() => {
+        let (has_read_roots, normalized_roots) = match read_roots {
+            Some(roots) => {
                 let mut out = Vec::with_capacity(roots.len());
                 for root in roots {
-                    let rel = normalize_rel_path(&root, PathViolationContext::Read)?;
+                    let rel = normalize_rel_path_allow_root(&root, PathViolationContext::Read)?;
                     out.push(to_abs_path(&rel));
                 }
-                out
+                (true, out)
             }
-            _ => Vec::new(),
+            None => (false, Vec::new()),
         };
 
         let raw_rules = write_rules.unwrap_or_default();
@@ -56,11 +57,16 @@ impl AccessPolicy {
         };
 
         Ok(Self {
+            has_read_roots,
             read_roots: normalized_roots,
             allow_set,
             deny_set,
             raw_write_rules: raw_rules,
         })
+    }
+
+    pub fn is_read_restricted(&self) -> bool {
+        self.has_read_roots
     }
 
     pub fn read_roots(&self) -> &[String] {
@@ -74,7 +80,7 @@ impl AccessPolicy {
     pub fn check_read(&self, raw_path: &str) -> Result<String, BrainFsError> {
         let rel = normalize_rel_path(raw_path, PathViolationContext::Read)?;
         let abs = to_abs_path(&rel);
-        if !self.read_roots.is_empty() && !self.is_under_read_roots(&abs) {
+        if self.has_read_roots && !self.is_under_read_roots(&abs) {
             return Err(BrainFsError::OutsideReadRoots { path: abs });
         }
         Ok(rel)
@@ -83,10 +89,15 @@ impl AccessPolicy {
     pub fn check_read_dir(&self, raw_prefix: &str) -> Result<String, BrainFsError> {
         let rel = normalize_rel_path_allow_root(raw_prefix, PathViolationContext::Read)?;
         if rel.is_empty() {
+            if self.has_read_roots && self.read_roots.is_empty() {
+                return Err(BrainFsError::OutsideReadRoots {
+                    path: "/".to_string(),
+                });
+            }
             return Ok(rel);
         }
         let abs = to_abs_path(&rel);
-        if !self.read_roots.is_empty() && !self.is_under_or_ancestor_of_read_roots(&abs) {
+        if self.has_read_roots && !self.is_under_or_ancestor_of_read_roots(&abs) {
             return Err(BrainFsError::OutsideReadRoots { path: abs });
         }
         Ok(rel)
@@ -109,7 +120,7 @@ impl AccessPolicy {
     }
 
     pub fn is_readable_abs(&self, abs_path: &str) -> bool {
-        self.read_roots.is_empty() || self.is_under_read_roots(abs_path)
+        !self.has_read_roots || self.is_under_read_roots(abs_path)
     }
 
     fn is_under_read_roots(&self, abs_path: &str) -> bool {
@@ -161,13 +172,17 @@ pub fn normalize_rel_path_allow_root(
             "path must not contain NUL bytes".to_string(),
         ));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+    if raw.is_empty() || raw == "/" || raw == "." {
         return Ok(String::new());
+    }
+    if raw.starts_with(char::is_whitespace) || raw.ends_with(char::is_whitespace) {
+        return Err(BrainFsError::InvalidArgument(
+            "path must not start or end with whitespace".to_string(),
+        ));
     }
 
     let mut stack: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -184,6 +199,11 @@ pub fn normalize_rel_path_allow_root(
             }
             continue;
         }
+        if seg.starts_with(char::is_whitespace) || seg.ends_with(char::is_whitespace) {
+            return Err(BrainFsError::InvalidArgument(format!(
+                "path segment '{seg}' must not start or end with whitespace"
+            )));
+        }
         stack.push(seg);
     }
 
@@ -195,19 +215,62 @@ pub fn resolve_symlink_rel(
     symlink_target: &str,
     ctx: PathViolationContext,
 ) -> Result<String, BrainFsError> {
-    if symlink_target.starts_with('/') {
-        return normalize_rel_path(symlink_target, ctx);
+    let violation = || match ctx {
+        PathViolationContext::Read => BrainFsError::OutsideReadRoots {
+            path: symlink_target.to_string(),
+        },
+        PathViolationContext::Write => BrainFsError::OutsideWriteRule {
+            path: symlink_target.to_string(),
+        },
+    };
+    if symlink_target.is_empty() || symlink_target.contains('\0') || symlink_target.starts_with('/')
+    {
+        return Err(violation());
     }
-    let parent = match link_rel_path.rfind('/') {
-        Some(idx) => &link_rel_path[..idx],
-        None => "",
+
+    let cleaned_link = link_rel_path.trim_matches('/');
+    let mut stack: Vec<&str> = match cleaned_link.rfind('/') {
+        Some(idx) => cleaned_link[..idx]
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect(),
+        None => Vec::new(),
     };
-    let joined = if parent.is_empty() {
-        symlink_target.to_string()
-    } else {
-        format!("{parent}/{symlink_target}")
-    };
-    normalize_rel_path(&joined, ctx)
+
+    let target_trimmed = symlink_target.strip_suffix('/').unwrap_or(symlink_target);
+    if target_trimmed.is_empty() {
+        return Err(violation());
+    }
+
+    let mut seen_normal = false;
+    let mut seg_count = 0usize;
+    for seg in target_trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            return Err(BrainFsError::InvalidArgument(format!(
+                "non-canonical symlink target '{symlink_target}'"
+            )));
+        }
+        seg_count += 1;
+        if seg == ".." {
+            // Reject any `..` after a normal segment so chained symlinks on a host mount
+            // (`a/b/s -> ..` + `t -> a/b/s/../..`) can never escape the workspace root.
+            if seen_normal || stack.pop().is_none() {
+                return Err(violation());
+            }
+        } else {
+            if seg.starts_with(char::is_whitespace) || seg.ends_with(char::is_whitespace) {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "path segment '{seg}' must not start or end with whitespace"
+                )));
+            }
+            seen_normal = true;
+            stack.push(seg);
+        }
+    }
+    if seg_count == 0 {
+        return Err(violation());
+    }
+    Ok(stack.join("/"))
 }
 
 pub fn to_abs_path(rel_path: &str) -> String {
@@ -232,9 +295,12 @@ pub fn compile_glob_pattern(pattern: &str) -> Result<Glob, BrainFsError> {
     } else {
         format!("/{pattern}")
     };
-    Glob::new(&abs_pat).map_err(|err| {
-        BrainFsError::InvalidArgument(format!("invalid glob pattern '{pattern}': {err}"))
-    })
+    GlobBuilder::new(&abs_pat)
+        .literal_separator(true)
+        .build()
+        .map_err(|err| {
+            BrainFsError::InvalidArgument(format!("invalid glob pattern '{pattern}': {err}"))
+        })
 }
 
 fn compile_glob_list(patterns: &[String]) -> Result<GlobSet, BrainFsError> {

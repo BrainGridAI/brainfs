@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -39,7 +39,8 @@ pub struct DaemonStatus {
     pub cached_bytes: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BaselineEntry {
     sha256: String,
     byte_size: u64,
@@ -54,9 +55,50 @@ struct UnhydratedEntry {
     sha256: String,
     byte_size: u64,
     mode: i32,
+    mtime_secs: i64,
+    mtime_nsec: u32,
 }
 
 type RemoteUpdateHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct PathIoState {
+    open_writers: BTreeMap<String, usize>,
+    applying_remote: BTreeSet<String>,
+    deferred_remote_sync: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct PathIoCoord {
+    state: Mutex<PathIoState>,
+    cvar: Condvar,
+}
+
+pub struct OpenWriteGuard<'a> {
+    daemon: &'a WorkspaceStagingDaemon,
+    rel: String,
+}
+
+impl Drop for OpenWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.rel.is_empty() {
+            self.daemon.dec_open_write(&self.rel);
+        }
+    }
+}
+
+struct RemoteApplyGuard<'a> {
+    coord: &'a PathIoCoord,
+    rel: String,
+}
+
+impl Drop for RemoteApplyGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.applying_remote.remove(&self.rel);
+        self.coord.cvar.notify_all();
+    }
+}
 
 pub struct WorkspaceStagingDaemon {
     pub workspace_id: String,
@@ -68,9 +110,15 @@ pub struct WorkspaceStagingDaemon {
     pub brainfs_exe: PathBuf,
     pub client: GatewayRemoteClient,
     pub core: Arc<MountVfsCore>,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     rt_handle: tokio::runtime::Handle,
     baseline: AsyncMutex<BTreeMap<String, BaselineEntry>>,
     unhydrated: Mutex<BTreeMap<String, UnhydratedEntry>>,
+    unhydrated_epoch: std::sync::atomic::AtomicU64,
+    namespace_lock: RwLock<()>,
+    path_io: PathIoCoord,
+    dirty_state: Mutex<(u64, bool)>,
+    authorized_peer_uid: Option<u32>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
     remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
     head_commit: Mutex<i64>,
@@ -97,9 +145,21 @@ impl WorkspaceStagingDaemon {
             .map_err(|e| format!("create work_dir '{}' failed: {e}", work_dir.display()))?;
 
         let runtime_dir = mount_runtime_dir(&user_mountpoint);
-        std::fs::create_dir_all(&runtime_dir)
-            .map_err(|e| format!("create runtime_dir '{}' failed: {e}", runtime_dir.display()))?;
+        ensure_secure_runtime_dir(&runtime_dir)?;
+        let blobs_dir = runtime_dir.join("blobs");
+        ensure_secure_subdir(&blobs_dir)?;
+        if work_dir.starts_with(&runtime_dir) {
+            ensure_secure_subdir(&work_dir)?;
+        }
         let control_sock_path = mount_control_socket_path(&user_mountpoint);
+        let authorized_peer_uid = if unsafe { libc::geteuid() } == 0 {
+            std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&uid| uid > 0)
+        } else {
+            None
+        };
 
         let client = GatewayRemoteClient::new(gateway_url, tokens)?;
         let snapshot = client.fetch_tree(None).await?;
@@ -108,7 +168,7 @@ impl WorkspaceStagingDaemon {
             &snapshot.workspace_id,
             budget_cfg,
             Arc::new(client.clone()),
-            Some(runtime_dir.join("blobs")),
+            Some(blobs_dir),
         );
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         core.apply_tree_snapshot(
@@ -131,14 +191,21 @@ impl WorkspaceStagingDaemon {
             brainfs_exe: exe,
             client,
             core,
+            self_weak: std::sync::OnceLock::new(),
             rt_handle: tokio::runtime::Handle::current(),
             baseline: AsyncMutex::new(BTreeMap::new()),
             unhydrated: Mutex::new(BTreeMap::new()),
+            unhydrated_epoch: std::sync::atomic::AtomicU64::new(1),
+            namespace_lock: RwLock::new(()),
+            path_io: PathIoCoord::default(),
+            dirty_state: Mutex::new((0, false)),
+            authorized_peer_uid,
             projected_tools: Mutex::new(BTreeMap::new()),
             remote_update_hook: Mutex::new(None),
             head_commit: Mutex::new(snapshot.head_commit_id),
             shutdown_tx,
         });
+        let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
 
         daemon
             .materialize_initial_tree(&snapshot, lazy_hydrate)
@@ -176,6 +243,40 @@ impl WorkspaceStagingDaemon {
         *self.head_commit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn authorized_peer_uid(&self) -> Option<u32> {
+        self.authorized_peer_uid
+    }
+
+    fn is_sync_in_place(&self) -> bool {
+        self.work_dir == self.user_mountpoint
+    }
+
+    fn load_persisted_sync_baseline(&self) -> Option<BTreeMap<String, BaselineEntry>> {
+        if !self.is_sync_in_place() {
+            return None;
+        }
+        let p = self.runtime_dir.join("sync_baseline.json");
+        let text = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str::<BTreeMap<String, BaselineEntry>>(&text).ok()
+    }
+
+    fn save_persisted_sync_baseline(&self, base: &BTreeMap<String, BaselineEntry>) {
+        if !self.is_sync_in_place() {
+            return;
+        }
+        if let Ok(json_bytes) = serde_json::to_vec(base) {
+            let tmp = self
+                .runtime_dir
+                .join(format!(".sync_baseline.tmp.{}", Uuid::new_v4().simple()));
+            let dest = self.runtime_dir.join("sync_baseline.json");
+            if write_private_runtime_file(&tmp, &json_bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &dest);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
     fn set_head_commit_id(&self, cid: i64) {
         let mut g = self.head_commit.lock().unwrap_or_else(|e| e.into_inner());
         if cid > *g {
@@ -201,12 +302,324 @@ impl WorkspaceStagingDaemon {
             .map(|u| u.byte_size)
     }
 
-    pub fn clear_unhydrated(&self, rel_path: &str) {
-        let cleaned = rel_path.trim_matches('/');
-        self.unhydrated
+    pub fn mark_local_dirty(&self) {
+        let mut st = self.dirty_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = st.0.saturating_add(1);
+        if !st.1 {
+            let _ = write_private_runtime_file(&self.runtime_dir.join("dirty_marker"), b"dirty");
+            st.1 = true;
+        }
+    }
+
+    fn snapshot_dirty_gen(&self) -> u64 {
+        self.dirty_state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn clear_local_dirty_marker_if_unchanged(&self, expected_gen: u64) {
+        let has_open_writers = !self
+            .path_io
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(cleaned);
+            .open_writers
+            .is_empty();
+        if has_open_writers {
+            return;
+        }
+        let mut st = self.dirty_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 == expected_gen {
+            let _ = std::fs::remove_file(self.runtime_dir.join("dirty_marker"));
+            st.1 = false;
+        }
+    }
+
+    pub fn inc_open_write(&self, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.applying_remote.contains(&cleaned) {
+            st = self
+                .path_io
+                .cvar
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *st.open_writers.entry(cleaned).or_insert(0) += 1;
+    }
+
+    pub fn acquire_write_guard(&self, rel_path: &str) -> OpenWriteGuard<'_> {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        self.inc_open_write(&cleaned);
+        OpenWriteGuard {
+            daemon: self,
+            rel: cleaned,
+        }
+    }
+
+    pub fn dec_open_write(&self, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/');
+        if cleaned.is_empty() {
+            return;
+        }
+        let needs_reconcile = {
+            let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped_to_zero = if let Some(cnt) = st.open_writers.get_mut(cleaned) {
+                if *cnt <= 1 {
+                    st.open_writers.remove(cleaned);
+                    true
+                } else {
+                    *cnt -= 1;
+                    false
+                }
+            } else {
+                false
+            };
+            if dropped_to_zero {
+                st.deferred_remote_sync.remove(cleaned)
+            } else {
+                false
+            }
+        };
+        if needs_reconcile
+            && let Some(weak) = self.self_weak.get()
+            && let Some(daemon) = weak.upgrade()
+        {
+            let path_owned = cleaned.to_string();
+            self.rt_handle.spawn(async move {
+                let _ = daemon.reconcile_deferred_remote_path(&path_owned).await;
+            });
+        }
+    }
+
+    fn try_begin_remote_apply(&self, rel_path: &str) -> Option<RemoteApplyGuard<'_>> {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.open_writers.get(&cleaned).copied().unwrap_or(0) > 0
+            || st.applying_remote.contains(&cleaned)
+        {
+            st.deferred_remote_sync.insert(cleaned);
+            return None;
+        }
+        st.applying_remote.insert(cleaned.clone());
+        Some(RemoteApplyGuard {
+            coord: &self.path_io,
+            rel: cleaned,
+        })
+    }
+
+    fn defer_remote_sync_for_open_writer(&self, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        if !cleaned.is_empty() {
+            self.path_io
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deferred_remote_sync
+                .insert(cleaned);
+        }
+    }
+
+    fn is_projected_rel(&self, rel_path: &str) -> bool {
+        let abs = format!("/{}", rel_path.trim_matches('/'));
+        self.projected_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&abs)
+    }
+
+    pub fn has_open_write(&self, rel_path: &str) -> bool {
+        let cleaned = rel_path.trim_matches('/');
+        self.path_io
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_writers
+            .get(cleaned)
+            .is_some_and(|&c| c > 0)
+    }
+
+    pub fn clear_unhydrated(&self, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/');
+        let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remove(cleaned).is_some() {
+            self.unhydrated_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub fn lock_namespace_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.namespace_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn rename_staging_with_unhydrated(
+        &self,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let from_clean = from_rel.trim_matches('/');
+        let to_clean = to_rel.trim_matches('/');
+        if from_clean.is_empty() || to_clean.is_empty() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
+        // Hold exclusive `namespace_lock` across subtree symlink validation AND `renameat`
+        // so no concurrent `symlink` or `rename` can race into the moved subtree!
+        let _ns_write = self
+            .namespace_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let (from_parent_fd, from_leaf) =
+            confined_open_parent_and_leaf(&self.work_dir, Path::new(from_clean))?;
+        let (to_parent_fd, to_leaf) =
+            confined_open_parent_and_leaf(&self.work_dir, Path::new(to_clean))?;
+
+        validate_renamed_entry_symlinks_at(&from_parent_fd, &from_leaf, to_clean)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+
+        let (_g1, _g2) = if from_clean <= to_clean {
+            let g1 = self.acquire_write_guard(from_clean);
+            let g2 = if from_clean != to_clean {
+                Some(self.acquire_write_guard(to_clean))
+            } else {
+                None
+            };
+            (g1, g2)
+        } else {
+            let g1 = self.acquire_write_guard(to_clean);
+            let g2 = Some(self.acquire_write_guard(from_clean));
+            (g1, g2)
+        };
+        let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
+        self.unhydrated_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rc = unsafe {
+            libc::renameat(
+                from_parent_fd.as_raw_fd(),
+                from_leaf.as_ptr(),
+                to_parent_fd.as_raw_fd(),
+                to_leaf.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if from_clean != to_clean {
+            let to_prefix = format!("{to_clean}/");
+            guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
+            let from_prefix = format!("{from_clean}/");
+            let moving: Vec<String> = guard
+                .keys()
+                .filter(|k| *k == from_clean || k.starts_with(&from_prefix))
+                .cloned()
+                .collect();
+            for key in moving {
+                if let Some(entry) = guard.remove(&key) {
+                    let new_key = if key == from_clean {
+                        to_clean.to_string()
+                    } else {
+                        format!("{to_clean}/{}", &key[from_prefix.len()..])
+                    };
+                    guard.insert(new_key, entry);
+                }
+            }
+        }
+        self.unhydrated_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        self.mark_local_dirty();
+        Ok(())
+    }
+
+    pub fn rename_unhydrated_prefix(&self, from_rel: &str, to_rel: &str) {
+        let from_clean = from_rel.trim_matches('/');
+        let to_clean = to_rel.trim_matches('/');
+        if from_clean.is_empty() || to_clean.is_empty() || from_clean == to_clean {
+            return;
+        }
+        let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
+        let to_prefix = format!("{to_clean}/");
+        guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
+
+        let from_prefix = format!("{from_clean}/");
+        let moving: Vec<String> = guard
+            .keys()
+            .filter(|k| *k == from_clean || k.starts_with(&from_prefix))
+            .cloned()
+            .collect();
+        for key in moving {
+            if let Some(entry) = guard.remove(&key) {
+                let new_key = if key == from_clean {
+                    to_clean.to_string()
+                } else {
+                    format!("{to_clean}/{}", &key[from_prefix.len()..])
+                };
+                guard.insert(new_key, entry);
+            }
+        }
+        self.unhydrated_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn getxattr_live(
+        &self,
+        raw_path: &str,
+        attr_name: &str,
+        size: usize,
+    ) -> Result<crate::XattrReply, MountErrno> {
+        let rel = raw_path.trim().trim_matches('/').to_string();
+        if !rel.is_empty() && lstat_confined(&self.work_dir, &rel).is_err() {
+            return Err(MountErrno::Enoent);
+        }
+
+        if !rel.is_empty()
+            && (attr_name == "user.brainfs.dirty" || attr_name == "user.brainfs.sha256")
+        {
+            let unhydrated_opt = {
+                self.unhydrated
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&rel)
+                    .cloned()
+            };
+            if let Some(uh) = unhydrated_opt
+                && let Ok(st) = lstat_confined(&self.work_dir, &rel)
+                && st.is_reg
+                && st.size == 0
+            {
+                let val: &[u8] = if attr_name == "user.brainfs.dirty" {
+                    b"false"
+                } else {
+                    uh.sha256.as_bytes()
+                };
+                return format_xattr_reply(val, size);
+            }
+            if let Ok(base_guard) = self.baseline.try_lock()
+                && let Ok((live_sha, _)) =
+                    hash_confined_regular_file_streaming(&self.work_dir, &rel)
+            {
+                let is_dirty = match base_guard.get(&rel) {
+                    Some(b) => b.sha256 != live_sha,
+                    None => !self.core.is_ignored(&rel),
+                };
+                let val_vec = if attr_name == "user.brainfs.dirty" {
+                    (if is_dirty { b"true" as &[u8] } else { b"false" }).to_vec()
+                } else {
+                    live_sha.into_bytes()
+                };
+                return format_xattr_reply(&val_vec, size);
+            }
+        }
+        self.core.getxattr(&rel, attr_name, size)
     }
 
     pub fn ensure_hydrated_blocking(&self, rel_path: &str) -> Result<(), MountErrno> {
@@ -245,23 +658,37 @@ impl WorkspaceStagingDaemon {
             return Ok(());
         };
 
-        let bytes = self.core.cache().get_or_hydrate(&info.sha256).await?;
+        let bytes: Vec<u8> = if info.byte_size > self.core.cache().in_ram_limit() {
+            let _permit = self.core.budget().acquire_inflight_fetch()?;
+            self.client
+                .fetch_blob_bytes(&info.sha256, None)
+                .await
+                .map_err(|_| MountErrno::Eio)?
+        } else {
+            self.core
+                .cache()
+                .get_or_hydrate(&info.sha256)
+                .await?
+                .as_ref()
+                .clone()
+        };
 
         let mut base = self.baseline.lock().await;
         let still_unhydrated = {
             let mut u = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
             if u.get(&cleaned).is_some_and(|cur| cur.sha256 == info.sha256) {
                 u.remove(&cleaned);
+                self.unhydrated_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 true
             } else {
                 false
             }
         };
         if still_unhydrated {
-            let dest = self.work_dir.join(&cleaned);
-            write_file_with_mode(&dest, bytes.as_slice(), info.mode as u32)
-                .map_err(|_| MountErrno::Eio)?;
-            let (ms, mn) = read_mtime(&dest);
+            let (ms, mn) =
+                write_confined_file_with_mode(&self.work_dir, &cleaned, &bytes, info.mode as u32)
+                    .map_err(|_| MountErrno::Eio)?;
             base.insert(
                 cleaned,
                 BaselineEntry {
@@ -283,6 +710,8 @@ impl WorkspaceStagingDaemon {
         lazy_hydrate: bool,
     ) -> Result<(), String> {
         let mut base = self.baseline.lock().await;
+        let in_place_sync = self.is_sync_in_place();
+        let prev_sync_base = self.load_persisted_sync_baseline();
 
         // Load custom `.brainfsignore` if present in workspace
         if let Some(ignore_entry) = snapshot.entries.iter().find(|e| e.path == ".brainfsignore")
@@ -299,18 +728,139 @@ impl WorkspaceStagingDaemon {
             self.core.set_ignore(ignore);
         }
 
-        for entry in &snapshot.entries {
-            let dest = self.work_dir.join(&entry.path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir '{}' failed: {e}", parent.display()))?;
+        // If restarting an in-place `brainfs sync` directory, apply remote deletions ONLY on
+        // files that were NOT modified locally while the daemon was offline/stopped.
+        if in_place_sync && let Some(ref prev_map) = prev_sync_base {
+            let live_remote: BTreeSet<&str> =
+                snapshot.entries.iter().map(|e| e.path.as_str()).collect();
+            for (old_rel, prev_b) in prev_map {
+                if !live_remote.contains(old_rel.as_str())
+                    && !self.core.is_ignored(old_rel)
+                    && lstat_confined(&self.work_dir, old_rel).is_ok()
+                {
+                    if !is_locally_modified_confined(&self.work_dir, old_rel, prev_b) {
+                        unlink_confined(&self.work_dir, old_rel);
+                    } else {
+                        self.mark_local_dirty();
+                    }
+                }
             }
+        }
+
+        for entry in &snapshot.entries {
+            if validate_rel_segments(&entry.path).is_err() {
+                continue;
+            }
+            // On case-insensitive or Unicode-normalizing host filesystems (e.g. macOS APFS),
+            // if an earlier remote entry in this snapshot already materialized an inode that
+            // collides with `entry.path`, skip this colliding entry without clobbering the first
+            // file or adding a phantom second baseline key!
+            if is_shadowed_by_host_fs_collision(&self.work_dir, &entry.path, &base) {
+                continue;
+            }
+
+            // In in-place `sync` mode (`work_dir == user_mountpoint`), never silently overwrite
+            // pre-existing untracked files or offline local edits.
+            if in_place_sync && let Ok(lstat) = lstat_confined(&self.work_dir, &entry.path) {
+                if let Some(ref target) = entry.symlink_target {
+                    if let Ok(safe_t) = safe_relative_symlink_target(&entry.path, target)
+                        && lstat.is_symlink
+                        && readlink_confined(&self.work_dir, &entry.path)
+                            .ok()
+                            .map(|(t, _)| t)
+                            .as_deref()
+                            == Some(safe_t.as_str())
+                    {
+                        base.insert(
+                            entry.path.clone(),
+                            BaselineEntry {
+                                sha256: entry.sha256.clone(),
+                                byte_size: entry.byte_size,
+                                mode: MODE_SYMLINK,
+                                symlink_target: Some(safe_t),
+                                mtime_secs: lstat.mtime_secs,
+                                mtime_nsec: lstat.mtime_nsec,
+                            },
+                        );
+                        continue;
+                    }
+                } else if lstat.is_reg
+                    && lstat.file_mode() == entry.mode
+                    && let Ok((local_sha, _)) =
+                        hash_confined_regular_file_streaming(&self.work_dir, &entry.path)
+                    && local_sha == entry.sha256
+                {
+                    base.insert(
+                        entry.path.clone(),
+                        BaselineEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: lstat.size,
+                            mode: entry.mode,
+                            symlink_target: None,
+                            mtime_secs: lstat.mtime_secs,
+                            mtime_nsec: lstat.mtime_nsec,
+                        },
+                    );
+                    continue;
+                }
+
+                // Local file exists and differs from remote entry: check 3-way sync baseline.
+                match prev_sync_base.as_ref().and_then(|m| m.get(&entry.path)) {
+                    Some(prev_b)
+                        if !is_locally_modified_confined(&self.work_dir, &entry.path, prev_b) =>
+                    {
+                        // Local file was untouched since last sync; safe to fast-forward to new remote entry.
+                    }
+                    Some(prev_b)
+                        if prev_b.sha256 == entry.sha256
+                            && prev_b.symlink_target == entry.symlink_target =>
+                    {
+                        // Remote did not change since last sync, and user edited locally while stopped.
+                        // Preserve local file on disk and record remote baseline with mtime=(0,0) so flush commits it.
+                        base.insert(
+                            entry.path.clone(),
+                            BaselineEntry {
+                                sha256: entry.sha256.clone(),
+                                byte_size: entry.byte_size,
+                                mode: entry.mode,
+                                symlink_target: entry.symlink_target.clone(),
+                                mtime_secs: 0,
+                                mtime_nsec: 0,
+                            },
+                        );
+                        self.mark_local_dirty();
+                        continue;
+                    }
+                    Some(prev_b) => {
+                        // Both local and remote changed offline: keep local file intact and trigger CAS conflict handling.
+                        base.insert(
+                            entry.path.clone(),
+                            BaselineEntry {
+                                mtime_secs: 0,
+                                mtime_nsec: 0,
+                                ..prev_b.clone()
+                            },
+                        );
+                        self.mark_local_dirty();
+                        continue;
+                    }
+                    None => {
+                        // Pre-existing untracked local file collides with remote path: never overwrite!
+                        self.mark_local_dirty();
+                        continue;
+                    }
+                }
+            }
+
             if let Some(ref target) = entry.symlink_target {
-                let safe_target = safe_relative_symlink_target(&entry.path, target)?;
-                let _ = std::fs::remove_file(&dest);
-                std::os::unix::fs::symlink(&safe_target, &dest)
-                    .map_err(|e| format!("symlink '{}' failed: {e}", dest.display()))?;
-                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                let Ok(safe_target) = safe_relative_symlink_target(&entry.path, target) else {
+                    continue;
+                };
+                let Ok((mtime_secs, mtime_nsec)) =
+                    symlink_confined(&self.work_dir, &entry.path, &safe_target)
+                else {
+                    continue;
+                };
                 base.insert(
                     entry.path.clone(),
                     BaselineEntry {
@@ -323,8 +873,12 @@ impl WorkspaceStagingDaemon {
                     },
                 );
             } else if let Some(cached) = self.core.cache().get_if_cached(&entry.sha256) {
-                write_file_with_mode(&dest, cached.as_slice(), entry.mode as u32)?;
-                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                let (mtime_secs, mtime_nsec) = write_confined_file_with_mode(
+                    &self.work_dir,
+                    &entry.path,
+                    cached.as_slice(),
+                    entry.mode as u32,
+                )?;
                 base.insert(
                     entry.path.clone(),
                     BaselineEntry {
@@ -337,8 +891,12 @@ impl WorkspaceStagingDaemon {
                     },
                 );
             } else if lazy_hydrate {
-                write_file_with_mode(&dest, &[], entry.mode as u32)?;
-                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                let (mtime_secs, mtime_nsec) = write_confined_file_with_mode(
+                    &self.work_dir,
+                    &entry.path,
+                    &[],
+                    entry.mode as u32,
+                )?;
                 self.unhydrated
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -348,6 +906,8 @@ impl WorkspaceStagingDaemon {
                             sha256: entry.sha256.clone(),
                             byte_size: entry.byte_size,
                             mode: entry.mode,
+                            mtime_secs,
+                            mtime_nsec,
                         },
                     );
                 base.insert(
@@ -367,8 +927,12 @@ impl WorkspaceStagingDaemon {
                     .core
                     .cache()
                     .put_clean_blob(&entry.sha256, bytes.clone());
-                write_file_with_mode(&dest, &bytes, entry.mode as u32)?;
-                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                let (mtime_secs, mtime_nsec) = write_confined_file_with_mode(
+                    &self.work_dir,
+                    &entry.path,
+                    &bytes,
+                    entry.mode as u32,
+                )?;
                 base.insert(
                     entry.path.clone(),
                     BaselineEntry {
@@ -397,12 +961,15 @@ impl WorkspaceStagingDaemon {
         for proj in &snapshot.projections {
             let norm = format!("/{}", proj.path.trim_matches('/'));
             let rel = proj.path.trim_matches('/');
-            if rel.is_empty() {
+            if rel.is_empty() || validate_rel_segments(rel).is_err() {
                 continue;
             }
-            let dest = self.work_dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if in_place_sync
+                && proj.executable
+                && let Ok((existing, _, _)) = read_confined_regular_file(&self.work_dir, rel)
+                && !existing.starts_with(b"#!/bin/sh\nexec '")
+            {
+                continue;
             }
             if proj.executable {
                 let script = format!(
@@ -411,41 +978,64 @@ impl WorkspaceStagingDaemon {
                     shell_single_quote(&self.control_sock_path.to_string_lossy()),
                     shell_single_quote(&norm),
                 );
-                write_file_with_mode(&dest, script.as_bytes(), 0o555)?;
+                write_confined_file_with_mode(&self.work_dir, rel, script.as_bytes(), 0o555)?;
             } else if let Ok(bytes) = self.client.read_projection(&norm).await {
                 let mode = if proj.writable { 0o644 } else { 0o444 };
-                let _ = write_file_with_mode(&dest, &bytes, mode);
+                let _ = write_confined_file_with_mode(&self.work_dir, rel, &bytes, mode);
             }
         }
+        self.save_persisted_sync_baseline(&base);
         Ok(())
     }
 
     pub async fn apply_remote_commit(&self, event: CommitEvent) -> Result<(), String> {
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        self.core.apply_remote_commit_event(&event, now_ns);
-        self.set_head_commit_id(event.commit_id);
+        if event.commit_id <= self.head_commit_id() {
+            return Ok(());
+        }
+
+        let written_paths_in_event: BTreeSet<String> = event
+            .changes
+            .iter()
+            .filter(|ch| ch.op != "delete")
+            .map(|ch| ch.path.trim_matches('/').to_string())
+            .collect();
 
         let mut base = self.baseline.lock().await;
         for ch in &event.changes {
             let rel = ch.path.trim_matches('/').to_string();
-            if self.core.is_ignored(&rel) {
+            if self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
                 continue;
             }
-            let dest = self.work_dir.join(&rel);
+            if self.has_open_write(&rel) {
+                self.defer_remote_sync_for_open_writer(&rel);
+                continue;
+            }
             let was_unhydrated = self.unhydrated_size(&rel).is_some();
-
-            // Do not clobber uncommitted local edits on this path
-            if let Some(prev_base) = base.get(&rel)
-                && !is_unhydrated_placeholder(&dest, prev_base, was_unhydrated)
-                && is_locally_modified(&dest, prev_base)
-            {
-                continue;
-            }
+            let is_proj = self.is_projected_rel(&rel);
 
             if ch.op == "delete" {
+                let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                    continue;
+                };
+                if is_shadowed_by_host_fs_collision(&self.work_dir, &rel, &base) {
+                    continue;
+                }
+                let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &rel,
+                    base.get(&rel),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    base.remove(&rel);
+                    self.mark_local_dirty();
+                    continue;
+                }
                 self.clear_unhydrated(&rel);
-                let _ = std::fs::remove_file(&dest);
+                unlink_confined(&self.work_dir, &rel);
                 base.remove(&rel);
+                drop(_apply_guard);
                 self.notify_remote_path_updated(&rel);
                 continue;
             }
@@ -454,25 +1044,98 @@ impl WorkspaceStagingDaemon {
                 && let Some(ref prev_p) = ch.previous_path
             {
                 let prev_rel = prev_p.trim_matches('/');
-                if prev_rel != rel {
+                if prev_rel != rel
+                    && !written_paths_in_event.contains(prev_rel)
+                    && validate_rel_segments(prev_rel).is_ok()
+                    && !is_shadowed_by_host_fs_collision(&self.work_dir, prev_rel, &base)
+                    && let Some(_prev_guard) = self.try_begin_remote_apply(prev_rel)
+                {
+                    let prev_was_unhydrated = self.unhydrated_size(prev_rel).is_some();
+                    let prev_is_proj = self.is_projected_rel(prev_rel);
+                    let prev_locally_dirty = has_unflushed_local_state_confined(
+                        &self.work_dir,
+                        prev_rel,
+                        base.get(prev_rel),
+                        prev_was_unhydrated,
+                        prev_is_proj,
+                    );
                     self.clear_unhydrated(prev_rel);
-                    let _ = std::fs::remove_file(self.work_dir.join(prev_rel));
                     base.remove(prev_rel);
-                    self.notify_remote_path_updated(prev_rel);
+                    if !prev_locally_dirty {
+                        unlink_confined(&self.work_dir, prev_rel);
+                        drop(_prev_guard);
+                        self.notify_remote_path_updated(prev_rel);
+                    } else {
+                        self.mark_local_dirty();
+                    }
                 }
             }
 
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if is_shadowed_by_host_fs_collision(&self.work_dir, &rel, &base) {
+                continue;
             }
+
+            // Fast-path: if local regular file already matches the incoming sha256 and mode
+            // (e.g. our own commit whose response raced or dropped), advance baseline immediately.
+            if ch.symlink_target.is_none()
+                && let Some(ref sha) = ch.sha256
+                && !was_unhydrated
+                && let Ok(lstat) = lstat_confined(&self.work_dir, &rel)
+                && lstat.is_reg
+                && lstat.file_mode() == ch.mode
+                && let Ok((local_sha, _)) =
+                    hash_confined_regular_file_streaming(&self.work_dir, &rel)
+                && local_sha == *sha
+            {
+                base.insert(
+                    rel,
+                    BaselineEntry {
+                        sha256: sha.clone(),
+                        byte_size: lstat.size,
+                        mode: ch.mode,
+                        symlink_target: None,
+                        mtime_secs: lstat.mtime_secs,
+                        mtime_nsec: lstat.mtime_nsec,
+                    },
+                );
+                continue;
+            }
+
+            // Do not clobber uncommitted local edits OR untracked local files on destination path
+            if has_unflushed_local_state_confined(
+                &self.work_dir,
+                &rel,
+                base.get(&rel),
+                was_unhydrated,
+                is_proj,
+            ) {
+                self.mark_local_dirty();
+                continue;
+            }
+
             if let Some(ref target) = ch.symlink_target {
                 let Ok(safe_target) = safe_relative_symlink_target(&rel, target) else {
                     continue;
                 };
+                let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                    continue;
+                };
+                let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &rel,
+                    base.get(&rel),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    self.mark_local_dirty();
+                    continue;
+                }
+                let Ok((ms, mn)) = symlink_confined(&self.work_dir, &rel, &safe_target) else {
+                    continue;
+                };
                 self.clear_unhydrated(&rel);
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::os::unix::fs::symlink(&safe_target, &dest);
-                let (ms, mn) = read_mtime(&dest);
+                drop(_apply_guard);
                 self.notify_remote_path_updated(&rel);
                 base.insert(
                     rel,
@@ -486,25 +1149,6 @@ impl WorkspaceStagingDaemon {
                     },
                 );
             } else if let Some(ref sha) = ch.sha256 {
-                // Skip network download when local file already matches new sha256 (e.g. our own commit!)
-                if !was_unhydrated
-                    && let Ok(local_bytes) = std::fs::read(&dest)
-                    && sha256_hex(&local_bytes) == *sha
-                {
-                    let (ms, mn) = read_mtime(&dest);
-                    base.insert(
-                        rel,
-                        BaselineEntry {
-                            sha256: sha.clone(),
-                            byte_size: local_bytes.len() as u64,
-                            mode: ch.mode,
-                            symlink_target: None,
-                            mtime_secs: ms,
-                            mtime_nsec: mn,
-                        },
-                    );
-                    continue;
-                }
                 let bytes = match self.core.cache().get_if_cached(sha) {
                     Some(b) => b.as_ref().clone(),
                     None => {
@@ -513,9 +1157,26 @@ impl WorkspaceStagingDaemon {
                         fetched
                     }
                 };
+                // Acquire per-path apply guard AFTER `.await` so any concurrent writer/create
+                // either defers remote apply or blocks for ~50us, and re-verify local cleanliness!
+                let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                    continue;
+                };
+                let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &rel,
+                    base.get(&rel),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    self.mark_local_dirty();
+                    continue;
+                }
+                let (ms, mn) =
+                    write_confined_file_with_mode(&self.work_dir, &rel, &bytes, ch.mode as u32)?;
                 self.clear_unhydrated(&rel);
-                write_file_with_mode(&dest, &bytes, ch.mode as u32)?;
-                let (ms, mn) = read_mtime(&dest);
+                drop(_apply_guard);
                 self.notify_remote_path_updated(&rel);
                 base.insert(
                     rel,
@@ -530,39 +1191,137 @@ impl WorkspaceStagingDaemon {
                 );
             }
         }
+        self.save_persisted_sync_baseline(&base);
+        drop(base);
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        self.core.apply_remote_commit_event(&event, now_ns);
+        self.set_head_commit_id(event.commit_id);
         Ok(())
     }
 
     pub async fn catch_up_remote_tree(&self) -> Result<(), String> {
         let cur = self.head_commit_id();
         let snap = self.client.fetch_tree(Some(cur)).await?;
-        if snap.head_commit_id <= cur && snap.entries.is_empty() {
+        if snap.head_commit_id <= cur
+            && !snap.full_snapshot
+            && snap.entries.is_empty()
+            && snap.deleted_paths.is_empty()
+        {
             return Ok(());
         }
         let mut base = self.baseline.lock().await;
+        let mut all_deleted: BTreeSet<String> = snap
+            .deleted_paths
+            .iter()
+            .map(|p| p.trim_matches('/').to_string())
+            .collect();
+        if snap.full_snapshot && cur > 0 {
+            let live_remote: BTreeSet<&str> =
+                snap.entries.iter().map(|e| e.path.as_str()).collect();
+            for existing_rel in base.keys() {
+                if !live_remote.contains(existing_rel.as_str()) {
+                    all_deleted.insert(existing_rel.clone());
+                }
+            }
+        }
+        for rel in all_deleted {
+            if self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
+                continue;
+            }
+            let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                continue;
+            };
+            if is_shadowed_by_host_fs_collision(&self.work_dir, &rel, &base) {
+                continue;
+            }
+            let was_unhydrated = self.unhydrated_size(&rel).is_some();
+            let is_proj = self.is_projected_rel(&rel);
+            if has_unflushed_local_state_confined(
+                &self.work_dir,
+                &rel,
+                base.get(&rel),
+                was_unhydrated,
+                is_proj,
+            ) {
+                base.remove(&rel);
+                self.mark_local_dirty();
+                continue;
+            }
+            self.clear_unhydrated(&rel);
+            unlink_confined(&self.work_dir, &rel);
+            base.remove(&rel);
+            drop(_apply_guard);
+            self.notify_remote_path_updated(&rel);
+        }
         for entry in &snap.entries {
-            if self.core.is_ignored(&entry.path) {
+            if self.core.is_ignored(&entry.path) || validate_rel_segments(&entry.path).is_err() {
                 continue;
             }
-            let dest = self.work_dir.join(&entry.path);
+            if self.has_open_write(&entry.path) {
+                self.defer_remote_sync_for_open_writer(&entry.path);
+                continue;
+            }
+            if is_shadowed_by_host_fs_collision(&self.work_dir, &entry.path, &base) {
+                continue;
+            }
             let was_unhydrated = self.unhydrated_size(&entry.path).is_some();
-            if let Some(prev_base) = base.get(&entry.path)
-                && !is_unhydrated_placeholder(&dest, prev_base, was_unhydrated)
-                && is_locally_modified(&dest, prev_base)
+            let is_proj = self.is_projected_rel(&entry.path);
+            if entry.symlink_target.is_none()
+                && !was_unhydrated
+                && let Ok(lstat) = lstat_confined(&self.work_dir, &entry.path)
+                && lstat.is_reg
+                && lstat.file_mode() == entry.mode
+                && let Ok((local_sha, _)) =
+                    hash_confined_regular_file_streaming(&self.work_dir, &entry.path)
+                && local_sha == entry.sha256
             {
+                base.insert(
+                    entry.path.clone(),
+                    BaselineEntry {
+                        sha256: entry.sha256.clone(),
+                        byte_size: lstat.size,
+                        mode: entry.mode,
+                        symlink_target: None,
+                        mtime_secs: lstat.mtime_secs,
+                        mtime_nsec: lstat.mtime_nsec,
+                    },
+                );
                 continue;
             }
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if has_unflushed_local_state_confined(
+                &self.work_dir,
+                &entry.path,
+                base.get(&entry.path),
+                was_unhydrated,
+                is_proj,
+            ) {
+                self.mark_local_dirty();
+                continue;
             }
             if let Some(ref target) = entry.symlink_target {
                 let Ok(safe_target) = safe_relative_symlink_target(&entry.path, target) else {
                     continue;
                 };
+                let Some(_apply_guard) = self.try_begin_remote_apply(&entry.path) else {
+                    continue;
+                };
+                let was_unhydrated_now = self.unhydrated_size(&entry.path).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &entry.path,
+                    base.get(&entry.path),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    self.mark_local_dirty();
+                    continue;
+                }
+                let Ok((ms, mn)) = symlink_confined(&self.work_dir, &entry.path, &safe_target)
+                else {
+                    continue;
+                };
                 self.clear_unhydrated(&entry.path);
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::os::unix::fs::symlink(&safe_target, &dest);
-                let (ms, mn) = read_mtime(&dest);
+                drop(_apply_guard);
                 self.notify_remote_path_updated(&entry.path);
                 base.insert(
                     entry.path.clone(),
@@ -587,9 +1346,28 @@ impl WorkspaceStagingDaemon {
                         fetched
                     }
                 };
+                let Some(_apply_guard) = self.try_begin_remote_apply(&entry.path) else {
+                    continue;
+                };
+                let was_unhydrated_now = self.unhydrated_size(&entry.path).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &entry.path,
+                    base.get(&entry.path),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    self.mark_local_dirty();
+                    continue;
+                }
+                let (ms, mn) = write_confined_file_with_mode(
+                    &self.work_dir,
+                    &entry.path,
+                    &bytes,
+                    entry.mode as u32,
+                )?;
                 self.clear_unhydrated(&entry.path);
-                write_file_with_mode(&dest, &bytes, entry.mode as u32)?;
-                let (ms, mn) = read_mtime(&dest);
+                drop(_apply_guard);
                 self.notify_remote_path_updated(&entry.path);
                 base.insert(
                     entry.path.clone(),
@@ -604,6 +1382,7 @@ impl WorkspaceStagingDaemon {
                 );
             }
         }
+        self.save_persisted_sync_baseline(&base);
         drop(base);
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         self.core.apply_tree_snapshot(
@@ -613,6 +1392,148 @@ impl WorkspaceStagingDaemon {
             now_ns,
         );
         self.set_head_commit_id(snap.head_commit_id);
+        Ok(())
+    }
+
+    async fn reconcile_deferred_remote_path(&self, rel_path: &str) -> Result<(), String> {
+        let rel = rel_path.trim_matches('/').to_string();
+        if rel.is_empty()
+            || self.core.is_ignored(&rel)
+            || self.has_open_write(&rel)
+            || validate_rel_segments(&rel).is_err()
+        {
+            return Ok(());
+        }
+        let snap = self.client.fetch_tree(None).await?;
+        let mut base = self.baseline.lock().await;
+        if self.has_open_write(&rel) {
+            self.defer_remote_sync_for_open_writer(&rel);
+            return Ok(());
+        }
+        if is_shadowed_by_host_fs_collision(&self.work_dir, &rel, &base) {
+            return Ok(());
+        }
+        let was_unhydrated = self.unhydrated_size(&rel).is_some();
+        let is_proj = self.is_projected_rel(&rel);
+        if has_unflushed_local_state_confined(
+            &self.work_dir,
+            &rel,
+            base.get(&rel),
+            was_unhydrated,
+            is_proj,
+        ) {
+            self.mark_local_dirty();
+            return Ok(());
+        }
+        match snap.entries.iter().find(|e| e.path == rel) {
+            None => {
+                let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                    return Ok(());
+                };
+                let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                if has_unflushed_local_state_confined(
+                    &self.work_dir,
+                    &rel,
+                    base.get(&rel),
+                    was_unhydrated_now,
+                    is_proj,
+                ) {
+                    base.remove(&rel);
+                    self.mark_local_dirty();
+                    return Ok(());
+                }
+                self.clear_unhydrated(&rel);
+                unlink_confined(&self.work_dir, &rel);
+                base.remove(&rel);
+                drop(_apply_guard);
+                self.notify_remote_path_updated(&rel);
+            }
+            Some(entry) => {
+                if let Some(ref target) = entry.symlink_target {
+                    let Ok(safe_target) = safe_relative_symlink_target(&rel, target) else {
+                        return Ok(());
+                    };
+                    let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                        return Ok(());
+                    };
+                    let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                    if has_unflushed_local_state_confined(
+                        &self.work_dir,
+                        &rel,
+                        base.get(&rel),
+                        was_unhydrated_now,
+                        is_proj,
+                    ) {
+                        self.mark_local_dirty();
+                        return Ok(());
+                    }
+                    let Ok((ms, mn)) = symlink_confined(&self.work_dir, &rel, &safe_target) else {
+                        return Ok(());
+                    };
+                    self.clear_unhydrated(&rel);
+                    drop(_apply_guard);
+                    self.notify_remote_path_updated(&rel);
+                    base.insert(
+                        rel,
+                        BaselineEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: entry.byte_size,
+                            mode: MODE_SYMLINK,
+                            symlink_target: Some(safe_target),
+                            mtime_secs: ms,
+                            mtime_nsec: mn,
+                        },
+                    );
+                } else {
+                    let bytes = match self.core.cache().get_if_cached(&entry.sha256) {
+                        Some(b) => b.as_ref().clone(),
+                        None => {
+                            let fetched = self.client.fetch_blob_bytes(&entry.sha256, None).await?;
+                            let _ = self
+                                .core
+                                .cache()
+                                .put_clean_blob(&entry.sha256, fetched.clone());
+                            fetched
+                        }
+                    };
+                    let Some(_apply_guard) = self.try_begin_remote_apply(&rel) else {
+                        return Ok(());
+                    };
+                    let was_unhydrated_now = self.unhydrated_size(&rel).is_some();
+                    if has_unflushed_local_state_confined(
+                        &self.work_dir,
+                        &rel,
+                        base.get(&rel),
+                        was_unhydrated_now,
+                        is_proj,
+                    ) {
+                        self.mark_local_dirty();
+                        return Ok(());
+                    }
+                    let (ms, mn) = write_confined_file_with_mode(
+                        &self.work_dir,
+                        &rel,
+                        &bytes,
+                        entry.mode as u32,
+                    )?;
+                    self.clear_unhydrated(&rel);
+                    drop(_apply_guard);
+                    self.notify_remote_path_updated(&rel);
+                    base.insert(
+                        rel,
+                        BaselineEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: bytes.len() as u64,
+                            mode: entry.mode,
+                            symlink_target: None,
+                            mtime_secs: ms,
+                            mtime_nsec: mn,
+                        },
+                    );
+                }
+            }
+        }
+        self.save_persisted_sync_baseline(&base);
         Ok(())
     }
 
@@ -634,23 +1555,33 @@ impl WorkspaceStagingDaemon {
             .map(|p| p.trim_matches('/').to_string())
             .collect();
 
-        let disk_files = scan_local_files(&self.work_dir, &ignore, &proj_paths);
+        let raw_disk_files = scan_local_files_confined(&self.work_dir, &ignore, &proj_paths);
+        let disk_files =
+            normalize_disk_files_against_baseline(&self.work_dir, &base, raw_disk_files);
         let mut count = 0usize;
-        for (rel, path) in &disk_files {
+        for rel in &disk_files {
             match base.get(rel) {
                 None => count += 1,
                 Some(b) => {
-                    if is_unhydrated_placeholder(path, b, unhydrated_keys.contains(rel)) {
+                    if is_unhydrated_placeholder_confined(
+                        &self.work_dir,
+                        rel,
+                        b,
+                        unhydrated_keys.contains(rel),
+                    ) {
                         continue;
                     }
-                    if is_locally_modified(path, b) {
+                    if is_locally_modified_confined(&self.work_dir, rel, b) {
                         count += 1;
                     }
                 }
             }
         }
         for rel in base.keys() {
-            if !ignore.is_ignored(rel) && !proj_paths.contains(rel) && !disk_files.contains_key(rel)
+            if !ignore.is_ignored(rel)
+                && !proj_paths.contains(rel)
+                && !disk_files.contains(rel)
+                && lstat_confined(&self.work_dir, rel).is_err()
             {
                 count += 1;
             }
@@ -659,17 +1590,11 @@ impl WorkspaceStagingDaemon {
     }
 
     pub async fn flush_dirty(&self, message: &str) -> Result<Option<i64>, String> {
+        let flush_start_gen = self.snapshot_dirty_gen();
         // First catch up any missed remote commits (including refreshing expired accessToken!)
         self.catch_up_remote_tree().await?;
 
         let mut base = self.baseline.lock().await;
-        let unhydrated_keys: BTreeSet<String> = self
-            .unhydrated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
         let ignore = self.refresh_ignore_if_present();
         let proj_paths: BTreeSet<String> = self
             .projected_tools
@@ -679,34 +1604,68 @@ impl WorkspaceStagingDaemon {
             .map(|p| p.trim_matches('/').to_string())
             .collect();
 
-        // Check writable projections first
+        // Check writable projections first and propagate any write failures (never follow symlinks)
         for proj_abs in proj_paths.iter() {
+            let proj_rel = proj_abs.trim_matches('/');
             if let Some(proj) = self.lookup_projected_tool(proj_abs)
                 && proj.writable
                 && !proj.executable
+                && let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, proj_rel)
             {
-                let disk_p = self.work_dir.join(proj_abs.trim_matches('/'));
-                if let Ok(bytes) = std::fs::read(&disk_p) {
-                    let _ = self
-                        .client
-                        .write_projection(&format!("/{proj_abs}"), &bytes)
-                        .await;
-                }
+                self.client
+                    .write_projection(&format!("/{proj_abs}"), &bytes)
+                    .await?;
             }
         }
 
-        let disk_files = scan_local_files(&self.work_dir, &ignore, &proj_paths);
+        // Snapshot unhydrated_map and local disk files atomically with respect to concurrent
+        // directory renames / hydrations (`unhydrated_epoch` changed = retry).
+        let (unhydrated_map, raw_disk_files) = {
+            let mut attempt = 0usize;
+            loop {
+                let epoch_before = self
+                    .unhydrated_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let map_snap: BTreeMap<String, UnhydratedEntry> = self
+                    .unhydrated
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let scanned = scan_local_files_confined(&self.work_dir, &ignore, &proj_paths);
+                let epoch_after = self
+                    .unhydrated_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if epoch_before == epoch_after {
+                    break (map_snap, scanned);
+                }
+                if attempt >= 16 {
+                    return Err(
+                        "concurrent rename or hydration modified workspace during flush; retry flush"
+                            .to_string(),
+                    );
+                }
+                attempt += 1;
+                tokio::task::yield_now().await;
+            }
+        };
+        let disk_files =
+            normalize_disk_files_against_baseline(&self.work_dir, &base, raw_disk_files);
 
-        let mut uploads_by_sha: BTreeMap<String, String> = BTreeMap::new();
+        let mut raw_uploads_by_sha: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut mutations: Vec<RemoteMutation> = Vec::new();
-        let mut next_baseline_updates: Vec<(String, BaselineEntry)> = Vec::new();
+        let mut next_baseline_updates: Vec<(String, BaselineEntry, bool)> = Vec::new();
         let mut deleted_keys: Vec<String> = Vec::new();
 
-        // Track deleted regular files by sha256 so local `mv` / `git mv` emits `op='rename'`
+        // Track deleted regular files by sha256 so local `mv` / `git mv` emits `op='rename'`.
+        // Guard with `lstat_confined.is_err()` so case-folded or Unicode-normalized spellings
+        // on APFS never trigger a spurious remote delete!
         let mut deleted_candidates_by_sha: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut unmatched_deletes: BTreeMap<String, String> = BTreeMap::new();
         for (rel, b) in base.iter() {
-            if !ignore.is_ignored(rel) && !proj_paths.contains(rel) && !disk_files.contains_key(rel)
+            if !ignore.is_ignored(rel)
+                && !proj_paths.contains(rel)
+                && !disk_files.contains(rel)
+                && lstat_confined(&self.work_dir, rel).is_err()
             {
                 if b.symlink_target.is_none() {
                     deleted_candidates_by_sha
@@ -719,34 +1678,43 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        for (rel, full_path) in &disk_files {
-            let meta = match std::fs::symlink_metadata(full_path) {
+        let mut skipped_raced_file = false;
+
+        for rel in &disk_files {
+            let lstat = match lstat_confined(&self.work_dir, rel) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
 
             if let Some(b) = base.get(rel) {
-                if is_unhydrated_placeholder(full_path, b, unhydrated_keys.contains(rel)) {
+                if is_unhydrated_placeholder_confined(
+                    &self.work_dir,
+                    rel,
+                    b,
+                    unhydrated_map.contains_key(rel),
+                ) {
                     continue;
                 }
-                if !is_locally_modified(full_path, b) {
+                if !is_locally_modified_confined(&self.work_dir, rel, b) {
                     continue;
                 }
             }
 
             let expected_sha = base.get(rel).map(|b| b.sha256.clone());
 
-            if meta.file_type().is_symlink() {
-                let raw_target = std::fs::read_link(full_path)
-                    .map_err(|e| format!("read_link '{}' failed: {e}", full_path.display()))?
-                    .to_string_lossy()
-                    .to_string();
-                let target = safe_relative_symlink_target(rel, &raw_target)?;
+            if lstat.is_symlink {
+                let Ok((raw_target, (ms, mn))) = readlink_confined(&self.work_dir, rel) else {
+                    continue;
+                };
+                // Skip invalid/escaping local symlinks rather than failing flush for the whole workspace
+                let Ok(target) = safe_relative_symlink_target(rel, &raw_target) else {
+                    continue;
+                };
                 let raw = target.as_bytes();
                 let sha = sha256_hex(raw);
-                uploads_by_sha
+                raw_uploads_by_sha
                     .entry(sha.clone())
-                    .or_insert_with(|| BASE64_STD.encode(raw));
+                    .or_insert_with(|| raw.to_vec());
                 mutations.push(RemoteMutation {
                     op: "write".to_string(),
                     path: rel.clone(),
@@ -757,8 +1725,9 @@ impl WorkspaceStagingDaemon {
                     symlink_target: Some(target.clone()),
                     check_expected: true,
                     expected_sha256: expected_sha,
+                    check_source_expected: false,
+                    source_expected_sha256: None,
                 });
-                let (ms, mn) = read_mtime(full_path);
                 next_baseline_updates.push((
                     rel.clone(),
                     BaselineEntry {
@@ -769,31 +1738,118 @@ impl WorkspaceStagingDaemon {
                         mtime_secs: ms,
                         mtime_nsec: mn,
                     },
+                    false,
                 ));
-            } else if meta.is_file() {
-                let bytes = std::fs::read(full_path)
-                    .map_err(|e| format!("read '{}' failed: {e}", full_path.display()))?;
+            } else if lstat.is_reg {
+                if lstat.size == 0
+                    && let Some(uh) = unhydrated_map.get(rel)
+                    && (lstat.mtime_secs, lstat.mtime_nsec) == (uh.mtime_secs, uh.mtime_nsec)
+                {
+                    let mode = lstat.file_mode();
+                    let renamed_from = if expected_sha.is_none() {
+                        deleted_candidates_by_sha
+                            .get_mut(&uh.sha256)
+                            .and_then(|list| {
+                                if list.is_empty() {
+                                    None
+                                } else {
+                                    Some(list.remove(0))
+                                }
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(from_rel) = renamed_from {
+                        let src_old_sha = unmatched_deletes.remove(&from_rel);
+                        mutations.push(RemoteMutation {
+                            op: "rename".to_string(),
+                            path: rel.clone(),
+                            from_path: Some(from_rel),
+                            sha256: Some(uh.sha256.clone()),
+                            byte_size: Some(uh.byte_size),
+                            mode: Some(mode),
+                            symlink_target: None,
+                            check_expected: true,
+                            expected_sha256: expected_sha,
+                            check_source_expected: src_old_sha.is_some(),
+                            source_expected_sha256: src_old_sha,
+                        });
+                    } else {
+                        mutations.push(RemoteMutation {
+                            op: "write".to_string(),
+                            path: rel.clone(),
+                            from_path: None,
+                            sha256: Some(uh.sha256.clone()),
+                            byte_size: Some(uh.byte_size),
+                            mode: Some(mode),
+                            symlink_target: None,
+                            check_expected: true,
+                            expected_sha256: expected_sha,
+                            check_source_expected: false,
+                            source_expected_sha256: None,
+                        });
+                    }
+                    next_baseline_updates.push((
+                        rel.clone(),
+                        BaselineEntry {
+                            sha256: uh.sha256.clone(),
+                            byte_size: uh.byte_size,
+                            mode,
+                            symlink_target: None,
+                            mtime_secs: lstat.mtime_secs,
+                            mtime_nsec: lstat.mtime_nsec,
+                        },
+                        true,
+                    ));
+                    continue;
+                }
+
+                // Confined `*at` regular-file read (never follows symlinks on any ancestor or leaf)
+                let Ok((bytes, fstat_before, fstat_after)) =
+                    read_confined_regular_file(&self.work_dir, rel)
+                else {
+                    skipped_raced_file = true;
+                    self.mark_local_dirty();
+                    continue;
+                };
+                let lstat_after = lstat_confined(&self.work_dir, rel).ok();
+                let raced_during_read = self.has_open_write(rel)
+                    || fstat_before.size != bytes.len() as u64
+                    || fstat_after.size != bytes.len() as u64
+                    || (fstat_before.mtime_secs, fstat_before.mtime_nsec)
+                        != (fstat_after.mtime_secs, fstat_after.mtime_nsec)
+                    || lstat_after.as_ref().is_none_or(|la| {
+                        la.ino != fstat_before.ino
+                            || la.size != bytes.len() as u64
+                            || (la.mtime_secs, la.mtime_nsec)
+                                != (fstat_before.mtime_secs, fstat_before.mtime_nsec)
+                    });
+                if raced_during_read {
+                    // Never upload a torn/raced read; leave dirty for the next quiescent flush.
+                    skipped_raced_file = true;
+                    self.mark_local_dirty();
+                    continue;
+                }
+
+                let mode = fstat_before.file_mode();
                 let sha = sha256_hex(&bytes);
                 if base.get(rel).is_some_and(|b| {
-                    b.sha256 == sha
-                        && b.symlink_target.is_none()
-                        && b.mode == file_mode_from_meta(&meta)
+                    b.sha256 == sha && b.symlink_target.is_none() && b.mode == mode
                 }) {
-                    let (ms, mn) = read_mtime(full_path);
                     next_baseline_updates.push((
                         rel.clone(),
                         BaselineEntry {
                             sha256: sha,
                             byte_size: bytes.len() as u64,
-                            mode: file_mode_from_meta(&meta),
+                            mode,
                             symlink_target: None,
-                            mtime_secs: ms,
-                            mtime_nsec: mn,
+                            mtime_secs: fstat_before.mtime_secs,
+                            mtime_nsec: fstat_before.mtime_nsec,
                         },
+                        false,
                     ));
                     continue;
                 }
-                let mode = file_mode_from_meta(&meta);
 
                 let renamed_from = if expected_sha.is_none() {
                     deleted_candidates_by_sha.get_mut(&sha).and_then(|list| {
@@ -808,7 +1864,10 @@ impl WorkspaceStagingDaemon {
                 };
 
                 if let Some(from_rel) = renamed_from {
-                    unmatched_deletes.remove(&from_rel);
+                    let src_old_sha = unmatched_deletes.remove(&from_rel);
+                    raw_uploads_by_sha
+                        .entry(sha.clone())
+                        .or_insert_with(|| bytes.clone());
                     mutations.push(RemoteMutation {
                         op: "rename".to_string(),
                         path: rel.clone(),
@@ -817,13 +1876,15 @@ impl WorkspaceStagingDaemon {
                         byte_size: Some(bytes.len() as u64),
                         mode: Some(mode),
                         symlink_target: None,
-                        check_expected: false,
-                        expected_sha256: None,
+                        check_expected: true,
+                        expected_sha256: expected_sha,
+                        check_source_expected: src_old_sha.is_some(),
+                        source_expected_sha256: src_old_sha,
                     });
                 } else {
-                    uploads_by_sha
+                    raw_uploads_by_sha
                         .entry(sha.clone())
-                        .or_insert_with(|| BASE64_STD.encode(&bytes));
+                        .or_insert_with(|| bytes.clone());
                     mutations.push(RemoteMutation {
                         op: "write".to_string(),
                         path: rel.clone(),
@@ -834,9 +1895,10 @@ impl WorkspaceStagingDaemon {
                         symlink_target: None,
                         check_expected: true,
                         expected_sha256: expected_sha,
+                        check_source_expected: false,
+                        source_expected_sha256: None,
                     });
                 }
-                let (ms, mn) = read_mtime(full_path);
                 next_baseline_updates.push((
                     rel.clone(),
                     BaselineEntry {
@@ -844,9 +1906,10 @@ impl WorkspaceStagingDaemon {
                         byte_size: bytes.len() as u64,
                         mode,
                         symlink_target: None,
-                        mtime_secs: ms,
-                        mtime_nsec: mn,
+                        mtime_secs: fstat_before.mtime_secs,
+                        mtime_nsec: fstat_before.mtime_nsec,
                     },
+                    false,
                 ));
             }
         }
@@ -862,39 +1925,72 @@ impl WorkspaceStagingDaemon {
                 symlink_target: None,
                 check_expected: true,
                 expected_sha256: Some(old_sha),
+                check_source_expected: false,
+                source_expected_sha256: None,
             });
         }
 
         if mutations.is_empty() {
-            for (k, v) in next_baseline_updates {
+            for (k, v, _) in next_baseline_updates {
                 base.insert(k, v);
+            }
+            self.save_persisted_sync_baseline(&base);
+            if !skipped_raced_file {
+                self.clear_local_dirty_marker_if_unchanged(flush_start_gen);
             }
             return Ok(None);
         }
 
-        let blobs: Vec<RemoteBlobUpload> = uploads_by_sha
-            .into_iter()
-            .map(|(sha256, content_base64)| RemoteBlobUpload {
-                sha256,
-                content_base64,
-            })
-            .collect();
+        // Stream blobs > 256 KiB (or once inline JSON payload exceeds 1 MiB) via binary PUT /v1/blobs/{sha256}
+        let mut blobs: Vec<RemoteBlobUpload> = Vec::new();
+        let mut inline_bytes_acc = 0usize;
+        for (sha256, raw_bytes) in raw_uploads_by_sha {
+            if raw_bytes.len() > brainfs_core::K1_INLINE_BLOB_THRESHOLD
+                || inline_bytes_acc.saturating_add(raw_bytes.len()) > 1024 * 1024
+            {
+                self.client.put_blob_bytes(&sha256, &raw_bytes).await?;
+            } else {
+                inline_bytes_acc = inline_bytes_acc.saturating_add(raw_bytes.len());
+                blobs.push(RemoteBlobUpload {
+                    sha256,
+                    content_base64: BASE64_STD.encode(&raw_bytes),
+                });
+            }
+        }
 
+        let head_before_commit = self.head_commit_id();
         let turn_id = format!("mnt-{}", Uuid::new_v4());
         let outcome = self
             .client
             .commit_mutations(&turn_id, message, blobs, mutations)
             .await?;
 
-        for (k, v) in next_baseline_updates {
-            self.clear_unhydrated(&k);
+        for (k, v, keep_unhydrated) in next_baseline_updates {
+            if !keep_unhydrated {
+                self.clear_unhydrated(&k);
+            }
             base.insert(k, v);
         }
         for del in deleted_keys {
             self.clear_unhydrated(&del);
             base.remove(&del);
         }
-        self.set_head_commit_id(outcome.head_commit_id);
+        self.save_persisted_sync_baseline(&base);
+        let foreign_commit_intervened = outcome.head_commit_id > outcome.commit_id;
+        if !foreign_commit_intervened && outcome.commit_id == head_before_commit + 1 {
+            self.set_head_commit_id(outcome.commit_id);
+        }
+        drop(base);
+        if foreign_commit_intervened || outcome.commit_id != head_before_commit + 1 {
+            // Catch up any intervening commit in this workspace, and guarantee `head_commit_id`
+            // advances at least to `outcome.commit_id` even if the catch-up poll fails transiently.
+            if self.catch_up_remote_tree().await.is_err() {
+                self.set_head_commit_id(outcome.commit_id);
+            }
+        }
+        if !skipped_raced_file {
+            self.clear_local_dirty_marker_if_unchanged(flush_start_gen);
+        }
         Ok(Some(outcome.commit_id))
     }
 
@@ -913,6 +2009,124 @@ impl WorkspaceStagingDaemon {
         }
     }
 
+    pub async fn auto_sync_tick(&self) {
+        let Err(err) = self.flush_dirty("auto-sync").await else {
+            return;
+        };
+        // If one file hit a CAS conflict during background auto-sync, preserve the local edit
+        // at `<path>.brainfs-conflict` via confined `*at` descriptors and adopt the remote entry.
+        if let Some(conflict_rel) = extract_cas_conflict_path(&err) {
+            let clean_rel = conflict_rel.trim_matches('/').to_string();
+            if validate_rel_segments(&clean_rel).is_err() {
+                return;
+            }
+            let default_backup = format!("{clean_rel}.brainfs-conflict");
+            let backup_rel = if lstat_confined(&self.work_dir, &default_backup).is_ok() {
+                format!(
+                    "{clean_rel}.brainfs-conflict.{}",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                )
+            } else {
+                default_backup
+            };
+            let mut backup_saved = false;
+            if validate_rel_segments(&backup_rel).is_ok() {
+                match lstat_confined(&self.work_dir, &clean_rel) {
+                    Ok(lstat) if lstat.is_symlink => {
+                        if let Ok((target, _)) = readlink_confined(&self.work_dir, &clean_rel)
+                            && let Ok(safe_t) = safe_relative_symlink_target(&backup_rel, &target)
+                            && symlink_confined(&self.work_dir, &backup_rel, &safe_t).is_ok()
+                        {
+                            backup_saved = true;
+                        }
+                    }
+                    Ok(lstat) if lstat.is_reg => {
+                        if let Ok((bytes, fstat, _)) =
+                            read_confined_regular_file(&self.work_dir, &clean_rel)
+                            && write_confined_file_with_mode(
+                                &self.work_dir,
+                                &backup_rel,
+                                &bytes,
+                                fstat.file_mode() as u32,
+                            )
+                            .is_ok()
+                        {
+                            backup_saved = true;
+                        }
+                    }
+                    Err(_) => {
+                        // Local file was deleted (delete-vs-modify conflict): nothing to back up on disk
+                        backup_saved = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !backup_saved {
+                // Never overwrite or unlink a conflicted local file unless its backup succeeded!
+                self.mark_local_dirty();
+                return;
+            }
+            if let Ok(snap) = self.client.fetch_tree(None).await {
+                let mut base = self.baseline.lock().await;
+                if let Some(remote_entry) = snap.entries.iter().find(|e| e.path == clean_rel) {
+                    if let Some(ref sym_target) = remote_entry.symlink_target {
+                        if let Ok(safe_target) =
+                            safe_relative_symlink_target(&clean_rel, sym_target)
+                            && let Ok((ms, mn)) =
+                                symlink_confined(&self.work_dir, &clean_rel, &safe_target)
+                        {
+                            self.clear_unhydrated(&clean_rel);
+                            base.insert(
+                                clean_rel,
+                                BaselineEntry {
+                                    sha256: remote_entry.sha256.clone(),
+                                    byte_size: remote_entry.byte_size,
+                                    mode: MODE_SYMLINK,
+                                    symlink_target: Some(safe_target),
+                                    mtime_secs: ms,
+                                    mtime_nsec: mn,
+                                },
+                            );
+                        }
+                    } else if let Ok(bytes) = self
+                        .client
+                        .fetch_blob_bytes(&remote_entry.sha256, None)
+                        .await
+                        && let Ok((ms, mn)) = write_confined_file_with_mode(
+                            &self.work_dir,
+                            &clean_rel,
+                            &bytes,
+                            remote_entry.mode as u32,
+                        )
+                    {
+                        let _ = self
+                            .core
+                            .cache()
+                            .put_clean_blob(&remote_entry.sha256, bytes.clone());
+                        self.clear_unhydrated(&clean_rel);
+                        base.insert(
+                            clean_rel,
+                            BaselineEntry {
+                                sha256: remote_entry.sha256.clone(),
+                                byte_size: bytes.len() as u64,
+                                mode: remote_entry.mode,
+                                symlink_target: None,
+                                mtime_secs: ms,
+                                mtime_nsec: mn,
+                            },
+                        );
+                    }
+                } else {
+                    unlink_confined(&self.work_dir, &clean_rel);
+                    self.clear_unhydrated(&clean_rel);
+                    base.remove(&clean_rel);
+                }
+                self.save_persisted_sync_baseline(&base);
+            }
+            let _ = self.flush_dirty("auto-sync-retry").await;
+        }
+    }
+
     pub fn spawn_background_loops(
         self: &Arc<Self>,
         auto_sync_local_writes: bool,
@@ -925,13 +2139,32 @@ impl WorkspaceStagingDaemon {
                 self.control_sock_path.display()
             )
         })?;
-        #[cfg(target_os = "linux")]
-        if unsafe { libc::geteuid() } == 0 {
-            let _ =
-                std::fs::set_permissions(&self.runtime_dir, std::fs::Permissions::from_mode(0o755));
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            #[cfg(target_os = "linux")]
+            {
+                // Traverse-only (0711) on runtime_dir so staging/ and blobs/ (0700) stay private
+                // while unprivileged sandbox user processes can connect to control.sock.
+                let _ = std::fs::set_permissions(
+                    &self.runtime_dir,
+                    std::fs::Permissions::from_mode(0o711),
+                );
+                let _ = std::fs::set_permissions(
+                    &self.control_sock_path,
+                    std::fs::Permissions::from_mode(0o666),
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = std::fs::set_permissions(
+                    &self.control_sock_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        } else {
             let _ = std::fs::set_permissions(
                 &self.control_sock_path,
-                std::fs::Permissions::from_mode(0o666),
+                std::fs::Permissions::from_mode(0o600),
             );
         }
 
@@ -943,12 +2176,15 @@ impl WorkspaceStagingDaemon {
                 if *shutdown_sse.borrow() {
                     break;
                 }
+                let _ = daemon_sse.catch_up_remote_tree().await;
                 let cursor = daemon_sse.head_commit_id();
                 let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<CommitEvent>();
                 let d_apply = Arc::clone(&daemon_sse);
                 let apply_handle = tokio::spawn(async move {
                     while let Some(ev) = ev_rx.recv().await {
-                        let _ = d_apply.apply_remote_commit(ev).await;
+                        if d_apply.apply_remote_commit(ev).await.is_err() {
+                            let _ = d_apply.catch_up_remote_tree().await;
+                        }
                     }
                 });
 
@@ -991,7 +2227,7 @@ impl WorkspaceStagingDaemon {
                             }
                         }
                         _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                            let _ = daemon_watch.flush_dirty("auto-sync").await;
+                            daemon_watch.auto_sync_tick().await;
                         }
                     }
                 }
@@ -1028,8 +2264,8 @@ impl WorkspaceStagingDaemon {
     }
 
     fn refresh_ignore_if_present(&self) -> BrainFsIgnore {
-        let p = self.work_dir.join(".brainfsignore");
-        if let Ok(text) = std::fs::read_to_string(&p) {
+        if let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, ".brainfsignore") {
+            let text = String::from_utf8_lossy(&bytes);
             let ig = BrainFsIgnore::from_ignore_file_text(&text);
             self.core.set_ignore(ig.clone());
             ig
@@ -1039,31 +2275,574 @@ impl WorkspaceStagingDaemon {
     }
 }
 
+pub(crate) fn confined_open_dir_fd(
+    work_dir: &Path,
+    dir_rel: &Path,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_root = CString::new(work_dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let root_raw = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for comp in dir_rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        };
+        let seg_bytes = seg.as_bytes();
+        if seg_bytes.is_empty() || seg_bytes == b"." || seg_bytes == b".." {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        }
+        let c_seg =
+            CString::new(seg_bytes).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let next_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+    Ok(cur_fd)
+}
+
+pub(crate) fn confined_open_parent_and_leaf(
+    work_dir: &Path,
+    rel: &Path,
+) -> std::io::Result<(std::os::fd::OwnedFd, std::ffi::CString)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        };
+        let b = seg.as_bytes();
+        if b.is_empty() || b == b"." || b == b".." {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        }
+        comps.push(seg);
+    }
+    let Some(leaf) = comps.pop() else {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    let mut parent_rel = PathBuf::new();
+    for seg in comps {
+        parent_rel.push(seg);
+    }
+    let parent_fd = confined_open_dir_fd(work_dir, &parent_rel)?;
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    Ok((parent_fd, c_leaf))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConfinedNodeStat {
+    pub mode: u32,
+    pub size: u64,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub blocks: u64,
+    pub atime_sec: i64,
+    pub atime_nsec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl ConfinedNodeStat {
+    #[allow(clippy::unnecessary_cast)]
+    pub fn from_libc_stat(st: &libc::stat) -> Self {
+        Self {
+            mode: st.st_mode as u32,
+            size: st.st_size.max(0) as u64,
+            blocks: st.st_blocks.max(0) as u64,
+            atime_sec: st.st_atime as i64,
+            atime_nsec: st.st_atime_nsec as i64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        }
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFLNK as u32)
+    }
+
+    pub fn is_dir(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+    }
+
+    pub fn is_file(&self) -> bool {
+        (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
+    }
+}
+
+pub(crate) fn confined_lstat(work_dir: &Path, rel: &Path) -> std::io::Result<ConfinedNodeStat> {
+    confined_fstatat(work_dir, rel).map(|st| ConfinedNodeStat::from_libc_stat(&st))
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn confined_utimensat(
+    work_dir: &Path,
+    rel: &Path,
+    times: &[libc::timespec; 2],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if rel.as_os_str().is_empty() {
+        let root_fd = confined_open_dir_fd(work_dir, Path::new(""))?;
+        let rc = unsafe { libc::futimens(root_fd.as_raw_fd(), times.as_ptr()) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let rc = unsafe {
+        libc::utimensat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn confined_fstatat(work_dir: &Path, rel: &Path) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+
+    if rel.as_os_str().is_empty() {
+        let root_fd = confined_open_dir_fd(work_dir, Path::new(""))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(st);
+    }
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+pub(crate) fn confined_openat_file(
+    work_dir: &Path,
+    rel: &Path,
+    flags: libc::c_int,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            (mode & 0o7777) as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(raw) })
+}
+
+pub(crate) fn confined_mkdirat(work_dir: &Path, rel: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let rc = unsafe {
+        libc::mkdirat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            (mode & 0o777) as libc::mode_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn confined_unlinkat(
+    work_dir: &Path,
+    rel: &Path,
+    remove_dir: bool,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let flags = if remove_dir { libc::AT_REMOVEDIR } else { 0 };
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn confined_symlinkat_new(
+    work_dir: &Path,
+    rel: &Path,
+    safe_target: &str,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    let c_target = CString::new(safe_target.as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn confined_readlinkat(work_dir: &Path, rel: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, c_leaf) = confined_open_parent_and_leaf(work_dir, rel)?;
+    readlinkat_fd_bytes(parent_fd.as_raw_fd(), &c_leaf)
+}
+
+fn readlinkat_fd_bytes(
+    dir_fd: libc::c_int,
+    c_name: &std::ffi::CString,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            c_name.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = n as usize;
+    if len >= buf.len() {
+        return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    buf.truncate(len);
+    Ok(buf)
+}
+
+pub(crate) fn confined_readdir_entries(
+    work_dir: &Path,
+    dir_rel: &Path,
+) -> std::io::Result<Vec<(String, libc::stat)>> {
+    use std::os::fd::AsRawFd;
+
+    let dir_fd = confined_open_dir_fd(work_dir, dir_rel)?;
+    readdir_entries_from_fd(dir_fd.as_raw_fd())
+}
+
+fn readdir_entries_from_fd(dir_fd: libc::c_int) -> std::io::Result<Vec<(String, libc::stat)>> {
+    use std::ffi::{CStr, CString};
+
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+
+    let mut names = Vec::new();
+    loop {
+        unsafe {
+            #[cfg(target_os = "macos")]
+            {
+                *libc::__error() = 0;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                *libc::__errno_location() = 0;
+            }
+        }
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                unsafe {
+                    libc::closedir(dirp);
+                }
+                return Err(err);
+            }
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if let Ok(s) = c_name.to_str()
+            && s != "."
+            && s != ".."
+        {
+            names.push(s.to_string());
+        }
+    }
+    unsafe {
+        libc::closedir(dirp);
+    }
+
+    names.sort();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let Ok(c_name) = CString::new(name.as_bytes()) else {
+            continue;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            out.push((name, st));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_renamed_entry_symlinks_at(
+    from_parent_fd: &std::os::fd::OwnedFd,
+    from_leaf: &std::ffi::CString,
+    to_clean: &str,
+) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            from_parent_fd.as_raw_fd(),
+            from_leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "fstatat failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        let raw_bytes = readlinkat_fd_bytes(from_parent_fd.as_raw_fd(), from_leaf)
+            .map_err(|e| format!("readlinkat failed: {e}"))?;
+        let raw_target = String::from_utf8_lossy(&raw_bytes);
+        safe_relative_symlink_target(to_clean, &raw_target)?;
+        return Ok(());
+    }
+    if ftype == libc::S_IFDIR {
+        let dir_raw = unsafe {
+            libc::openat(
+                from_parent_fd.as_raw_fd(),
+                from_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            return Err(format!(
+                "openat directory failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+        validate_renamed_dir_symlinks_rec_at(&dir_fd, "", to_clean)?;
+    }
+    Ok(())
+}
+
+fn validate_renamed_dir_symlinks_rec_at(
+    cur_dir_fd: &std::os::fd::OwnedFd,
+    rel_sub: &str,
+    to_clean: &str,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let entries = readdir_entries_from_fd(cur_dir_fd.as_raw_fd())
+        .map_err(|e| format!("readdir failed: {e}"))?;
+    for (name, st) in entries {
+        let child_sub = if rel_sub.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_sub}/{name}")
+        };
+        let c_name = CString::new(name.as_bytes()).map_err(|e| format!("invalid name: {e}"))?;
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            let dest_link_rel = if to_clean.is_empty() {
+                child_sub
+            } else {
+                format!("{to_clean}/{child_sub}")
+            };
+            let raw_bytes = readlinkat_fd_bytes(cur_dir_fd.as_raw_fd(), &c_name)
+                .map_err(|e| format!("readlinkat failed: {e}"))?;
+            let raw_target = String::from_utf8_lossy(&raw_bytes);
+            safe_relative_symlink_target(&dest_link_rel, &raw_target)?;
+        } else if ftype == libc::S_IFDIR {
+            let sub_raw = unsafe {
+                libc::openat(
+                    cur_dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_raw < 0 {
+                return Err(format!(
+                    "openat subdir failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+            validate_renamed_dir_symlinks_rec_at(&sub_fd, &child_sub, to_clean)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn safe_relative_symlink_target(
     rel_link_path: &str,
     raw_target: &str,
 ) -> Result<String, String> {
     let cleaned_link = rel_link_path.trim_matches('/');
-    let resolved_rel = resolve_symlink_rel(cleaned_link, raw_target, PathViolationContext::Read)
-        .map_err(|e| format!("symlink target '{raw_target}' escapes workspace root: {e}"))?;
-    if !raw_target.starts_with('/') {
-        return Ok(raw_target.to_string());
+    let _resolved_rel =
+        resolve_symlink_rel(cleaned_link, raw_target, PathViolationContext::Read)
+            .map_err(|e| format!("symlink target '{raw_target}' escapes workspace root: {e}"))?;
+    let trimmed = raw_target.strip_suffix('/').unwrap_or(raw_target);
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return Err(format!("symlink target '{raw_target}' is not relative"));
     }
-    let depth = cleaned_link
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .count()
-        .saturating_sub(1);
-    if depth == 0 {
-        Ok(resolved_rel)
-    } else {
+    Ok(trimmed.to_string())
+}
+
+/// Returns `true` when `rel_path` is NOT tracked under its exact spelling in `base`, yet on
+/// the host filesystem (e.g. case-insensitive or Unicode-normalizing macOS APFS) `rel_path`
+/// resolves to a directory, collides with a file ancestor, or shares the exact same `st_ino`
+/// as an already-materialized `base` entry.
+fn is_shadowed_by_host_fs_collision(
+    work_dir: &Path,
+    rel_path: &str,
+    base: &BTreeMap<String, BaselineEntry>,
+) -> bool {
+    if base.contains_key(rel_path) {
+        return false;
+    }
+    let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() > 1 {
         let mut prefix = String::new();
-        for _ in 0..depth {
-            prefix.push_str("../");
+        for seg in &segs[..segs.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if let Ok(anc_st) = lstat_confined(work_dir, &prefix)
+                && !anc_st.is_dir
+            {
+                return true;
+            }
         }
-        prefix.push_str(&resolved_rel);
-        Ok(prefix)
     }
+
+    let Ok(target_st) = lstat_confined(work_dir, rel_path) else {
+        return false;
+    };
+    if target_st.is_dir {
+        return true;
+    }
+    let rel_seg_cnt = segs.len();
+    let rel_is_ascii = rel_path.is_ascii();
+    for k in base.keys() {
+        if k == rel_path {
+            continue;
+        }
+        let candidate = if rel_is_ascii && k.is_ascii() {
+            k.eq_ignore_ascii_case(rel_path)
+        } else {
+            k.split('/').filter(|s| !s.is_empty()).count() == rel_seg_cnt
+        };
+        if candidate
+            && let Ok(k_st) = lstat_confined(work_dir, k)
+            && k_st.ino == target_st.ino
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reconciles `readdir`-discovered disk paths against `base` by `st_ino` so directory case
+/// sharing (`src/` vs `SRC/`) or APFS Unicode NFD/NFC normalization maps back to the canonical
+/// `base` key instead of triggering spurious renames or deletes.
+fn normalize_disk_files_against_baseline(
+    work_dir: &Path,
+    base: &BTreeMap<String, BaselineEntry>,
+    raw_disk_files: BTreeSet<String>,
+) -> BTreeSet<String> {
+    let missing_base: Vec<(&String, u64)> = base
+        .keys()
+        .filter(|k| !raw_disk_files.contains(*k))
+        .filter_map(|k| lstat_confined(work_dir, k).ok().map(|st| (k, st.ino)))
+        .collect();
+    if missing_base.is_empty() {
+        return raw_disk_files;
+    }
+
+    let mut base_by_ino: BTreeMap<u64, String> = BTreeMap::new();
+    for (k, ino) in missing_base {
+        base_by_ino.entry(ino).or_insert_with(|| k.clone());
+    }
+
+    let mut normalized = BTreeSet::new();
+    for disk_rel in raw_disk_files {
+        if !base.contains_key(&disk_rel)
+            && let Ok(st) = lstat_confined(work_dir, &disk_rel)
+            && let Some(orig_base_key) = base_by_ino.get(&st.ino)
+        {
+            normalized.insert(orig_base_key.clone());
+        } else {
+            normalized.insert(disk_rel);
+        }
+    }
+    normalized
 }
 
 async fn handle_control_client(
@@ -1071,6 +2850,17 @@ async fn handle_control_client(
     stream: UnixStream,
     unmount_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let daemon_euid = unsafe { libc::geteuid() };
+    let Ok(cred) = stream.peer_cred() else {
+        return;
+    };
+    let peer_uid = cred.uid();
+    let allowed =
+        peer_uid == daemon_euid || peer_uid == 0 || daemon.authorized_peer_uid == Some(peer_uid);
+    if !allowed {
+        return;
+    }
+
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     let Ok(Some(line)) = lines.next_line().await else {
@@ -1112,9 +2902,34 @@ async fn handle_control_client(
             }
         }
         "unmount" => {
-            let _ = daemon.flush_dirty("unmount flush").await;
+            let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if !force && let Err(err) = daemon.flush_dirty("unmount flush").await {
+                if daemon.count_dirty_files().await > 0 {
+                    let _ = write_private_runtime_file(
+                        &daemon.runtime_dir.join("dirty_marker"),
+                        err.as_bytes(),
+                    );
+                }
+                let reply = json!({ "ok": false, "error": err });
+                let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = writer.flush().await;
+                return;
+            }
+            // Unmount kernel VFS BEFORE computing final `dirty_marker` state so no concurrent
+            // kernel write can land after `dirty_marker` is cleared!
             if let Some(hook) = unmount_hook {
                 hook();
+            }
+            if !force {
+                let _ = daemon.flush_dirty("post-unmount final flush").await;
+            }
+            if daemon.count_dirty_files().await == 0 {
+                let _ = std::fs::remove_file(daemon.runtime_dir.join("dirty_marker"));
+            } else {
+                let _ = write_private_runtime_file(
+                    &daemon.runtime_dir.join("dirty_marker"),
+                    b"unflushed",
+                );
             }
             let reply = json!({ "ok": true });
             let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
@@ -1205,138 +3020,709 @@ fn render_projection_help(daemon: &WorkspaceStagingDaemon, raw_path: &str) -> St
     out
 }
 
-fn scan_local_files(
-    root: &Path,
-    ignore: &BrainFsIgnore,
-    projected: &BTreeSet<String>,
-) -> BTreeMap<String, PathBuf> {
-    let mut out = BTreeMap::new();
-    walk_dir_rec(root, root, ignore, projected, &mut out);
-    out
+#[derive(Debug, Clone, Copy)]
+struct ConfinedStat {
+    ino: u64,
+    mode: u32,
+    size: u64,
+    mtime_secs: i64,
+    mtime_nsec: u32,
+    is_reg: bool,
+    is_dir: bool,
+    is_symlink: bool,
 }
 
-fn walk_dir_rec(
-    base: &Path,
-    dir: &Path,
-    ignore: &BrainFsIgnore,
-    projected: &BTreeSet<String>,
-    out: &mut BTreeMap<String, PathBuf>,
-) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(rel_os) = p.strip_prefix(base) else {
-            continue;
-        };
-        let rel = rel_os
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel.is_empty() || ignore.is_ignored(&rel) || projected.contains(&rel) {
-            continue;
+impl ConfinedStat {
+    #[allow(clippy::unnecessary_cast)]
+    fn from_libc_stat(st: &libc::stat) -> Self {
+        let mode = st.st_mode as u32;
+        let fmt = mode & (libc::S_IFMT as u32);
+        Self {
+            ino: st.st_ino as u64,
+            mode,
+            size: st.st_size.max(0) as u64,
+            mtime_secs: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec.max(0) as u32,
+            is_reg: fmt == (libc::S_IFREG as u32),
+            is_dir: fmt == (libc::S_IFDIR as u32),
+            is_symlink: fmt == (libc::S_IFLNK as u32),
         }
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            continue;
+    }
+
+    fn from_std_meta(meta: &std::fs::Metadata) -> Self {
+        let mode = meta.mode();
+        Self {
+            ino: meta.ino(),
+            mode,
+            size: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec().max(0) as u32,
+            is_reg: meta.is_file(),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+        }
+    }
+
+    fn file_mode(&self) -> i32 {
+        let m = (self.mode & 0o777) as i32;
+        if m & 0o111 != 0 { 0o755 } else { 0o644 }
+    }
+}
+
+fn validate_rel_segments(rel_path: &str) -> Result<Vec<&str>, String> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(format!("invalid relative path '{rel_path}'"));
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(format!("invalid path segments in '{rel_path}'"));
+    }
+    Ok(parts)
+}
+
+fn open_root_dir_fd(work_dir: &Path) -> Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_root = CString::new(work_dir.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid work_dir '{}'", work_dir.display()))?;
+    let raw = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "open work_dir '{}' failed: {err}",
+            work_dir.display()
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn open_confined_parent_dir_fd(
+    work_dir: &Path,
+    rel_path: &str,
+    create_parents: bool,
+) -> Result<(std::os::fd::OwnedFd, std::ffi::CString), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let parts = validate_rel_segments(rel_path)?;
+    let mut cur = open_root_dir_fd(work_dir)?;
+
+    for seg in &parts[..parts.len() - 1] {
+        let c_seg = CString::new(*seg).map_err(|_| format!("invalid segment '{seg}'"))?;
+        let mut next_raw = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         };
-        if meta.is_dir() {
-            walk_dir_rec(base, &p, ignore, projected, out);
-        } else if meta.is_file() || meta.file_type().is_symlink() {
-            out.insert(rel, p);
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if create_parents && err.raw_os_error() == Some(libc::ENOENT) {
+                let mk = unsafe { libc::mkdirat(cur.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if mk < 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(format!("mkdirat '{seg}' failed: {mk_err}"));
+                    }
+                }
+                next_raw = unsafe {
+                    libc::openat(
+                        cur.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+            }
+            if next_raw < 0 {
+                let final_err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "openat ancestor '{seg}' for '{rel_path}' failed: {final_err}"
+                ));
+            }
+        }
+        cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let leaf = parts[parts.len() - 1];
+    let c_leaf = CString::new(leaf).map_err(|_| format!("invalid leaf '{leaf}'"))?;
+    Ok((cur, c_leaf))
+}
+
+fn lstat_in_parent(
+    parent_fd: &std::os::fd::OwnedFd,
+    leaf: &std::ffi::CStr,
+) -> Result<ConfinedStat, std::io::Error> {
+    use std::os::fd::AsRawFd;
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(ConfinedStat::from_libc_stat(&st))
+}
+
+fn lstat_confined(work_dir: &Path, rel_path: &str) -> Result<ConfinedStat, String> {
+    let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, false)?;
+    lstat_in_parent(&parent_fd, &leaf).map_err(|e| format!("fstatat '{rel_path}' failed: {e}"))
+}
+
+fn readlink_confined(work_dir: &Path, rel_path: &str) -> Result<(String, (i64, u32)), String> {
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, false)?;
+    let st = lstat_in_parent(&parent_fd, &leaf)
+        .map_err(|e| format!("fstatat '{rel_path}' failed: {e}"))?;
+    if !st.is_symlink {
+        return Err(format!("'{rel_path}' is not a symlink"));
+    }
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("readlinkat '{rel_path}' failed: {err}"));
+    }
+    let raw = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+    Ok((raw, (st.mtime_secs, st.mtime_nsec)))
+}
+
+fn open_confined_regular_file(
+    work_dir: &Path,
+    rel_path: &str,
+) -> Result<(std::fs::File, ConfinedStat), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, false)?;
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("openat '{rel_path}' failed: {err}"));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let file = std::fs::File::from(owned);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat '{rel_path}' failed: {e}"))?;
+    let st = ConfinedStat::from_std_meta(&meta);
+    if !st.is_reg {
+        return Err(format!("refusing to read non-regular file '{rel_path}'"));
+    }
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    Ok((file, st))
+}
+
+fn read_confined_regular_file(
+    work_dir: &Path,
+    rel_path: &str,
+) -> Result<(Vec<u8>, ConfinedStat, ConfinedStat), String> {
+    use std::io::Read;
+
+    let (mut file, st_before) = open_confined_regular_file(work_dir, rel_path)?;
+    let mut out = Vec::with_capacity((st_before.size as usize).min(16 * 1024 * 1024));
+    file.read_to_end(&mut out)
+        .map_err(|e| format!("read '{rel_path}' failed: {e}"))?;
+    let meta_after = file
+        .metadata()
+        .map_err(|e| format!("fstat after read '{rel_path}' failed: {e}"))?;
+    Ok((out, st_before, ConfinedStat::from_std_meta(&meta_after)))
+}
+
+fn hash_confined_regular_file_streaming(
+    work_dir: &Path,
+    rel_path: &str,
+) -> Result<(String, i32), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let (mut file, st) = open_confined_regular_file(work_dir, rel_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read '{rel_path}' failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((hex::encode(hasher.finalize()), st.file_mode()))
+}
+
+fn write_confined_file_with_mode(
+    work_dir: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(i64, u32), String> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, true)?;
+    if let Ok(existing) = lstat_in_parent(&parent_fd, &leaf)
+        && existing.is_dir
+    {
+        return Err(format!("refusing to overwrite directory '{rel_path}'"));
+    }
+
+    let clean_mode = if mode == 0 {
+        MODE_FILE_DEFAULT as u32
+    } else {
+        mode & 0o777
+    };
+    let tmp_name = format!(".brainfs.tmp.{}", Uuid::new_v4().simple());
+    let c_tmp = CString::new(tmp_name).map_err(|_| "invalid tmp name".to_string())?;
+    let raw_tmp = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            clean_mode as libc::c_uint,
+        )
+    };
+    if raw_tmp < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("openat tmp for '{rel_path}' failed: {err}"));
+    }
+
+    let mut tmp_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_tmp) });
+    if let Err(e) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!("write tmp for '{rel_path}' failed: {e}"));
+    }
+    let _ = tmp_file.set_permissions(std::fs::Permissions::from_mode(clean_mode));
+    let (ms, mn) = tmp_file
+        .metadata()
+        .map(|m| (m.mtime(), m.mtime_nsec().max(0) as u32))
+        .unwrap_or((0, 0));
+    drop(tmp_file);
+
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!("renameat tmp -> '{rel_path}' failed: {err}"));
+    }
+    let final_mtime = lstat_in_parent(&parent_fd, &leaf)
+        .map(|s| (s.mtime_secs, s.mtime_nsec))
+        .unwrap_or((ms, mn));
+    Ok(final_mtime)
+}
+
+fn symlink_confined(
+    work_dir: &Path,
+    rel_path: &str,
+    safe_target: &str,
+) -> Result<(i64, u32), String> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
+    let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, true)?;
+    if let Ok(existing) = lstat_in_parent(&parent_fd, &leaf)
+        && existing.is_dir
+    {
+        return Err(format!(
+            "refusing to overwrite directory '{rel_path}' with symlink"
+        ));
+    }
+
+    let c_target = CString::new(safe_target).map_err(|_| "invalid symlink target".to_string())?;
+    let tmp_name = format!(".brainfs.tmp.{}", Uuid::new_v4().simple());
+    let c_tmp = CString::new(tmp_name).map_err(|_| "invalid tmp name".to_string())?;
+
+    let mk = unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), c_tmp.as_ptr()) };
+    if mk < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("symlinkat '{rel_path}' failed: {err}"));
+    }
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!("renameat symlink '{rel_path}' failed: {err}"));
+    }
+    let st = lstat_in_parent(&parent_fd, &leaf)
+        .map_err(|e| format!("fstatat symlink '{rel_path}' failed: {e}"))?;
+    Ok((st.mtime_secs, st.mtime_nsec))
+}
+
+fn unlink_confined(work_dir: &Path, rel_path: &str) {
+    use std::os::fd::AsRawFd;
+
+    if let Ok((parent_fd, leaf)) = open_confined_parent_dir_fd(work_dir, rel_path, false) {
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0);
         }
     }
 }
 
-fn is_unhydrated_placeholder(
-    path: &Path,
+fn scan_local_files_confined(
+    root: &Path,
+    ignore: &BrainFsIgnore,
+    projected: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return out;
+    };
+    walk_dir_confined_rec(&canon_root, "", ignore, projected, &mut out);
+    out
+}
+
+fn walk_dir_confined_rec(
+    dir: &Path,
+    rel_prefix: &str,
+    ignore: &BrainFsIgnore,
+    projected: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.starts_with(".brainfs.tmp.")
+            || name.starts_with("._")
+        {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if ignore.is_ignored(&rel) || projected.contains(&rel) {
+            continue;
+        }
+        let p = dir.join(&name);
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.is_file() {
+            out.insert(rel);
+        } else if meta.is_dir() {
+            walk_dir_confined_rec(&p, &rel, ignore, projected, out);
+        }
+    }
+}
+
+fn has_unflushed_local_state_confined(
+    work_dir: &Path,
+    rel_path: &str,
+    prev_base: Option<&BaselineEntry>,
+    was_unhydrated: bool,
+    is_projected: bool,
+) -> bool {
+    if is_projected {
+        return false;
+    }
+    match prev_base {
+        Some(b) => {
+            !is_unhydrated_placeholder_confined(work_dir, rel_path, b, was_unhydrated)
+                && is_locally_modified_confined(work_dir, rel_path, b)
+        }
+        None => lstat_confined(work_dir, rel_path).is_ok(),
+    }
+}
+
+fn is_unhydrated_placeholder_confined(
+    work_dir: &Path,
+    rel_path: &str,
     base: &BaselineEntry,
     is_marked_unhydrated: bool,
 ) -> bool {
     if !is_marked_unhydrated {
         return false;
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(st) = lstat_confined(work_dir, rel_path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || meta.len() != 0 {
+    if st.is_symlink || !st.is_reg || st.size != 0 {
         return false;
     }
-    let (ms, mn) = mtime_from_meta(&meta);
-    ms == base.mtime_secs && mn == base.mtime_nsec
+    st.mtime_secs == base.mtime_secs && st.mtime_nsec == base.mtime_nsec
 }
 
-fn is_locally_modified(path: &Path, base: &BaselineEntry) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+fn is_locally_modified_confined(work_dir: &Path, rel_path: &str, base: &BaselineEntry) -> bool {
+    let Ok(st) = lstat_confined(work_dir, rel_path) else {
         return true;
     };
-    if meta.file_type().is_symlink() != base.symlink_target.is_some() {
+    if st.is_symlink != base.symlink_target.is_some() {
         return true;
     }
-    if meta.file_type().is_symlink() {
-        let cur_target = std::fs::read_link(path)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
+    if st.is_symlink {
+        let cur_target = readlink_confined(work_dir, rel_path).ok().map(|(t, _)| t);
         return cur_target != base.symlink_target;
     }
-    let (ms, mn) = mtime_from_meta(&meta);
-    if meta.len() == base.byte_size
-        && ms == base.mtime_secs
-        && mn == base.mtime_nsec
-        && file_mode_from_meta(&meta) == base.mode
+    if !st.is_reg {
+        return true;
+    }
+    if st.size == base.byte_size
+        && st.mtime_secs == base.mtime_secs
+        && st.mtime_nsec == base.mtime_nsec
+        && st.file_mode() == base.mode
     {
         return false;
     }
-    match std::fs::read(path) {
-        Ok(bytes) => sha256_hex(&bytes) != base.sha256 || file_mode_from_meta(&meta) != base.mode,
+    match hash_confined_regular_file_streaming(work_dir, rel_path) {
+        Ok((sha, mode)) => sha != base.sha256 || mode != base.mode,
         Err(_) => true,
     }
 }
 
-fn write_file_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".brainfs.tmp.{}", Uuid::new_v4().simple()));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("write tmp '{}' failed: {e}", tmp.display()))?;
-    let clean_mode = if mode == 0 {
-        MODE_FILE_DEFAULT as u32
-    } else {
-        mode & 0o777
-    };
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(clean_mode));
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
+fn shell_single_quote(raw: &str) -> String {
+    raw.replace('\'', "'\"'\"'")
+}
+
+pub fn ensure_secure_runtime_dir(runtime_dir: &Path) -> Result<(), String> {
+    ensure_secure_dir_fd_verified(runtime_dir, "runtime_dir")
+}
+
+pub fn ensure_secure_subdir(dir: &Path) -> Result<(), String> {
+    ensure_secure_dir_fd_verified(dir, "subdir")
+}
+
+fn write_private_runtime_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.write_all(bytes)?;
+    f.flush()
+}
+
+fn ensure_secure_dir_fd_verified(dir: &Path, label: &str) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::symlink_metadata(parent).is_err()
     {
-        let _ = std::fs::remove_file(dest);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create parent of {label} '{}' failed: {e}", dir.display()))?;
     }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid {label} path '{}'", dir.display()))?;
+    let mk_rc = unsafe { libc::mkdir(c_dir.as_ptr(), 0o700) };
+    if mk_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(format!("mkdir {label} '{}' failed: {err}", dir.display()));
+        }
+    }
+
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
         return Err(format!(
-            "rename '{}' -> '{}' failed: {e}",
-            tmp.display(),
-            dest.display()
+            "refusing insecure {label} '{}' (open O_NOFOLLOW|O_DIRECTORY failed: {})",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(format!(
+            "fstat {label} '{}' failed: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!(
+            "refusing insecure {label} '{}' (not a directory)",
+            dir.display()
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(format!(
+            "refusing {label} '{}' owned by uid {} (expected {euid})",
+            dir.display(),
+            st.st_uid
+        ));
+    }
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } < 0 {
+        return Err(format!(
+            "fchmod {label} '{}' failed: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
         ));
     }
     Ok(())
 }
 
-fn file_mode_from_meta(meta: &std::fs::Metadata) -> i32 {
-    let m = (meta.permissions().mode() & 0o777) as i32;
-    if m & 0o111 != 0 { 0o755 } else { 0o644 }
+fn format_xattr_reply(val: &[u8], size: usize) -> Result<crate::XattrReply, MountErrno> {
+    if val.len() > brainfs_core::K4_XATTR_MAX_BYTES {
+        return Err(MountErrno::E2big);
+    }
+    if size == 0 {
+        return Ok(crate::XattrReply::Size(val.len()));
+    }
+    if size < val.len() {
+        return Err(MountErrno::Erange);
+    }
+    Ok(crate::XattrReply::Data(val.to_vec()))
 }
 
-fn read_mtime(path: &Path) -> (i64, u32) {
-    std::fs::symlink_metadata(path)
-        .map(|m| mtime_from_meta(&m))
-        .unwrap_or((0, 0))
+fn extract_cas_conflict_path(err: &str) -> Option<String> {
+    let idx = err.find('{')?;
+    let val: Value = serde_json::from_str(&err[idx..]).ok()?;
+    let err_obj = val.get("error")?;
+    if err_obj.get("code")?.as_str()? != "cas_conflict" {
+        return None;
+    }
+    err_obj.get("path")?.as_str().map(ToString::to_string)
 }
 
-fn mtime_from_meta(meta: &std::fs::Metadata) -> (i64, u32) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.mtime(), meta.mtime_nsec() as u32)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn shell_single_quote(raw: &str) -> String {
-    raw.replace('\'', "'\"'\"'")
+    #[test]
+    fn confined_at_helpers_block_symlink_escape_and_shallow_dir_rename() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("brainfs-confined-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let outside = tmp_dir.join("outside_secret.txt");
+        std::fs::write(&outside, b"host-secret").expect("write outside");
+
+        // 1. `ensure_secure_runtime_dir` refuses a symlink planted at `runtime_dir`
+        let outside_dir = tmp_dir.join("outside_dir");
+        std::fs::create_dir(&outside_dir).expect("mkdir outside_dir");
+        let symlinked_rt = tmp_dir.join("rt_link");
+        std::os::unix::fs::symlink(&outside_dir, &symlinked_rt).expect("symlink rt_link");
+        assert!(
+            ensure_secure_runtime_dir(&symlinked_rt).is_err(),
+            "ensure_secure_runtime_dir must reject symlinked runtime_dir"
+        );
+
+        let rt = tmp_dir.join("rt_real");
+        ensure_secure_runtime_dir(&rt).expect("create secure runtime_dir");
+        let work_dir = rt.join("staging");
+        ensure_secure_subdir(&work_dir).expect("create secure work_dir");
+
+        // 2. `confined_*` helpers reject intermediate symlinks inside `work_dir`
+        std::os::unix::fs::symlink(&outside_dir, work_dir.join("escape_dir")).expect("symlink dir");
+        assert!(
+            confined_openat_file(
+                &work_dir,
+                Path::new("escape_dir/pwn.txt"),
+                libc::O_CREAT | libc::O_RDWR,
+                0o644,
+            )
+            .is_err(),
+            "confined_openat_file must refuse intermediate symlink directory"
+        );
+        assert!(!outside_dir.join("pwn.txt").exists());
+
+        // 3. `validate_renamed_entry_symlinks_at` blocks moving a nested relative symlink shallower
+        confined_mkdirat(&work_dir, Path::new("p1"), 0o700).unwrap();
+        confined_mkdirat(&work_dir, Path::new("p1/p2"), 0o700).unwrap();
+        confined_mkdirat(&work_dir, Path::new("p1/p2/sub"), 0o700).unwrap();
+        confined_symlinkat_new(&work_dir, Path::new("p1/p2/sub/rel_up"), "../../target.txt")
+            .unwrap();
+
+        let (from_parent, from_leaf) =
+            confined_open_parent_and_leaf(&work_dir, Path::new("p1/p2/sub")).unwrap();
+        assert!(
+            validate_renamed_entry_symlinks_at(&from_parent, &from_leaf, "moved_top").is_err(),
+            "moving p1/p2/sub -> moved_top would cause ../../target.txt to escape workspace root"
+        );
+        assert!(
+            validate_renamed_entry_symlinks_at(&from_parent, &from_leaf, "q1/q2/sub").is_ok(),
+            "moving p1/p2/sub -> q1/q2/sub preserves depth and stays confined"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

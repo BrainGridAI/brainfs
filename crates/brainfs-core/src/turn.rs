@@ -18,7 +18,7 @@ pub struct WriteFileOptions {
     pub expected_sha256: Option<Option<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OverlayEntry {
     Present {
         bytes: Vec<u8>,
@@ -35,14 +35,23 @@ enum OverlayEntry {
     Deleted,
 }
 
+struct InFlightCheckpoint {
+    seq: i32,
+    mutations: Vec<RawMutation>,
+    overlay_snapshot: BTreeMap<String, OverlayEntry>,
+    pre_checkpoint_hashes: BTreeMap<String, Option<String>>,
+}
+
 struct TurnState {
     session_id: String,
     turn_id: String,
     overlay: BTreeMap<String, OverlayEntry>,
+    checkpointed_ops: BTreeMap<String, String>,
     expected_hashes: BTreeMap<String, Option<String>>,
     checkpoint_seq: i32,
     last_checkpoint_at: Option<Instant>,
     dirty_since_checkpoint: bool,
+    in_flight_checkpoint: Option<InFlightCheckpoint>,
     committed_outcome: Option<CommitTurnOutcome>,
 }
 
@@ -60,10 +69,12 @@ impl BrainFsTurn {
                 session_id,
                 turn_id,
                 overlay: BTreeMap::new(),
+                checkpointed_ops: BTreeMap::new(),
                 expected_hashes: BTreeMap::new(),
                 checkpoint_seq: 0,
-                last_checkpoint_at: None,
+                last_checkpoint_at: Some(Instant::now()),
                 dirty_since_checkpoint: false,
+                in_flight_checkpoint: None,
                 committed_outcome: None,
             })),
         }
@@ -80,36 +91,12 @@ impl BrainFsTurn {
 
     pub async fn overlay_changes(&self) -> Vec<(String, String)> {
         let st = self.state.lock().await;
-        st.overlay
-            .iter()
-            .map(|(path, entry)| {
-                let op = match entry {
-                    OverlayEntry::Deleted => "delete",
-                    OverlayEntry::CopyOrRenameRef { copy_source, .. } => {
-                        if *copy_source {
-                            "copy"
-                        } else {
-                            "rename"
-                        }
-                    }
-                    OverlayEntry::Present { renamed_from, .. } => {
-                        if renamed_from.is_some() {
-                            "rename"
-                        } else if st
-                            .expected_hashes
-                            .get(path)
-                            .and_then(Option::as_ref)
-                            .is_some()
-                        {
-                            "modify"
-                        } else {
-                            "add"
-                        }
-                    }
-                };
-                (op.to_string(), path.clone())
-            })
-            .collect()
+        let mut combined = st.checkpointed_ops.clone();
+        for (path, entry) in &st.overlay {
+            let op = overlay_entry_op_name(path, entry, &st.expected_hashes);
+            combined.insert(path.clone(), op.to_string());
+        }
+        combined.into_iter().map(|(path, op)| (op, path)).collect()
     }
 
     pub async fn read_file(&self, raw_path: &str) -> Result<Vec<u8>, BrainFsError> {
@@ -163,28 +150,50 @@ impl BrainFsTurn {
                     return Ok(bytes);
                 }
                 OverlayEntry::CopyOrRenameRef { from_path, .. } => {
-                    return Box::pin(self.read_rel_locked(st, &from_path, depth + 1)).await;
+                    return Box::pin(self.read_base_rel_locked(
+                        st,
+                        rel_path,
+                        &from_path,
+                        depth + 1,
+                    ))
+                    .await;
                 }
             }
         }
 
+        self.read_base_rel_locked(st, rel_path, rel_path, depth)
+            .await
+    }
+
+    async fn read_base_rel_locked(
+        &self,
+        st: &mut TurnState,
+        logical_rel_path: &str,
+        base_rel_path: &str,
+        depth: usize,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        let _ = self
+            .handle
+            .policy()
+            .check_read(&to_abs_path(base_rel_path))?;
         let base_opt = self
             .handle
             .store()
-            .get_file(self.handle.workspace_id(), rel_path)
+            .get_file(self.handle.workspace_id(), base_rel_path)
             .await?;
         st.expected_hashes
-            .entry(rel_path.to_string())
+            .entry(base_rel_path.to_string())
             .or_insert_with(|| base_opt.as_ref().map(|f| f.sha256.clone()));
 
         let Some(file) = base_opt else {
             return Err(BrainFsError::NotFound {
-                path: rel_path.to_string(),
+                path: logical_rel_path.to_string(),
             });
         };
 
         if let Some(target) = &file.symlink_target {
-            let next_rel = resolve_symlink_rel(rel_path, target, PathViolationContext::Read)?;
+            let next_rel = resolve_symlink_rel(base_rel_path, target, PathViolationContext::Read)?;
+            let _ = self.handle.policy().check_read(&to_abs_path(&next_rel))?;
             return Box::pin(self.read_rel_locked(st, &next_rel, depth + 1)).await;
         }
 
@@ -229,10 +238,18 @@ impl BrainFsTurn {
         }
 
         if let Some(target) = &opts.symlink_target {
-            let _ = resolve_symlink_rel(&rel, target, PathViolationContext::Write)?;
+            let resolved = resolve_symlink_rel(&rel, target, PathViolationContext::Write)?;
+            if self.handle.policy().is_read_restricted() {
+                self.handle.policy().check_read(&to_abs_path(&resolved))?;
+            }
         }
 
         let mut st = self.state.lock().await;
+        if st.committed_outcome.is_some() {
+            return Err(BrainFsError::InvalidArgument(
+                "turn has already been committed; begin a new turn".to_string(),
+            ));
+        }
         if let Some(explicit_expected) = opts.expected_sha256 {
             st.expected_hashes.insert(rel.clone(), explicit_expected);
         } else if !st.expected_hashes.contains_key(&rel) {
@@ -318,6 +335,11 @@ impl BrainFsTurn {
     ) -> Result<(), BrainFsError> {
         let rel = self.handle.policy().check_write(raw_path)?;
         let mut st = self.state.lock().await;
+        if st.committed_outcome.is_some() {
+            return Err(BrainFsError::InvalidArgument(
+                "turn has already been committed; begin a new turn".to_string(),
+            ));
+        }
         if let Some(exp) = expected_sha256 {
             st.expected_hashes.insert(rel.clone(), exp);
         } else if !st.expected_hashes.contains_key(&rel) {
@@ -341,15 +363,50 @@ impl BrainFsTurn {
         copy_source: bool,
         expected_target_sha256: Option<Option<String>>,
     ) -> Result<(), BrainFsError> {
-        let from_rel = if copy_source {
-            self.handle.policy().check_read(from_raw)?
-        } else {
-            self.handle.policy().check_write(from_raw)?
-        };
+        // Moving or copying `from_raw` reads `from_raw`'s content/metadata into `to_raw`, so
+        // `from_raw` MUST always satisfy `check_read` (and `check_write` when removing source).
+        let from_rel = self.handle.policy().check_read(from_raw)?;
+        if !copy_source {
+            let _ = self.handle.policy().check_write(from_raw)?;
+        }
         let to_rel = self.handle.policy().check_write(to_raw)?;
         let _ = normalize_rel_path(&from_rel, PathViolationContext::Read)?;
 
         let mut st = self.state.lock().await;
+        if st.committed_outcome.is_some() {
+            return Err(BrainFsError::InvalidArgument(
+                "turn has already been committed; begin a new turn".to_string(),
+            ));
+        }
+        if from_rel == to_rel {
+            if let Some(OverlayEntry::Deleted) = st.overlay.get(&from_rel) {
+                return Err(BrainFsError::NotFound { path: from_rel });
+            }
+            if !st.overlay.contains_key(&from_rel) {
+                let base_from = self
+                    .handle
+                    .store()
+                    .get_file(self.handle.workspace_id(), &from_rel)
+                    .await?;
+                let Some(src_file) = base_from else {
+                    return Err(BrainFsError::NotFound { path: from_rel });
+                };
+                if let Some(exp) = expected_target_sha256
+                    && exp.as_deref() != Some(src_file.sha256.as_str())
+                {
+                    return Err(BrainFsError::CasConflict {
+                        path: to_rel,
+                        expected: exp,
+                        actual: Some(src_file.sha256),
+                    });
+                }
+                st.expected_hashes
+                    .entry(from_rel)
+                    .or_insert_with(|| Some(src_file.sha256));
+            }
+            return Ok(());
+        }
+
         if let Some(exp) = expected_target_sha256 {
             st.expected_hashes.insert(to_rel.clone(), exp);
         } else if !st.expected_hashes.contains_key(&to_rel) {
@@ -374,6 +431,11 @@ impl BrainFsTurn {
                     renamed_from,
                     ..
                 } => {
+                    if let Some(ref sym_t) = symlink_target {
+                        let resolved =
+                            resolve_symlink_rel(&to_rel, sym_t, crate::PathViolationContext::Read)?;
+                        self.handle.policy().check_read(&to_abs_path(&resolved))?;
+                    }
                     if !copy_source && from_rel != to_rel {
                         st.overlay.insert(from_rel.clone(), OverlayEntry::Deleted);
                     }
@@ -407,6 +469,17 @@ impl BrainFsTurn {
                     mode,
                     ..
                 } => {
+                    if let Some(origin_file) = self
+                        .handle
+                        .store()
+                        .get_file(self.handle.workspace_id(), &origin_from)
+                        .await?
+                        && let Some(ref sym_t) = origin_file.symlink_target
+                    {
+                        let resolved =
+                            resolve_symlink_rel(&to_rel, sym_t, crate::PathViolationContext::Read)?;
+                        self.handle.policy().check_read(&to_abs_path(&resolved))?;
+                    }
                     if !copy_source && from_rel != to_rel {
                         st.overlay.insert(from_rel, OverlayEntry::Deleted);
                     }
@@ -432,6 +505,10 @@ impl BrainFsTurn {
         let Some(src_file) = base_from else {
             return Err(BrainFsError::NotFound { path: from_rel });
         };
+        if let Some(ref sym_t) = src_file.symlink_target {
+            let resolved = resolve_symlink_rel(&to_rel, sym_t, crate::PathViolationContext::Read)?;
+            self.handle.policy().check_read(&to_abs_path(&resolved))?;
+        }
         st.expected_hashes
             .entry(from_rel.clone())
             .or_insert_with(|| Some(src_file.sha256));
@@ -480,6 +557,7 @@ impl BrainFsTurn {
                 by_path.insert(f.path.clone(), f);
             }
         }
+        let base_by_path = by_path.clone();
 
         for (rel, ov) in &st.overlay {
             let matches_prefix = prefix.is_empty()
@@ -517,7 +595,14 @@ impl BrainFsTurn {
                 OverlayEntry::CopyOrRenameRef {
                     from_path, mode, ..
                 } => {
-                    if let Some(src) = by_path.get(from_path).cloned() {
+                    if !self
+                        .handle
+                        .policy()
+                        .is_readable_abs(&to_abs_path(from_path))
+                    {
+                        continue;
+                    }
+                    if let Some(src) = base_by_path.get(from_path).cloned() {
                         by_path.insert(
                             rel.clone(),
                             FileEntry {
@@ -555,6 +640,16 @@ impl BrainFsTurn {
         force: bool,
     ) -> Result<Option<CommitTurnOutcome>, BrainFsError> {
         let mut st = self.state.lock().await;
+        if st.committed_outcome.is_some() {
+            return Err(BrainFsError::InvalidArgument(
+                "turn has already been committed; begin a new turn".to_string(),
+            ));
+        }
+        if let Some(outcome) = self.reconcile_in_flight_checkpoint(&mut st).await?
+            && (!st.dirty_since_checkpoint || st.overlay.is_empty())
+        {
+            return Ok(Some(outcome));
+        }
         if !st.dirty_since_checkpoint || st.overlay.is_empty() {
             return Ok(None);
         }
@@ -565,9 +660,35 @@ impl BrainFsTurn {
             return Ok(None);
         }
 
+        if st.checkpoint_seq == 0 {
+            let existing_max = self
+                .handle
+                .store()
+                .max_checkpoint_seq(self.handle.workspace_id(), &st.session_id, &st.turn_id)
+                .await?;
+            st.checkpoint_seq = existing_max;
+        }
         let seq = st.checkpoint_seq + 1;
         let mutations = self.build_raw_mutations(&st).await?;
-        let outcome = self
+        st.in_flight_checkpoint = Some(InFlightCheckpoint {
+            seq,
+            mutations: mutations.clone(),
+            overlay_snapshot: st.overlay.clone(),
+            pre_checkpoint_hashes: st.expected_hashes.clone(),
+        });
+        self.reconcile_in_flight_checkpoint(&mut st).await
+    }
+
+    async fn reconcile_in_flight_checkpoint(
+        &self,
+        st: &mut TurnState,
+    ) -> Result<Option<CommitTurnOutcome>, BrainFsError> {
+        let Some(inflight) = st.in_flight_checkpoint.as_ref() else {
+            return Ok(None);
+        };
+        let seq = inflight.seq;
+        let mutations = inflight.mutations.clone();
+        let outcome = match self
             .handle
             .store()
             .commit_turn(CommitTurnInput {
@@ -580,36 +701,75 @@ impl BrainFsTurn {
                 default_max_bytes: self.handle.max_bytes(),
                 mutations,
             })
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(err @ BrainFsError::CasConflict { .. })
+            | Err(err @ BrainFsError::QuotaExceeded { .. })
+            | Err(err @ BrainFsError::PathClaimed { .. })
+            | Err(err @ BrainFsError::InvalidArgument(_))
+            | Err(err @ BrainFsError::NotFound { .. }) => {
+                // Deterministic rejection: the checkpoint did NOT commit in storage.
+                st.in_flight_checkpoint = None;
+                return Err(err);
+            }
+            Err(err) => {
+                // Storage/network error: response may have been lost after server commit; keep
+                // `in_flight_checkpoint` so the next checkpoint/commit replays it idempotently.
+                return Err(err);
+            }
+        };
 
-        // Refresh expected_hashes for subsequent edits in this turn so final commit CAS matches checkpoint
-        let overlay_snapshot: Vec<(String, OverlayEntry)> = st
-            .overlay
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (rel, ov) in overlay_snapshot {
+        let Some(inflight) = st.in_flight_checkpoint.take() else {
+            return Ok(Some(outcome));
+        };
+        let pre_checkpoint_hashes = inflight.pre_checkpoint_hashes;
+        let snapshot_ref = inflight.overlay_snapshot;
+        for (rel, ov) in &snapshot_ref {
+            let op_name = overlay_entry_op_name(rel, ov, &pre_checkpoint_hashes);
+            st.checkpointed_ops.insert(rel.clone(), op_name.to_string());
             match ov {
                 OverlayEntry::Deleted => {
-                    st.expected_hashes.insert(rel, None);
+                    st.expected_hashes.insert(rel.clone(), None);
                 }
-                OverlayEntry::Present { bytes, .. } => {
-                    st.expected_hashes.insert(rel, Some(sha256_hex(&bytes)));
+                OverlayEntry::Present {
+                    bytes,
+                    renamed_from,
+                    copy_source,
+                    ..
+                } => {
+                    if let Some(src) = renamed_from
+                        && !copy_source
+                        && src != rel
+                        && !snapshot_ref.contains_key(src)
+                    {
+                        st.expected_hashes.insert(src.clone(), None);
+                    }
+                    st.expected_hashes
+                        .insert(rel.clone(), Some(sha256_hex(bytes)));
                 }
-                OverlayEntry::CopyOrRenameRef { .. } => {
-                    let current = self
-                        .handle
-                        .store()
-                        .get_file(self.handle.workspace_id(), &rel)
-                        .await?;
-                    st.expected_hashes.insert(rel, current.map(|f| f.sha256));
+                OverlayEntry::CopyOrRenameRef {
+                    from_path,
+                    copy_source,
+                    ..
+                } => {
+                    if !copy_source && from_path != rel && !snapshot_ref.contains_key(from_path) {
+                        st.expected_hashes.insert(from_path.clone(), None);
+                    }
+                    let verified_src_sha = pre_checkpoint_hashes.get(from_path).cloned().flatten();
+                    st.expected_hashes.insert(rel.clone(), verified_src_sha);
                 }
+            }
+            // Clear overlay entry only if unchanged since snapshot
+            let unchanged = st.overlay.get(rel).is_some_and(|cur| cur == ov);
+            if unchanged {
+                st.overlay.remove(rel);
             }
         }
 
         st.checkpoint_seq = seq;
         st.last_checkpoint_at = Some(Instant::now());
-        st.dirty_since_checkpoint = false;
+        st.dirty_since_checkpoint = !st.overlay.is_empty();
         Ok(Some(outcome))
     }
 
@@ -618,6 +778,18 @@ impl BrainFsTurn {
         message: impl Into<String>,
     ) -> Result<CommitTurnOutcome, BrainFsError> {
         let mut st = self.state.lock().await;
+        if let Some(existing) = &st.committed_outcome {
+            if st.overlay.is_empty() {
+                return Ok(CommitTurnOutcome {
+                    idempotent: true,
+                    ..existing.clone()
+                });
+            }
+            return Err(BrainFsError::InvalidArgument(
+                "turn has already been committed; begin a new turn".to_string(),
+            ));
+        }
+        let _ = self.reconcile_in_flight_checkpoint(&mut st).await?;
         let mutations = self.build_raw_mutations(&st).await?;
         let outcome = self
             .handle
@@ -633,6 +805,8 @@ impl BrainFsTurn {
                 mutations,
             })
             .await?;
+        st.overlay.clear();
+        st.checkpointed_ops.clear();
         st.dirty_since_checkpoint = false;
         st.committed_outcome = Some(outcome.clone());
         Ok(outcome)
@@ -681,9 +855,18 @@ impl BrainFsTurn {
                     let blob = self
                         .handle
                         .store()
-                        .stage_blob(bytes, self.handle.object_store())
+                        .stage_blob(
+                            self.handle.workspace_id(),
+                            bytes,
+                            self.handle.object_store(),
+                        )
                         .await?;
                     if let Some(src_path) = renamed_from {
+                        let (check_source_expected, source_expected_sha256) =
+                            match st.expected_hashes.get(src_path) {
+                                Some(opt) => (true, opt.clone()),
+                                None => (false, None),
+                            };
                         renames_and_writes.push(RawMutation {
                             op: "rename".to_string(),
                             path: rel.clone(),
@@ -691,6 +874,8 @@ impl BrainFsTurn {
                             copy_source: *copy_source,
                             check_expected,
                             expected_sha256,
+                            check_source_expected,
+                            source_expected_sha256,
                             sha256: Some(blob.sha256),
                             byte_size: Some(blob.byte_size),
                             mode: Some(*mode),
@@ -704,6 +889,8 @@ impl BrainFsTurn {
                             copy_source: false,
                             check_expected,
                             expected_sha256,
+                            check_source_expected: false,
+                            source_expected_sha256: None,
                             sha256: Some(blob.sha256),
                             byte_size: Some(blob.byte_size),
                             mode: Some(*mode),
@@ -716,6 +903,11 @@ impl BrainFsTurn {
                     copy_source,
                     mode,
                 } => {
+                    let (check_source_expected, source_expected_sha256) =
+                        match st.expected_hashes.get(from_path) {
+                            Some(opt) => (true, opt.clone()),
+                            None => (false, None),
+                        };
                     renames_and_writes.push(RawMutation {
                         op: "rename".to_string(),
                         path: rel.clone(),
@@ -723,6 +915,8 @@ impl BrainFsTurn {
                         copy_source: *copy_source,
                         check_expected,
                         expected_sha256,
+                        check_source_expected,
+                        source_expected_sha256,
                         sha256: None,
                         byte_size: None,
                         mode: *mode,
@@ -738,6 +932,8 @@ impl BrainFsTurn {
                             copy_source: false,
                             check_expected,
                             expected_sha256,
+                            check_source_expected: false,
+                            source_expected_sha256: None,
                             sha256: None,
                             byte_size: None,
                             mode: None,
@@ -752,5 +948,31 @@ impl BrainFsTurn {
         renames_and_writes.sort_by_key(|m| if m.op == "rename" { 0 } else { 1 });
         renames_and_writes.extend(deletes);
         Ok(renames_and_writes)
+    }
+}
+
+fn overlay_entry_op_name(
+    path: &str,
+    entry: &OverlayEntry,
+    expected_hashes: &BTreeMap<String, Option<String>>,
+) -> &'static str {
+    match entry {
+        OverlayEntry::Deleted => "delete",
+        OverlayEntry::CopyOrRenameRef { copy_source, .. } => {
+            if *copy_source {
+                "copy"
+            } else {
+                "rename"
+            }
+        }
+        OverlayEntry::Present { renamed_from, .. } => {
+            if renamed_from.is_some() {
+                "rename"
+            } else if expected_hashes.get(path).and_then(Option::as_ref).is_some() {
+                "modify"
+            } else {
+                "add"
+            }
+        }
     }
 }

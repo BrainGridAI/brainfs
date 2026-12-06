@@ -17,7 +17,7 @@ use brainfs_core::projection::{ProjectionEntry, ProjectionRegistry};
 use brainfs_core::store::{
     BrainFsStore, CommitTurnInput, FileEntry, ObjectStoreBackend, RawMutation,
 };
-use brainfs_core::vfs::{MODE_FILE_DEFAULT, PathViolationContext, to_abs_path};
+use brainfs_core::vfs::{MODE_FILE_DEFAULT, MODE_SYMLINK, PathViolationContext, to_abs_path};
 use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt;
@@ -25,12 +25,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::sse::{CommitBroadcaster, SseByteStream, build_sse_commit_stream};
+use crate::sse::{CommitBroadcaster, SseByteStream, SseStreamParams, build_sse_commit_stream};
 pub use crate::token::{
     AccessTokenClaims, GatewayAuthError, MintTokenOptions, MintedSessionTokens, RefreshTokenClaims,
     RefreshedTokenResponse, extract_bearer_token, mint_session_tokens, refresh_access_token,
     verify_access_token_active,
 };
+
+type SessionPutBlobMap = BTreeMap<(String, String, String), std::time::Instant>;
 
 #[derive(Clone)]
 pub struct GatewayService {
@@ -41,6 +43,7 @@ pub struct GatewayService {
     broadcaster: CommitBroadcaster,
     projections_by_workspace: Arc<RwLock<BTreeMap<String, ProjectionRegistry>>>,
     global_projections: Arc<RwLock<ProjectionRegistry>>,
+    session_put_blobs: Arc<RwLock<SessionPutBlobMap>>,
     test_clock_epoch_secs: Arc<RwLock<Option<i64>>>,
 }
 
@@ -65,8 +68,41 @@ impl GatewayService {
             broadcaster: CommitBroadcaster::new(),
             projections_by_workspace: Arc::new(RwLock::new(BTreeMap::new())),
             global_projections: Arc::new(RwLock::new(ProjectionRegistry::new())),
+            session_put_blobs: Arc::new(RwLock::new(BTreeMap::new())),
             test_clock_epoch_secs: Arc::new(RwLock::new(None)),
         })
+    }
+
+    fn record_session_put_blob(&self, workspace_id: &str, session_id: &str, sha256: &str) {
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .session_put_blobs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 4096 {
+            let cutoff = std::time::Duration::from_secs(3600);
+            guard.retain(|_, ts| now.duration_since(*ts) < cutoff);
+        }
+        guard.insert(
+            (
+                workspace_id.to_string(),
+                session_id.to_string(),
+                sha256.to_string(),
+            ),
+            now,
+        );
+    }
+
+    fn was_put_by_session(&self, workspace_id: &str, session_id: &str, sha256: &str) -> bool {
+        let guard = self
+            .session_put_blobs
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.contains_key(&(
+            workspace_id.to_string(),
+            session_id.to_string(),
+            sha256.to_string(),
+        ))
     }
 
     pub fn store(&self) -> &Arc<dyn BrainFsStore> {
@@ -154,12 +190,16 @@ impl GatewayService {
             .route("/api/health", get(handle_healthz))
             .route("/v1/token/refresh", post(handle_token_refresh))
             .route("/v1/tree", get(handle_get_tree))
-            .route("/v1/blobs/{sha256}", get(handle_get_blob))
+            .route(
+                "/v1/blobs/{sha256}",
+                get(handle_get_blob).put(handle_put_blob),
+            )
             .route("/v1/commits", post(handle_post_commits))
             .route("/v1/projections/invoke", post(handle_invoke_projection))
             .route("/v1/projections/read", get(handle_read_projection))
             .route("/v1/projections/write", put(handle_write_projection))
             .route("/v1/events", get(handle_get_events))
+            .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
             .with_state(self.clone())
     }
 
@@ -232,12 +272,20 @@ impl GatewayService {
             .and_then(|s| s.trim().parse::<i64>().ok());
         let since = last_event_id.or(header_last_id).unwrap_or(0);
 
+        let svc_for_clock = self.clone();
+        let now_fn = Arc::new(move || svc_for_clock.now_epoch_secs());
+
         Ok(build_sse_commit_stream(
-            Arc::clone(&self.store),
             &self.broadcaster,
-            claims.workspace_id,
-            policy,
-            since,
+            SseStreamParams {
+                store: Arc::clone(&self.store),
+                workspace_id: claims.workspace_id,
+                session_id: claims.session_id,
+                token_exp: claims.exp,
+                now_fn,
+                policy,
+                since_commit_id: since,
+            },
         ))
     }
 
@@ -296,7 +344,9 @@ struct EventsQuery {
     #[serde(
         rename = "Last-Event-ID",
         alias = "last_event_id",
-        alias = "lastEventId"
+        alias = "lastEventId",
+        alias = "since_commit",
+        alias = "sinceCommit"
     )]
     last_event_id: Option<i64>,
 }
@@ -306,8 +356,12 @@ struct EventsQuery {
 pub struct TreeSnapshotResponse {
     pub workspace_id: String,
     pub head_commit_id: i64,
+    #[serde(default)]
+    pub full_snapshot: bool,
     pub entries: Vec<FileEntry>,
     pub projections: Vec<ProjectionEntry>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,6 +385,10 @@ pub struct GatewayMutationRequest {
     pub check_expected: bool,
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub check_source_expected: bool,
+    #[serde(default)]
+    pub source_expected_sha256: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
     #[serde(default)]
@@ -470,7 +528,7 @@ async fn handle_get_tree(
         Err(err) => return brainfs_error_response(err),
     };
 
-    let mut entries = match svc
+    let all_entries = match svc
         .store
         .list_files(&claims.workspace_id, prefix_rel.as_deref())
         .await
@@ -479,26 +537,172 @@ async fn handle_get_tree(
         Err(err) => return brainfs_error_response(err),
     };
 
-    if let Some(since) = query.since_commit {
+    let mut full_snapshot = query
+        .since_commit
+        .is_none_or(|since| since <= 0 || since <= ws_stat.pruned_through_commit_id);
+
+    let mut deleted_paths = Vec::new();
+    if let Some(since) = query.since_commit
+        && !full_snapshot
+    {
+        let live_set: std::collections::BTreeSet<&str> =
+            all_entries.iter().map(|e| e.path.as_str()).collect();
+        let mut removed = std::collections::BTreeSet::new();
+        let mut cursor = since;
+        loop {
+            let events = match svc
+                .store
+                .commits_since(&claims.workspace_id, cursor, 1024)
+                .await
+            {
+                Ok(ev) => ev,
+                Err(err) => return brainfs_error_response(err),
+            };
+            if events.is_empty() {
+                break;
+            }
+            let batch_len = events.len();
+            for ev in events {
+                if ev.commit_id > cursor {
+                    cursor = ev.commit_id;
+                }
+                for ch in ev.changes {
+                    if ch.op == "delete" && !live_set.contains(ch.path.as_str()) {
+                        removed.insert(ch.path);
+                    } else if ch.op == "rename"
+                        && let Some(prev) = ch.previous_path
+                        && !live_set.contains(prev.as_str())
+                    {
+                        removed.insert(prev);
+                    }
+                }
+            }
+            if batch_len < 1024 {
+                break;
+            }
+        }
+        // Re-check pruned watermark AFTER reading commits_since so a concurrent GC prune
+        // during incremental replay upgrades cleanly to a full snapshot instead of losing deletes.
+        if let Ok(Some(ws_after)) = svc.store.get_workspace(&claims.workspace_id).await
+            && since <= ws_after.pruned_through_commit_id
+        {
+            full_snapshot = true;
+        } else {
+            for p in removed {
+                let prefix_ok = match &prefix_rel {
+                    Some(pfx) => {
+                        let exact = pfx.trim_end_matches('/');
+                        p == exact
+                            || p.strip_prefix(exact)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    }
+                    None => true,
+                };
+                if prefix_ok
+                    && (!policy.is_read_restricted() || policy.check_read(&to_abs_path(&p)).is_ok())
+                {
+                    deleted_paths.push(p);
+                }
+            }
+        }
+    }
+
+    let mut entries = all_entries;
+    if let Some(since) = query.since_commit
+        && !full_snapshot
+    {
         entries.retain(|e| e.commit_id > since);
     }
-    if !policy.read_roots().is_empty() {
+    if policy.is_read_restricted() {
         entries.retain(|e| policy.check_read(&to_abs_path(&e.path)).is_ok());
     }
 
     let proj_registry = svc.projections_for(&claims.workspace_id);
     let mut projections = proj_registry.list_all().await.unwrap_or_default();
-    if !policy.read_roots().is_empty() {
+    if policy.is_read_restricted() {
         projections.retain(|p| policy.check_read(&p.path).is_ok());
     }
 
     let payload = TreeSnapshotResponse {
         workspace_id: claims.workspace_id,
         head_commit_id: ws_stat.head_commit_id,
+        full_snapshot,
         entries,
         projections,
+        deleted_paths,
     };
     json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_put_blob(
+    State(svc): State<GatewayService>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+    Query(query): Query<BlobQuery>,
+    body: Bytes,
+) -> Response {
+    let bearer = match extract_bearer_token(&headers) {
+        Ok(t) => t,
+        Err(err) => return auth_error_response(err),
+    };
+    let claims = match verify_access_token_active(
+        svc.store.as_ref(),
+        &svc.signing_secret,
+        &bearer,
+        svc.now_epoch_secs(),
+        query.workspace_id.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => return auth_error_response(err),
+    };
+    let has_writable_rule = claims
+        .write_rules
+        .as_ref()
+        .is_none_or(|r| !r.allow.is_empty() && !r.deny.iter().any(|d| d == "/**" || d == "**"));
+    if !has_writable_rule {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "write_denied",
+            "token has no write permissions to stage blobs",
+        );
+    }
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > svc.default_max_bytes {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "quota_exceeded",
+            "blob exceeds workspace max_bytes quota",
+        );
+    }
+    let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+    if !actual_sha.eq_ignore_ascii_case(sha256.trim()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            &format!(
+                "blob sha256 mismatch: expected '{}', computed '{actual_sha}'",
+                sha256
+            ),
+        );
+    }
+    let is_read_restricted = brainfs_core::vfs::AccessPolicy::new(claims.read_roots.clone(), None)
+        .map(|p| p.is_read_restricted())
+        .unwrap_or(true);
+    match svc
+        .store
+        .stage_blob(&claims.workspace_id, &body, svc.object_store.as_deref())
+        .await
+    {
+        Ok(mut info) => {
+            svc.record_session_put_blob(&claims.workspace_id, &claims.session_id, &info.sha256);
+            if is_read_restricted {
+                info.ref_count = 0;
+            }
+            json_response(StatusCode::OK, &info)
+        }
+        Err(err) => brainfs_error_response(err),
+    }
 }
 
 async fn handle_get_blob(
@@ -538,8 +742,8 @@ async fn handle_get_blob(
     };
 
     // When read_roots is restricted, ensure at least one visible file in this workspace
-    // under read_roots references this sha256.
-    if !policy.read_roots().is_empty() {
+    // under read_roots references this sha256 BEFORE inspecting blob size or parsing Range.
+    if policy.is_read_restricted() {
         let files = match svc.store.list_files(&claims.workspace_id, None).await {
             Ok(f) => f,
             Err(err) => return brainfs_error_response(err),
@@ -556,7 +760,9 @@ async fn handle_get_blob(
         }
     }
 
-    let blob_info = match svc.store.inspect_blob(&sha256).await {
+    // Workspace-authorized blob lookup runs BEFORE Range parsing so cross-tenant digests
+    // always return 404 without revealing existence or byte_size via 416 responses.
+    let blob_info = match svc.store.inspect_blob(&claims.workspace_id, &sha256).await {
         Ok(Some(info)) => info,
         Ok(None) => {
             return error_response(
@@ -655,7 +861,125 @@ async fn handle_post_commits(
         Err(err) => return brainfs_error_response(err),
     };
 
-    // Stage any explicit deduplicated blobs first
+    let ws_stat = match svc
+        .store
+        .ensure_workspace(&claims.workspace_id, svc.default_max_bytes)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => return brainfs_error_response(err),
+    };
+
+    // Pre-validate every mutation path against write_rules / read_roots / symlinks BEFORE
+    // decoding or staging any blobs so denied or read-only sessions cannot pollute storage.
+    if !req.blobs.is_empty() && req.mutations.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "blobs upload requires at least one mutation",
+        );
+    }
+    let mut validated_paths = Vec::with_capacity(req.mutations.len());
+    let mut seen_target_paths = std::collections::BTreeSet::new();
+    for m in &req.mutations {
+        if m.op != "write" && m.op != "rename" && m.op != "delete" {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                &format!("unsupported mutation op '{}'", m.op),
+            );
+        }
+        let rel_path = match policy.check_write(&m.path) {
+            Ok(p) => p,
+            Err(err) => return brainfs_error_response(err),
+        };
+        if !seen_target_paths.insert(rel_path.clone()) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                &format!("duplicate mutation target path '{rel_path}' in single commit"),
+            );
+        }
+        if policy.is_read_restricted()
+            && let Err(err) = policy.check_read(&to_abs_path(&rel_path))
+        {
+            return brainfs_error_response(err);
+        }
+        let norm_from = match m.from_path {
+            Some(ref fp) => {
+                // Both copy and non-copy rename read `from_path` into `path`, so `check_read`
+                // is ALWAYS required; non-copy rename also removes `from_path` (`check_write`).
+                let rel_from = match policy.check_read(fp) {
+                    Ok(p) => p,
+                    Err(err) => return brainfs_error_response(err),
+                };
+                if !m.copy_source
+                    && let Err(err) = policy.check_write(fp)
+                {
+                    return brainfs_error_response(err);
+                }
+                if let Ok(Some(src_entry)) =
+                    svc.store.get_file(&claims.workspace_id, &rel_from).await
+                    && let Some(ref src_sym) = src_entry.symlink_target
+                {
+                    // Validate symlink target at source (for read_roots) AND at destination `rel_path`
+                    // so moving a relative symlink shallower (`a/l -> ../x` moved to `l`) cannot escape.
+                    match brainfs_core::vfs::resolve_symlink_rel(
+                        &rel_from,
+                        src_sym,
+                        PathViolationContext::Read,
+                    ) {
+                        Ok(src_target_rel) => {
+                            if policy.is_read_restricted()
+                                && let Err(err) = policy.check_read(&to_abs_path(&src_target_rel))
+                            {
+                                return brainfs_error_response(err);
+                            }
+                        }
+                        Err(err) => return brainfs_error_response(err),
+                    }
+                    if m.symlink_target.is_none() {
+                        match brainfs_core::vfs::resolve_symlink_rel(
+                            &rel_path,
+                            src_sym,
+                            PathViolationContext::Read,
+                        ) {
+                            Ok(dst_target_rel) => {
+                                if let Err(err) = policy.check_read(&to_abs_path(&dst_target_rel)) {
+                                    return brainfs_error_response(err);
+                                }
+                            }
+                            Err(err) => return brainfs_error_response(err),
+                        }
+                    }
+                }
+                Some(rel_from)
+            }
+            None => None,
+        };
+        if let Some(ref sym_target) = m.symlink_target {
+            if sym_target.starts_with('/') {
+                return brainfs_error_response(BrainFsError::OutsideReadRoots {
+                    path: sym_target.clone(),
+                });
+            }
+            let target_rel = match brainfs_core::vfs::resolve_symlink_rel(
+                &rel_path,
+                sym_target,
+                PathViolationContext::Read,
+            ) {
+                Ok(r) => r,
+                Err(err) => return brainfs_error_response(err),
+            };
+            if let Err(err) = policy.check_read(&to_abs_path(&target_rel)) {
+                return brainfs_error_response(err);
+            }
+        }
+        validated_paths.push((rel_path, norm_from));
+    }
+
+    // Decode & quota-check explicit deduplicated blobs before staging
+    let mut staged_in_req = std::collections::BTreeSet::new();
     for upload in &req.blobs {
         let raw_bytes = match BASE64_STD.decode(&upload.content_base64) {
             Ok(b) => b,
@@ -667,9 +991,18 @@ async fn handle_post_commits(
                 );
             }
         };
+        if raw_bytes.len() as u64 > ws_stat.max_bytes {
+            return brainfs_error_response(BrainFsError::QuotaExceeded {
+                max_bytes: ws_stat.max_bytes,
+            });
+        }
         let staged = match svc
             .store
-            .stage_blob(&raw_bytes, svc.object_store.as_deref())
+            .stage_blob(
+                &claims.workspace_id,
+                &raw_bytes,
+                svc.object_store.as_deref(),
+            )
             .await
         {
             Ok(info) => info,
@@ -687,38 +1020,28 @@ async fn handle_post_commits(
                 ),
             );
         }
+        staged_in_req.insert(staged.sha256);
     }
 
+    let readable_shas = if policy.is_read_restricted() {
+        let files = svc
+            .store
+            .list_files(&claims.workspace_id, None)
+            .await
+            .unwrap_or_default();
+        Some(
+            files
+                .into_iter()
+                .filter(|f| policy.check_read(&to_abs_path(&f.path)).is_ok())
+                .map(|f| f.sha256)
+                .collect::<std::collections::BTreeSet<String>>(),
+        )
+    } else {
+        None
+    };
+
     let mut raw_mutations = Vec::with_capacity(req.mutations.len());
-    for m in req.mutations {
-        let rel_path = match policy.check_write(&m.path) {
-            Ok(p) => p,
-            Err(err) => return brainfs_error_response(err),
-        };
-        if !policy.read_roots().is_empty()
-            && let Err(err) = policy.check_read(&to_abs_path(&rel_path))
-        {
-            return brainfs_error_response(err);
-        }
-
-        let norm_from = match m.from_path {
-            Some(ref fp) => {
-                let rel_from = if m.copy_source {
-                    match policy.check_read(fp) {
-                        Ok(p) => p,
-                        Err(err) => return brainfs_error_response(err),
-                    }
-                } else {
-                    match policy.check_write(fp) {
-                        Ok(p) => p,
-                        Err(err) => return brainfs_error_response(err),
-                    }
-                };
-                Some(rel_from)
-            }
-            None => None,
-        };
-
+    for (m, (rel_path, norm_from)) in req.mutations.into_iter().zip(validated_paths) {
         let mut sha256 = m.sha256;
         let mut byte_size = m.byte_size;
 
@@ -739,9 +1062,14 @@ async fn handle_post_commits(
             };
 
             if let Some(bytes) = inline_bytes {
+                if bytes.len() as u64 > ws_stat.max_bytes {
+                    return brainfs_error_response(BrainFsError::QuotaExceeded {
+                        max_bytes: ws_stat.max_bytes,
+                    });
+                }
                 let staged = match svc
                     .store
-                    .stage_blob(&bytes, svc.object_store.as_deref())
+                    .stage_blob(&claims.workspace_id, &bytes, svc.object_store.as_deref())
                     .await
                 {
                     Ok(info) => info,
@@ -759,21 +1087,69 @@ async fn handle_post_commits(
                         ),
                     );
                 }
+                if let Some(client_sz) = byte_size
+                    && client_sz != staged.byte_size
+                {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        &format!(
+                            "mutation byteSize mismatch on '{}': got {client_sz}, actual {}",
+                            m.path, staged.byte_size
+                        ),
+                    );
+                }
+                staged_in_req.insert(staged.sha256.clone());
                 sha256 = Some(staged.sha256);
                 byte_size = Some(staged.byte_size);
             } else if let Some(ref existing_sha) = sha256 {
-                if byte_size.is_none() {
-                    match svc.store.inspect_blob(existing_sha).await {
-                        Ok(Some(info)) => byte_size = Some(info.byte_size),
-                        Ok(None) => {
+                if let Some(ref allowed) = readable_shas
+                    && !staged_in_req.contains(existing_sha)
+                    && !allowed.contains(existing_sha)
+                    && !svc.was_put_by_session(
+                        &claims.workspace_id,
+                        &claims.session_id,
+                        existing_sha,
+                    )
+                {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        &format!(
+                            "referenced blob '{existing_sha}' is not readable under session readRoots"
+                        ),
+                    );
+                }
+                match svc
+                    .store
+                    .inspect_blob(&claims.workspace_id, existing_sha)
+                    .await
+                {
+                    Ok(Some(info)) => {
+                        if let Some(client_sz) = byte_size
+                            && client_sz != info.byte_size
+                        {
                             return error_response(
                                 StatusCode::BAD_REQUEST,
-                                "not_found",
-                                &format!("referenced blob '{existing_sha}' has not been staged"),
+                                "invalid_argument",
+                                &format!(
+                                    "mutation byteSize mismatch on '{}': got {client_sz}, actual {}",
+                                    m.path, info.byte_size
+                                ),
                             );
                         }
-                        Err(err) => return brainfs_error_response(err),
+                        byte_size = Some(info.byte_size);
                     }
+                    Ok(None) => {
+                        return error_response(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            &format!(
+                                "referenced blob '{existing_sha}' has not been staged in this workspace"
+                            ),
+                        );
+                    }
+                    Err(err) => return brainfs_error_response(err),
                 }
             } else {
                 return error_response(
@@ -785,26 +1161,32 @@ async fn handle_post_commits(
                     ),
                 );
             }
+        } else if m.op == "rename"
+            && let Some(ref existing_sha) = sha256
+            && let Some(ref allowed) = readable_shas
+            && !staged_in_req.contains(existing_sha)
+            && !allowed.contains(existing_sha)
+            && !svc.was_put_by_session(&claims.workspace_id, &claims.session_id, existing_sha)
+        {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                &format!(
+                    "referenced blob '{existing_sha}' is not readable under session readRoots"
+                ),
+            );
         }
 
-        if let Some(ref sym_target) = m.symlink_target {
-            if sym_target.starts_with('/') {
-                return brainfs_error_response(BrainFsError::OutsideReadRoots {
-                    path: sym_target.clone(),
-                });
-            }
-            let target_rel = match brainfs_core::vfs::resolve_symlink_rel(
-                &rel_path,
-                sym_target,
-                PathViolationContext::Read,
-            ) {
-                Ok(r) => r,
-                Err(err) => return brainfs_error_response(err),
+        let resolved_mode = if m.op == "rename" {
+            m.mode
+        } else {
+            let default_mode = if m.symlink_target.is_some() {
+                MODE_SYMLINK
+            } else {
+                MODE_FILE_DEFAULT
             };
-            if let Err(err) = policy.check_read(&to_abs_path(&target_rel)) {
-                return brainfs_error_response(err);
-            }
-        }
+            Some(m.mode.unwrap_or(default_mode))
+        };
 
         raw_mutations.push(RawMutation {
             op: m.op,
@@ -813,11 +1195,21 @@ async fn handle_post_commits(
             copy_source: m.copy_source,
             check_expected: m.check_expected,
             expected_sha256: m.expected_sha256,
+            check_source_expected: m.check_source_expected,
+            source_expected_sha256: m.source_expected_sha256,
             sha256,
             byte_size,
-            mode: Some(m.mode.unwrap_or(MODE_FILE_DEFAULT)),
+            mode: resolved_mode,
             symlink_target: m.symlink_target,
         });
+    }
+
+    if req.checkpoint_seq < 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "checkpointSeq must be >= 0",
+        );
     }
 
     let turn_id = req
@@ -887,6 +1279,9 @@ async fn handle_invoke_projection(
         Ok(r) => r,
         Err(err) => return brainfs_error_response(err),
     };
+    if let Err(err) = policy.check_write(&req.path) {
+        return brainfs_error_response(err);
+    }
     let abs = to_abs_path(&rel);
 
     let registry = svc.projections_for(&claims.workspace_id);
@@ -988,6 +1383,9 @@ async fn handle_write_projection(
         Ok(p) => p,
         Err(err) => return brainfs_error_response(err),
     };
+    if let Err(err) = policy.check_read(&req.path) {
+        return brainfs_error_response(err);
+    }
     let rel = match policy.check_write(&req.path) {
         Ok(r) => r,
         Err(err) => return brainfs_error_response(err),
