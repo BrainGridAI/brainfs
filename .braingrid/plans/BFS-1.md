@@ -10,9 +10,10 @@ An application developer and a sandbox operator share one workspace backed by Po
 
 - a caller or sandbox bound to one workspace reads, overwrites, claims, or searches any file, blob metadata, commit, or chunk of another workspace.
 - a mounted workspace changes an unchanged file's modification time during background resyncs, blocks directory listings while one uncached blob downloads, or exhausts sandbox memory on a deep tree scan.
-- installing the `brainfs` npm package pulls any runtime JavaScript dependency, or compiling the Linux CLI requires OpenSSL headers on the host.
+- a live Vercel Sandbox or Modal Sandbox running the static Linux `brainfs` binary fails to mount or bidirectionally sync a workspace over the Mount Gateway without holding database credentials.
+- installing the `brainfs` npm package pulls any runtime JavaScript dependency, compiling the Linux CLI requires OpenSSL headers on the host, or `README.md` omits concrete setup guides for the top 5 Postgres providers, the top 5 sandbox providers, and a deep architectural comparison against existing alternatives.
 
-**Prototype:** Open the prototype → https://app.radial.build/p/braingrid/BFS-1/a7dbc106-27b4-406d-bcf5-7c328c5c243b · contracts only (no UI surface).
+**Prototype:** Open the prototype → https://app.radial.build/p/braingrid/BFS-1/ec616877-dab9-4be6-a85f-c2e4fcb38d04 · contracts only (no UI surface).
 
 ## Actors
 
@@ -32,7 +33,7 @@ The columns are the surfaces of the project ([surfaces.md](../surfaces.md)), all
 | J1 Persist and version workspace files across turns | `BrainFs` + `brainfs/ai` (`read_file`, `write_file`, `edit_file`) · AC1 | Commit, blob, and tree endpoints · AC23 | `migrate`, `push`, `pull`, `ls`, `tree`, `cat`, `log`, `diff`, `restore` · AC5 |
 | J2 Run bounded virtual shell commands and host projections | `brainfs/ai` (`bash`) + `ProjectionProvider` · AC7 | `POST /v1/projections/invoke` forwarding · AC24 | `shell`, `exec`, and mounted executable projections · AC10 |
 | J3 Serve scoped gateway sessions for sandboxes | `mintGatewayToken` + `createGatewayHandler` · AC11 | Short-lived bearer auth, rolling refresh, and SSE stream · AC12 | `serve` and `token mint` · AC13 |
-| J4 Mount or sync a workspace for OS tools and Git | no change | Tree snapshot, range blob hydration, and batch commit upload · AC23 | `mount` (Linux FUSE3, macOS NFSv3, `--auto`) and `sync --watch` · AC16 |
+| J4 Mount or sync a workspace for OS tools and Git | no change | Tree snapshot, range blob hydration, and batch commit upload · AC23 | `mount` (Linux FUSE3 direct/unshare, macOS NFSv3, `--auto`), `sync --watch`, and live Vercel + Modal sandboxes · AC16, AC25, AC26 |
 | J5 Survive multi-hour sessions, disconnects, and resource limits | no change | SSE `Last-Event-ID` replay and rolling token endpoint · AC14 | Local cache budgets, `user.brainfs.*` xattrs, `flush`, `status`, `unmount` · AC20 |
 
 A rule is proven one time, at the Rust service or on one surface. Each surface proves the main path of every job exposed on it.
@@ -112,7 +113,7 @@ When a session acquires a path claim with a TTL on an unclaimed or expired patte
 Where a handle or token configures `read_roots` or write rules, the app must allow reads and writes inside those rules, refuse reads outside `read_roots` and writes outside write rules (including path traversal segments `..` and symlink escapes), and keep `.history/` revisions readable across file renames.
 When hybrid search is enabled (`--with-search`), the app must rank matching chunks in that workspace using Reciprocal Rank Fusion (K3) over full-text and vector similarity.
 
-**Scope:** glob and prefix path claims with TTL expiry, `read_roots`, allow/deny write rules, `.history/` lookups across renames, CLI workspace inspection (`ls`, `tree`, `cat`, `log`, `diff`, `restore`), and optional hybrid RRF search. Out: cross-workspace isolation (R13).
+**Scope:** glob and prefix path claims with TTL expiry, `read_roots`, allow/deny write rules, `.history/` lookups across renames, CLI workspace inspection (`ls`, `tree`, `cat`, `log`, `diff`, `restore`), and optional hybrid RRF search. Out: cross-workspace isolation (R12).
 
 ```gherkin
 @AC4 @integration
@@ -274,10 +275,10 @@ When I start a sandbox VM, unprivileged container, or macOS workstation, I want 
 
 #### R8 Mount workspaces via Linux FUSE3 or macOS loopback NFSv3 with non-blocking open and stable mtime
 
-When the operator runs `brainfs mount <dir>`, the CLI must mount the workspace over FUSE3 on Linux or loopback NFSv3 on macOS without kernel extensions, become ready from directory metadata without eagerly downloading uncached file blobs, and dispatch uncached `open()` hydration asynchronously so directory listings and cached reads never block on an in-flight blob fetch.
+When the operator runs `brainfs mount <dir>`, the CLI must mount the workspace over FUSE3 on Linux (opening `/dev/fuse` and calling `mount(2)` directly when `geteuid() == 0` so microVMs without `fusermount3` need zero OS package installs, and unsharing `CLONE_NEWUSER | CLONE_NEWNS` when invoked as `brainfs mount <dir> -- <cmd...>` in unprivileged user-namespace runtimes) or loopback NFSv3 on macOS without kernel extensions, become ready from directory metadata without eagerly downloading uncached file blobs, and dispatch uncached `open()` hydration asynchronously so directory listings and cached reads never block on an in-flight blob fetch.
 On `open()`, the mount must return `FOPEN_KEEP_CACHE` for immutable content-addressed blobs, return `FOPEN_DIRECT_IO` for dynamic projections, pin an immutable snapshot to each open file descriptor until `release()`, coalesce concurrent opens of the same uncached `sha256` into a single fetch, and advance a file's `mtime` only when its `SHA-256` digest changes (monotonic, never rolling backward on out-of-order fetch completion).
 
-**Scope:** Linux FUSE3 (`fuser`), macOS loopback NFSv3, open-fd snapshot isolation, singleflight blob hydration, `FOPEN_KEEP_CACHE` vs `FOPEN_DIRECT_IO`, and digest-gated monotonic `mtime`. Out: `virtio-fs` host `vhost-user` sockets (D4).
+**Scope:** Linux FUSE3 (`fuser`, direct `uid == 0` `/dev/fuse` mount, and `-- <cmd...>` user+mount namespace mode), macOS loopback NFSv3, open-fd snapshot isolation, singleflight blob hydration, `FOPEN_KEEP_CACHE` vs `FOPEN_DIRECT_IO`, and digest-gated monotonic `mtime`. Out: `virtio-fs` host `vhost-user` sockets (D4).
 
 ```gherkin
 @AC15 @unit
@@ -292,9 +293,9 @@ Scenario: Concurrent opens coalesce to one fetch, open handles keep their snapsh
 #### R9 Support real Git working trees, local mmap cache, .brainfsignore, and sync --watch fallback
 
 When OS processes run inside a mounted workspace, the mount must back open files with local cache files supporting `mmap` (`MAP_SHARED` and `MAP_PRIVATE`), `O_CREAT | O_EXCL` lockfiles, and atomic `rename` so `git init`, `git add`, `git commit`, `git status`, and `git checkout -b` succeed directly on the mount, while keeping directories matching `.brainfsignore` (defaulting to `node_modules`, `.next`, `target`, and `.git/objects/pack/tmp_*`) local-only without uploading them to Postgres.
-Where `/dev/fuse` is unavailable and `--auto` is passed (or `brainfs sync <dir> --watch` is invoked directly), the CLI must materialize the workspace onto local disk and bidirectionally sync mutations with Compare-And-Set commits and SSE updates without requiring elevated privileges.
+Where `/dev/fuse` is absent or FUSE `mount(2)` fails with `EPERM` or `ENOSYS` (such as gVisor's init namespace where `/dev/fuse` exists without `CAP_SYS_ADMIN`) and `--auto` is passed, or when `brainfs sync <dir> --watch` is invoked directly, the CLI must materialize the workspace onto local disk and bidirectionally sync mutations with Compare-And-Set commits and SSE updates without requiring elevated privileges.
 
-**Scope:** POSIX `mmap`, `O_CREAT | O_EXCL`, atomic `rename`, `.brainfsignore` local-only rules, `brainfs mount --auto`, and `brainfs sync --watch`. Out: Git Smart-HTTP packfile server hosting (D2).
+**Scope:** POSIX `mmap`, `O_CREAT | O_EXCL`, atomic `rename`, `.brainfsignore` local-only rules, `brainfs mount --auto` (`ENOENT`, `EPERM`, and `ENOSYS` detection), and `brainfs sync --watch`. Out: Git Smart-HTTP packfile server hosting (D2).
 
 ```gherkin
 @AC16 @integration @cli
@@ -305,10 +306,35 @@ Scenario: Real Git working tree operations and .brainfsignore work over a mounte
   And Postgres `fs_files` for "kernos" contains `src/app.ts` and `.git/HEAD` and contains 0 rows under `node_modules/`
 
 @AC17 @integration @cli
-Scenario: Unprivileged sync --watch and mount --auto fall back cleanly when FUSE is absent
-  Given `/dev/fuse` is unavailable in the test environment and workspace "kernos" holds "config.json"
+Scenario Outline: Unprivileged sync --watch and mount --auto fall back cleanly when FUSE mount is unavailable or EPERM
+  Given FUSE mount probe fails with <probe_failure> in the test environment and workspace "kernos" holds "config.json"
   When the operator runs `brainfs mount --auto <dir>`, edits "config.json" locally, and a remote turn creates "remote.txt"
   Then `brainfs mount --auto` falls back to `sync --watch`, "config.json" commits to Postgres, and "remote.txt" materializes on local disk
+
+  Examples:
+    | probe_failure                           |
+    | ENOENT because /dev/fuse is absent      |
+    | EPERM because CAP_SYS_ADMIN is dropped  |
+```
+
+#### R14 Verify workspace mounts and bidirectional commits inside live Vercel and Modal cloud sandboxes
+
+When the static Linux `brainfs` CLI binary runs inside a live Vercel Sandbox microVM or a live Modal Sandbox container connected to the Mount Gateway using only a scoped gateway session token, the CLI must mount or sync the workspace, persist in-sandbox edits and Git commits back to Postgres on `brainfs flush`, deliver host AI turn commits into the sandbox over SSE, and terminate the cloud sandbox cleanly on completion.
+
+**Scope:** live end-to-end execution of the compiled `x86_64-unknown-linux-musl` `brainfs` binary inside Vercel Sandbox (`@vercel/sandbox`, Firecracker Amazon Linux 2023 kernel FUSE) and Modal Sandbox (`modal` `^0.9.0`, gVisor `-- <cmd>` unshared FUSE3 plus `--auto` `sync --watch` across independent `sb.exec` calls) against local Postgres over an HTTPS gateway tunnel (D5). Out: pre-baking `brainfs` into downstream app base images outside this repository (D5).
+
+```gherkin
+@AC25 @integration @cli
+Scenario: Live Vercel Sandbox mounts a workspace over kernel FUSE, commits Git and file changes, and receives host turn updates
+  Given workspace "kernos" holds "src/index.ts" in Postgres, the Mount Gateway is reachable over an HTTPS tunnel with a minted "kernos" token, and the static Linux `brainfs` binary is uploaded to a fresh Vercel Sandbox
+  When the Vercel Sandbox mounts `/workspace` over kernel FUSE (`sudo: true`), runs `git init && git add . && git commit -m "vercel"`, writes "src/from-vercel.ts", runs `brainfs flush /workspace`, and a host turn commits "README.md"
+  Then Postgres `fs_files` for "kernos" contains "src/from-vercel.ts" and ".git/HEAD", `/workspace/README.md` inside the Vercel Sandbox matches the host turn's bytes, and the Vercel Sandbox stops cleanly with zero database credentials in its environment
+
+@AC26 @integration @cli
+Scenario: Live Modal Sandbox runs unshared FUSE subshell mounts and --auto sync across independent exec calls
+  Given workspace "kernos" holds "app.py" in Postgres, the Mount Gateway is reachable over an HTTPS tunnel with a minted "kernos" token, and the static Linux `brainfs` binary is uploaded to a fresh Modal Sandbox
+  When the Modal Sandbox runs `brainfs mount /mnt/ws -- sh -lc 'echo "# fuse" >> /mnt/ws/app.py && brainfs flush /mnt/ws'` and runs `brainfs mount --auto /workspace` across separate `sb.exec` calls writing "modal-sync.txt" while a host turn commits "from-host.txt"
+  Then Postgres `fs_files` for "kernos" contains the updated "app.py" and "modal-sync.txt", `/workspace/from-host.txt` materializes in a subsequent `sb.exec` call, and the Modal Sandbox terminates cleanly
 ```
 
 ### J5 Survive multi-hour sessions, disconnects, and resource limits safely
@@ -395,7 +421,7 @@ Scenario Outline: Cross-workspace reads, writes, claims, history, search, and SS
 
 `packages/brainfs/package.json` must declare zero `dependencies` at runtime (using only optional platform binary packages and optional `peerDependencies` for AI SDK types), and every Rust crate in the workspace must compile with pure-Rust `rustls` (zero `openssl-sys` or `native-tls` dependencies in `Cargo.lock`).
 
-**Scope:** `packages/brainfs/package.json` runtime manifest and `Cargo.lock` dependency graph across the workspace. Out: none
+**Scope:** `packages/brainfs/package.json` runtime manifest and `Cargo.lock` dependency graph across the workspace. Out: root repository `devDependencies` used only by the test suite (D5).
 
 ```gherkin
 @AC22 @unit @sdk
@@ -404,6 +430,27 @@ Scenario: Package manifest and Cargo lockfile contain zero runtime npm dependenc
   When the contract test inspects `packages/brainfs/package.json` and `Cargo.lock`
   Then `dependencies` in `packages/brainfs/package.json` is absent or `{}`
   And `Cargo.lock` contains 0 occurrences of `openssl-sys` or `native-tls`
+```
+
+#### R15 Document the top 5 Postgres providers, top 5 sandbox providers, and deep architecture comparison in README.md
+
+`README.md` must include working integration guides (connection URLs, pooler vs session mode notes for `pg_advisory_xact_lock` and `LISTEN/NOTIFY`, serverless `dbAdapter` pool sharing, `pgvector`, and `> 256 KiB` object-storage pairing) for the top 5 Postgres providers (Supabase, Neon, AWS Aurora/RDS for PostgreSQL, Google Cloud SQL/AlloyDB, and Railway/Self-Hosted PostgreSQL), working host + sandbox recipes (including kernel FUSE vs `--auto` / `-- <cmd>` mount modes) for the top 5 sandbox providers (Modal Sandboxes, Vercel Sandbox, E2B, Daytona, and Fly Machines/Sprites), and a deep architectural comparison matrix and trade-off analysis (including when not to use `brainfs`) against `turso/agentfs`, `vercel-labs/just-bash` + `bash-tool`, `everruns/bashkit`, `openai/mcpfs`, and provider-native sandbox/S3 volumes, with every relative documentation link resolving on disk.
+
+**Scope:** `README.md` sections, runnable configuration/code blocks for all 5 Postgres providers and all 5 sandbox providers, architectural comparison table + prose trade-offs, and relative link integrity across `README.md` and `docs/*.md` (D6). Out: hosted documentation website outside GitHub markdown (D6).
+
+```gherkin
+@AC27 @unit @sdk
+Scenario Outline: README.md covers all five Postgres providers, all five sandbox providers, deep comparisons, and valid doc links
+  Given the repository `README.md` and `docs/` directory
+  When the documentation contract check inspects `README.md` for <requirement>
+  Then the check passes with <verified>
+
+  Examples:
+    | requirement                                                                                         | verified                                                                                      |
+    | top 5 Postgres providers (Supabase, Neon, AWS Aurora/RDS, Google Cloud SQL/AlloyDB, Railway/Docker) | dedicated section, pooling/LISTEN notes, object-store pairing, and runnable config per provider |
+    | top 5 sandbox providers (Modal, Vercel Sandbox, E2B, Daytona, Fly Machines/Sprites)                 | dedicated section, kernel FUSE vs `--auto` / unshare notes, and host + sandbox code per provider |
+    | deep comparison (`turso/agentfs`, `just-bash`, `bashkit`, `openai/mcpfs`, native/S3 volumes)        | comparison matrix across storage, tenancy, shell, POSIX/Git, secrets, plus when-not-to-use guide |
+    | relative markdown links from `README.md` to `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md`, and `docs/changelog.md` | every linked file and heading anchor exists on disk                                           |
 ```
 
 ## Docs and changelog
@@ -418,10 +465,10 @@ Scenario: Package manifest and Cargo lockfile contain zero runtime npm dependenc
 
 **Docs**
 
-- `README.md`: quickstart for the `brainfs` npm SDK, `brainfs/ai` tools, `brainfs/gateway`, and `brainfs mount` / `sync`.
+- `README.md`: complete guide covering architecture, 60-second quickstart, `brainfs` + `brainfs/ai` + `brainfs/gateway`, top 5 Postgres providers (Supabase, Neon, AWS Aurora/RDS, Google Cloud SQL/AlloyDB, Railway/Self-Hosted), top 5 sandbox providers (Modal Sandboxes, Vercel Sandbox, E2B, Daytona, Fly Machines/Sprites), secret-zero `ProjectionProvider::invoke`, and a deep architectural comparison against `turso/agentfs`, `just-bash`, `bashkit`, `openai/mcpfs`, and native sandbox/S3 volumes.
 - `docs/architecture.md`: Rust crate boundaries, Postgres schema, FUSE/NFS cache + budget model, and Mount Gateway protocol.
 - `docs/sdk.md`: Node N-API SDK, JS DB pool adapter, `ProjectionProvider` (including `invoke`), and Vercel AI SDK v6/v7 integration.
-- `docs/cli.md`: every `brainfs` CLI subcommand, `.brainfsignore`, `user.brainfs.*` extended attributes, and sandbox setup recipes (Modal `runtime: "vm"`, AWS Lambda MicroVMs, Vercel Sandbox, Docker, macOS).
+- `docs/cli.md`: every `brainfs` CLI subcommand, `.brainfsignore`, `user.brainfs.*` extended attributes, and full CLI flags for Linux FUSE3, unshare mode, macOS NFSv3, and `sync --watch`.
 - `docs/changelog.md`: initial v0.1.0 Feature changelog entry.
 
 ## Constraints
@@ -436,8 +483,9 @@ Scenario: Package manifest and Cargo lockfile contain zero runtime npm dependenc
 
 - `everruns/bashkit` (`MIT`) and `ripgrep` crates (`grep-regex`, `grep-searcher`, `MIT`) compile cleanly on stable Rust with zero C/OpenSSL dependencies when `rustls` is selected. Checked: inspected upstream `Cargo.toml` manifests and license metadata during architecture discovery.
 - `fuser` (`0.16`, `MIT`) supports non-blocking `open()` replies via `tokio::runtime::Handle::spawn` plus `FOPEN_KEEP_CACHE`, `FOPEN_DIRECT_IO`, `getxattr`, and `listxattr` on Linux FUSE ABI `7.31`. Checked: read `openai/mcpfs` `fusefs/src/fs.rs` lines 113 to 198.
+- Vercel Sandbox microVMs (`Amazon Linux 2023`, `Linux 6.18.56 x86_64`) grant `CAP_SYS_ADMIN` under `sudo: true` and mount `/dev/fuse` directly via `mount(2)` without `fusermount3`, while Modal Sandboxes (`4.19.0-gvisor x86_64`) drop `CAP_SYS_ADMIN` in the init namespace (`mount(2)` -> `EPERM` despite `/dev/fuse` existing) and allow real FUSE3 mounts inside `CLONE_NEWUSER | CLONE_NEWNS` (`unshare -Urm`). Checked: booted and probed live sandboxes `sbx_VttY1Qc3du1ezTwkzNnbdhS2FVom` (Vercel) and `sb-lvHLCS0jRV1SsWkSqgvHUC` (Modal) on 2026-12-06.
 - Unscoped `brainfs` is available on npm, crates.io, and PyPI, and `BrainGridAI/brainfs` + Radial team `BFS` + Orca project `brainfs` are provisioned. Checked: live registry queries, `gh repo view BrainGridAI/brainfs`, `radial repo list --team BFS --json`, and `orca repo show`.
-- Local Docker (`29.2.1`) and `pnpm` (`12.6.0`) are installed on this machine, while `rustc`/`cargo` are not yet installed (`rustc not found`) and must be installed via `rustup` during the first build step before `cargo` checks run. Checked: live shell probes in `/Users/nico/orca/brainfs` on 2026-12-06.
+- Local Docker (`29.2.1`), `pnpm` (`12.6.0`), and `ngrok` are installed on this machine, while `rustc`/`cargo` and `zig`/`cargo-zigbuild` (for cross-compiling `x86_64-unknown-linux-musl` static binaries on macOS) are installed during Child 1 setup. Checked: live shell probes in `/Users/nico/orca/workspaces/brainfs/v1-plan` on 2026-12-06.
 
 ## Decisions
 
@@ -445,6 +493,8 @@ Scenario: Package manifest and Cargo lockfile contain zero runtime npm dependenc
 - **D2** (made): Keep Git Smart-HTTP packfile server hosting outside `brainfs` in a separate future `braingit` project, while supporting real `.git` working trees over `brainfs mount` in v1. Decided: Nico ("Let’s go with brainfs").
 - **D3** (made): Build one unified Rust workspace (`brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs-cli`) producing both the zero-runtime-dependency `napi-rs` npm package and the static `brainfs` CLI binary. Decided: Nico ("Yes go go go").
 - **D4** (made): Fold four `openai/mcpfs` mechanics into v1 (non-blocking `open()` with `FOPEN_KEEP_CACHE` vs `FOPEN_DIRECT_IO`, open-fd snapshot isolation + singleflight hydration + digest-gated monotonic `mtime`, semaphore-bounded handle/RAM/cache/fetch budgets mapped to POSIX errnos, and `user.brainfs.*` xattrs) plus the `ProjectionProvider::invoke` secret-zero host tool hook, while skipping `virtio-fs`, OpenSSL, and eager startup discovery (full MCP server catalog adapter deferred to v1.1). Decided: Nico ("Yes go go go").
+- **D5** (made): Verify `brainfs` live inside both Modal Sandboxes (`modal` `^0.9.0`) and Vercel Sandboxes (`@vercel/sandbox` `^1.8.0`) as part of the v1 integration check run, keeping downstream app base-image rollouts in their own repos. Decided: Nico ("Part of the plan we need to test with modal and Vercel sandboxes").
+- **D6** (made): Ship a deep, thorough `README.md` covering the top 5 Postgres providers (Supabase, Neon, AWS Aurora/RDS, Google Cloud SQL/AlloyDB, Railway/Self-Hosted), the top 5 sandbox providers (Modal, Vercel Sandbox, E2B, Daytona, Fly Machines/Sprites), and an architectural comparison against `turso/agentfs`, `just-bash`, `bashkit`, `openai/mcpfs`, and native sandbox/S3 volumes. Decided: Nico ("It also needs a world class readme on how to use with the top 5 Postgres providers and the top 5 sandbox providers as well as a comparison with other options out there , thorough and deep").
 
 ## Technical design
 
@@ -455,14 +505,16 @@ Build a five-crate Rust 2024 workspace (`crates/brainfs-core`, `crates/brainfs-s
 1. **`brainfs-core`** owns the storage trait (`BrainFsStore`), implemented both by native Rust `tokio-postgres` / `deadpool-postgres` (for `brainfs` CLI and `brainfs serve`) and by a thin batched JS callback adapter over N-API (so Vercel Serverless / Next.js callers can share an existing Prisma, `pg`, or Supabase connection pool without opening extra TCP connections). It implements `app_commit_fs_turn` with `pg_advisory_xact_lock(hashtext(workspace_id))`, `(workspace_id, session_id, turn_id)` idempotency, `expected_hash` Compare-And-Set, `mode` + `symlink_target`, `max_bytes` quota checks on both writes and renames, `fs_path_claims`, `.history/` across renames, optional `pgvector` + FTS RRF search, and `ProjectionProvider` (read, write, and `invoke`).
 2. **`brainfs-shell`** wraps `bashkit` (`everruns/bashkit`) behind our `VirtualShell` trait, mounting `brainfs-core`'s turn-local overlay directly in Rust memory and registering native Rust `rg` (`grep-regex` + `grep-searcher`), `xan`-style CSV ops, `html-to-markdown`, `changes`, and `ProjectionProvider::invoke` shims (`--help`, `--field val`, JSON stdin) with fuel, loop, output, and memory ceilings (K5).
 3. **`brainfs-gateway`** implements the stateless Fetch/Axum HTTP + SSE Mount Gateway: HMAC-SHA256 / Ed25519 bearer tokens carrying `(workspace_id, session_id, read_roots, write_rules, exp, session_deadline)`, `POST /v1/token/refresh`, `GET /v1/tree`, `GET /v1/blobs/{sha256}`, `POST /v1/commits`, `POST /v1/projections/invoke`, and `GET /v1/events` (`Last-Event-ID` catch-up from `fs_commits` + live Postgres `LISTEN/NOTIFY` or poll fan-out).
-4. **`brainfs-mount` & `brainfs-cli`** separate the portable mount VFS state machine (`cache.rs`, `budget.rs`, open-fd snapshots, singleflight `OnceCell` blob fetcher, digest-gated monotonic `mtime`, `.brainfsignore` matcher, `user.brainfs.*` xattr encoder, background writeback queue) from the thin OS adapters: `fuse_linux.rs` (`fuser` on Linux), `nfs_macos.rs` (userspace loopback NFSv3 server on macOS), and `sync_watch.rs` (`notify` watcher + CAS sync for `--auto` fallback). Because the mount VFS core is OS-agnostic, all snapshot, singleflight, `mtime`, xattr, and `EMFILE`/`ENOSPC`/`EAGAIN` budget rules run in fast unit tests on both macOS and Linux, while live mount integration tests exercise loopback NFSv3 on macOS and FUSE3 on Linux.
+4. **`brainfs-mount` & `brainfs-cli`** separate the portable mount VFS state machine (`cache.rs`, `budget.rs`, open-fd snapshots, singleflight `OnceCell` blob fetcher, digest-gated monotonic `mtime`, `.brainfsignore` matcher, `user.brainfs.*` xattr encoder, background writeback queue) from the thin OS adapters: `fuse_linux.rs` (`fuser` on Linux, opening `/dev/fuse` + calling `mount(2)` directly when `geteuid() == 0` so microVMs like Vercel Sandbox need zero OS packages, and supporting `CLONE_NEWUSER | CLONE_NEWNS` unshare when invoked as `brainfs mount <dir> -- <cmd...>` on gVisor runtimes like Modal), `nfs_macos.rs` (userspace loopback NFSv3 server on macOS), and `sync_watch.rs` (`notify` watcher + CAS sync when `--auto` catches `ENOENT`, `EPERM`, or `ENOSYS`). Because the mount VFS core is OS-agnostic, all snapshot, singleflight, `mtime`, xattr, and `EMFILE`/`ENOSPC`/`EAGAIN` budget rules run in fast unit tests on both macOS and Linux, while live integration tests exercise macOS loopback NFSv3 locally and Linux FUSE3 + `--auto` inside real Vercel Sandboxes and Modal Sandboxes.
 5. **`packages/brainfs`** exposes `BrainFs` (`brainfs`), `createBrainFsTools` (`brainfs/ai`), and `createGatewayHandler` + `mintGatewayToken` (`brainfs/gateway`) with zero runtime npm `dependencies`.
 
 Planner's call: separate the OS-independent mount VFS engine (`crates/brainfs-mount/src/{lib,cache,budget}.rs`) from the thin `#[cfg(target_os = "linux")]` FUSE3 adapter and macOS loopback NFSv3 adapter so macOS development workspaces prove every cache, snapshot, xattr, and POSIX errno scenario locally while Linux sandboxes compile the `fuser` backend from the exact same VFS methods.
 
+Planner's call: mount `/dev/fuse` directly via `libc::mount` when `geteuid() == 0` on Linux (instead of shelling out to `fusermount3`) and support `brainfs mount <dir> -- <cmd...>` via `CLONE_NEWUSER | CLONE_NEWNS`, while making `--auto` probe actual `mount(2)` capability (`ENOENT`, `EPERM`, `ENOSYS`) so Vercel Sandbox mounts kernel FUSE with zero `dnf` installs and Modal Sandbox supports both subshell FUSE and multi-`exec` `sync --watch`.
+
 Planner's call: sign gateway tokens with HMAC-SHA256 (`BRAINFS_GATEWAY_SECRET`) plus a Postgres `fs_gateway_sessions` row holding `revoked_at` and `max_expires_at` so `GET /v1/tree` and `GET /v1/blobs/*` verify signatures statelessly while `POST /v1/token/refresh` and write commits check session revocation in one indexed lookup.
 
-Planner's call: install stable Rust via `rustup` as the first step of building the initial child if `cargo` is absent on the build host, keeping `scripts/release-preflight.mjs` green once `Cargo.toml` lands.
+Planner's call: install stable Rust via `rustup` plus `zig` and `cargo-zigbuild` (`x86_64-unknown-linux-musl` target) during Child 1 setup so the macOS host cross-compiles the static Linux `brainfs` CLI binary uploaded into live Vercel and Modal sandboxes (`AC25`, `AC26`).
 
 ### Data and state
 
@@ -555,7 +607,7 @@ export function createGatewayHandler(opts: GatewayHandlerOptions): (req: Request
 
 **CLI (`brainfs`)**
 
-- Sandbox: `brainfs mount <dir> [--gateway <url>] [--token-env <var>] [--auto] [--max-cache-mb <n>] [--max-ram-mb <n>] [--max-open-files <n>] [--max-inflight-fetches <n>]`, `brainfs sync <dir> [--watch]`, `brainfs flush <dir>`, `brainfs status <dir> [--json]`, `brainfs unmount <dir>`
+- Sandbox: `brainfs mount <dir> [--gateway <url>] [--token-env <var>] [--auto] [--max-cache-mb <n>] [--max-ram-mb <n>] [--max-open-files <n>] [--max-inflight-fetches <n>] [-- <cmd...>]`, `brainfs sync <dir> [--watch]`, `brainfs flush <dir>`, `brainfs status <dir> [--json]`, `brainfs unmount <dir>`
 - Workspace & Ops: `brainfs migrate --database-url <url> [--with-search]`, `brainfs serve`, `brainfs token mint`, `brainfs shell`, `brainfs exec -- <cmd>`, `brainfs push`, `brainfs pull`, `brainfs ls`, `brainfs tree`, `brainfs cat`, `brainfs log`, `brainfs diff`, `brainfs restore`
 
 **Extended attributes (`user.brainfs.*`)**
@@ -593,8 +645,11 @@ none: `brainfs` is an open-source library and CLI and sends no analytics or tele
 
 ### Proof needs
 
-- Local Postgres database for `@integration` scenarios: provided by the workspace kit's Docker `local-stack` (`KIT_DB=local-stack` in `.kit/kit.env`), zero cloud credentials or spend required. Checked: Docker `29.2.1` is installed on this machine.
-- Rust toolchain (`rustc`, `cargo`) for compiling the workspace crates and `napi-rs` binding: `rustc` is not yet installed on this host and will be installed locally via `rustup` (`brew install rustup && rustup-init -y --no-modify-path`) when Child 1 starts; no external account or secret is needed.
+- Local Postgres database for `@integration` scenarios: provided by the workspace kit's Docker `local-stack` (`KIT_DB=local-stack` in `.kit/kit.env`), zero cloud database spend required. Checked: Docker `29.2.1` is installed on this machine.
+- Live Vercel Sandbox (`@AC25`): `@vercel/sandbox` `^1.8.0` (root `devDependencies`) using local Vercel CLI auth (`~/Library/Application Support/com.vercel.cli/auth.json` or `VERCEL_TOKEN`) under team `braingrid-ai` (`team_Rr64yA9mQGjnUajori90Qzed`) and sandbox host project `prj_Hn01BnVNCoIjatp0MmhRj7mevw9d`. Tried live now: created Firecracker microVM `sbx_VttY1Qc3du1ezTwkzNnbdhS2FVom` (`Linux 6.18.56 x86_64`), verified `sudo: true` kernel `/dev/fuse` `mount(2)` (`rc = 0`), and stopped cleanly.
+- Live Modal Sandbox (`@AC26`): `modal` `^0.9.0` (root `devDependencies`, never legacy squatted `modal@1.x`) using `~/.modal.toml` active profile `[braingrid]` (or `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`). Tried live now: created ephemeral sandbox `sb-lvHLCS0jRV1SsWkSqgvHUC` (`4.19.0-gvisor x86_64`), verified `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 mount (`exit 0`) and init-namespace `EPERM` fallback, and terminated cleanly.
+- Ephemeral HTTPS tunnel so cloud sandboxes reach the local test runner's Mount Gateway: `ngrok` (`/opt/homebrew/bin/ngrok` with `~/Library/Application Support/ngrok/ngrok.yml`). Tried live now: spawned `ngrok http` against local loopback HTTP server and verified `200 OK` round-trip.
+- Rust toolchain and Linux musl cross-compiler: `rustup` (`rustc`, `cargo`, target `x86_64-unknown-linux-musl`) plus `zig` and `cargo-zigbuild` installed locally via Homebrew during Child 1 setup; no external account or secret is needed.
 - No unmerged pull requests block this plan.
 
 ### Rollout
@@ -606,6 +661,7 @@ none. `BrainGridAI/brainfs` has no deployed production service of its own; flipp
 modify:
 
 - `.kit/kit.env`
+- `package.json`
 - `CLAUDE.md`
 - `README.md`
 - `CHANGELOG.md`
@@ -648,7 +704,9 @@ create:
 - `packages/brainfs/src/ai/index.ts`
 - `packages/brainfs/src/gateway/index.ts`
 - `tests/unit/sdk-contracts.test.ts`
+- `tests/unit/readme-completeness.test.ts`
 - `tests/integration/vfs-and-gateway.test.ts`
+- `tests/integration/cloud-sandboxes.test.ts`
 - `docs/changelog.md`
 - `docs/architecture.md`
 - `docs/cli.md`
@@ -659,6 +717,6 @@ create:
 - Agent: Claude Code. Session ID: grok-brainfs-v1-plan.
 - Baseline: origin/dev @ 89afb2843b744688e3b3f9b8c53dfedb9f7565eb fetched 2026-12-06T05:44:49Z.
 - Proof: a test proves a scenario by its name (`BFS-1 AC3: Concurrent and retried turn commits obey Compare-And-Set and idempotency`), and an example of an outline by its number (`AC3.4`).
-- Inputs checked: empty and zero-byte files → AC1 · blobs > 256 KiB and workspace quota overflow on write and rename → AC1 · duplicate `(workspace_id, session_id, turn_id)` retries and concurrent stale `expected_hash` turns → AC3 · path traversal `..` and active vs expired path claims → AC4 · infinite shell loops and multi-megabyte stdout floods → AC6 · host tool credentials in env/files → AC9, AC10 · expired, tampered, revoked, and past-8h gateway tokens → AC12 · SSE disconnect and `Last-Event-ID` gap replay → AC14, AC20 · 16 concurrent opens, mid-read remote overwrite, and unchanged-digest resync → AC15 · missing `/dev/fuse` fallback → AC17 · handle/RAM/fetch exhaustion (`EMFILE`, `ENOSPC`, `EAGAIN`) and oversized xattrs (`ERANGE`, `E2BIG`) → AC18, AC19 · cross-workspace (`rival` vs `kernos`) access across every table and stream → AC21.
+- Inputs checked: empty and zero-byte files → AC1 · blobs > 256 KiB and workspace quota overflow on write and rename → AC1 · duplicate `(workspace_id, session_id, turn_id)` retries and concurrent stale `expected_hash` turns → AC3 · path traversal `..` and active vs expired path claims → AC4 · infinite shell loops and multi-megabyte stdout floods → AC6 · host tool credentials in env/files → AC9, AC10 · expired, tampered, revoked, and past-8h gateway tokens → AC12 · SSE disconnect and `Last-Event-ID` gap replay → AC14, AC20 · 16 concurrent opens, mid-read remote overwrite, and unchanged-digest resync → AC15 · missing `/dev/fuse` (`ENOENT`) and dropped `CAP_SYS_ADMIN` (`EPERM`) fallback → AC17 · live Firecracker kernel FUSE in Vercel Sandbox and live gVisor unshare FUSE + `--auto` sync in Modal Sandbox → AC25, AC26 · handle/RAM/fetch exhaustion (`EMFILE`, `ENOSPC`, `EAGAIN`) and oversized xattrs (`ERANGE`, `E2BIG`) → AC18, AC19 · cross-workspace (`rival` vs `kernos`) access across every table and stream → AC21 · top 5 Postgres guides, top 5 sandbox guides, deep competitor comparison, and link integrity in `README.md` → AC27.
 - Plan review: Codex unavailable
 
