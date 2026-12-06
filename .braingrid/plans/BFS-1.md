@@ -720,3 +720,51 @@ create:
 - Inputs checked: empty and zero-byte files → AC1 · blobs > 256 KiB and workspace quota overflow on write and rename → AC1 · duplicate `(workspace_id, session_id, turn_id)` retries and concurrent stale `expected_hash` turns → AC3 · path traversal `..` and active vs expired path claims → AC4 · infinite shell loops and multi-megabyte stdout floods → AC6 · host tool credentials in env/files → AC9, AC10 · expired, tampered, revoked, and past-8h gateway tokens → AC12 · SSE disconnect and `Last-Event-ID` gap replay → AC14, AC20 · 16 concurrent opens, mid-read remote overwrite, and unchanged-digest resync → AC15 · missing `/dev/fuse` (`ENOENT`) and dropped `CAP_SYS_ADMIN` (`EPERM`) fallback → AC17 · live Firecracker kernel FUSE in Vercel Sandbox and live gVisor unshare FUSE + `--auto` sync in Modal Sandbox → AC25, AC26 · handle/RAM/fetch exhaustion (`EMFILE`, `ENOSPC`, `EAGAIN`) and oversized xattrs (`ERANGE`, `E2BIG`) → AC18, AC19 · cross-workspace (`rival` vs `kernos`) access across every table and stream → AC21 · top 5 Postgres guides, top 5 sandbox guides, deep competitor comparison, and link integrity in `README.md` → AC27.
 - Plan review: Codex unavailable
 
+
+## Tree
+
+| Child | Title | Blocked by | Proves | Tags |
+| :--- | :--- | :--- | :--- | :--- |
+| BFS-2 | Developers persist, lease, and version workspace files safely across concurrent turns | none | AC1, AC2, AC3, AC4, AC8 | `[db, auth]` |
+| BFS-3 | Application turns run bounded virtual shell pipelines and secret-free host actions in memory | BFS-2 | AC6, AC7, AC9 | `[auth]` |
+| BFS-4 | Applications serve scoped sandbox sessions with rolling authentication and ordered change streams | BFS-3 | AC11, AC12, AC14, AC21, AC23, AC24 | `[auth, db]` |
+| BFS-5 | Operators attach local directories and live cloud sandboxes to shared workspaces within resource budgets | BFS-4 | AC5, AC10, AC13, AC15, AC16, AC17, AC18, AC19, AC20, AC25, AC26 | `[e2e, auth]` |
+| BFS-6 | Evaluators adopt zero-dependency packages with complete database, sandbox, and architecture guides | BFS-5 | AC22, AC27 | `[]` |
+
+### Coverage matrix
+
+| Scenario | Child |
+| :--- | :--- |
+| AC1 | BFS-2 |
+| AC2 | BFS-2 |
+| AC3 | BFS-2 |
+| AC4 | BFS-2 |
+| AC5 | BFS-5 |
+| AC6 | BFS-3 |
+| AC7 | BFS-3 |
+| AC8 | BFS-2 |
+| AC9 | BFS-3 |
+| AC10 | BFS-5 |
+| AC11 | BFS-4 |
+| AC12 | BFS-4 |
+| AC13 | BFS-5 |
+| AC14 | BFS-4 |
+| AC15 | BFS-5 |
+| AC16 | BFS-5 |
+| AC17 | BFS-5 |
+| AC18 | BFS-5 |
+| AC19 | BFS-5 |
+| AC20 | BFS-5 |
+| AC21 | BFS-4 |
+| AC22 | BFS-6 |
+| AC23 | BFS-4 |
+| AC24 | BFS-4 |
+| AC25 | BFS-5 |
+| AC26 | BFS-5 |
+| AC27 | BFS-6 |
+
+- **Surfaces:** J1 `@sdk` -> BFS-2 · J1 `@gateway` -> BFS-4 · J1 `@cli` -> BFS-5 · J2 `@sdk` -> BFS-3 · J2 `@gateway` -> BFS-4 · J2 `@cli` -> BFS-5 · J3 `@sdk` -> BFS-4 · J3 `@gateway` -> BFS-4 · J3 `@cli` -> BFS-5 · J4 `@sdk` -> no change · J4 `@gateway` -> BFS-4 · J4 `@cli` -> BFS-5 · J5 `@sdk` -> no change · J5 `@gateway` -> BFS-4 · J5 `@cli` -> BFS-5.
+- **Docs and changelog:** `CHANGELOG.md`, `docs/changelog.md`, `README.md`, `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md` -> BFS-6.
+- **UI library / components:** no UI surface.
+- **Events:** none.
+- **Proof needs:** Docker `local-stack` Postgres -> BFS-2, BFS-3, BFS-4 · live Vercel Sandbox (`@AC25`), live Modal Sandbox (`@AC26`), `ngrok` HTTPS tunnel -> BFS-5.
