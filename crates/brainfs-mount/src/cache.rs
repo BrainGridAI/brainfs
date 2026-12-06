@@ -32,6 +32,8 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "**/target/**",
     ".git/objects/pack/tmp_*",
     "**/.git/objects/pack/tmp_*",
+    ".brainfs.tmp.*",
+    "**/.brainfs.tmp.*",
     "._*",
     "**/._*",
 ];
@@ -132,6 +134,8 @@ pub struct RemoteBlobUpload {
 pub struct RemoteMutation {
     pub op: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

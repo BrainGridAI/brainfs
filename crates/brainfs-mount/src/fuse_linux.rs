@@ -17,10 +17,11 @@ use fuser::{
 };
 
 use crate::XattrReply;
-use crate::sync_watch::WorkspaceStagingDaemon;
+use crate::budget::{OpenSlotPermit, RamReservation};
+use crate::sync_watch::{WorkspaceStagingDaemon, safe_relative_symlink_target};
 
 const ROOT_INO: u64 = 1;
-const ATTR_TTL: Duration = Duration::from_millis(50);
+const ATTR_TTL: Duration = Duration::ZERO;
 
 struct FuseInodeMap {
     ino_to_rel: BTreeMap<u64, PathBuf>,
@@ -51,6 +52,18 @@ impl FuseInodeMap {
         ino
     }
 
+    fn rotate_rel(&mut self, rel: &Path) {
+        if rel.as_os_str().is_empty() {
+            return;
+        }
+        if self.rel_to_ino.contains_key(rel) {
+            let fresh = self.next_ino.fetch_add(1, Ordering::SeqCst);
+            let owned = rel.to_path_buf();
+            self.rel_to_ino.insert(owned.clone(), fresh);
+            self.ino_to_rel.insert(fresh, owned);
+        }
+    }
+
     fn rel_for(&self, ino: u64) -> Option<PathBuf> {
         self.ino_to_rel.get(&ino).cloned()
     }
@@ -74,13 +87,15 @@ impl FuseInodeMap {
 
 struct OpenFdBacking {
     file: Mutex<std::fs::File>,
+    _open_permit: OpenSlotPermit,
+    _ram_reservation: Option<RamReservation>,
 }
 
 #[derive(Debug)]
 pub struct BrainFsLinuxFuse {
     work_dir: PathBuf,
     daemon: Arc<WorkspaceStagingDaemon>,
-    inodes: RwLock<FuseInodeMap>,
+    inodes: Arc<RwLock<FuseInodeMap>>,
     open_fds: RwLock<BTreeMap<u64, OpenFdBacking>>,
     next_fh: AtomicU64,
     mirror_caller_uid: bool,
@@ -88,10 +103,21 @@ pub struct BrainFsLinuxFuse {
 
 impl BrainFsLinuxFuse {
     pub fn new(daemon: Arc<WorkspaceStagingDaemon>, mirror_caller_uid: bool) -> Self {
+        let inodes = Arc::new(RwLock::new(FuseInodeMap::new()));
+        let inodes_for_hook = Arc::clone(&inodes);
+        daemon.set_remote_update_hook(Arc::new(move |rel_str: &str| {
+            let clean = rel_str.trim_matches('/');
+            if !clean.is_empty() {
+                inodes_for_hook
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rotate_rel(Path::new(clean));
+            }
+        }));
         Self {
             work_dir: daemon.work_dir.clone(),
             daemon,
-            inodes: RwLock::new(FuseInodeMap::new()),
+            inodes,
             open_fds: RwLock::new(BTreeMap::new()),
             next_fh: AtomicU64::new(1),
             mirror_caller_uid,
@@ -111,8 +137,13 @@ impl BrainFsLinuxFuse {
         Ok((rel, full))
     }
 
-    fn build_attr(&self, req: &Request, ino: u64, full: &Path) -> Result<FileAttr, Errno> {
-        let meta = std::fs::symlink_metadata(full).map_err(io_to_errno)?;
+    fn build_attr_from_meta(
+        &self,
+        req: &Request,
+        ino: u64,
+        meta: &std::fs::Metadata,
+        size_override: Option<u64>,
+    ) -> FileAttr {
         let kind = if meta.file_type().is_symlink() {
             FileType::Symlink
         } else if meta.is_dir() {
@@ -129,10 +160,16 @@ impl BrainFsLinuxFuse {
         } else {
             unsafe { (libc::geteuid(), libc::getegid()) }
         };
-        Ok(FileAttr {
+        let size = size_override.unwrap_or_else(|| meta.len());
+        let blocks = if size_override.is_some() {
+            size.div_ceil(512)
+        } else {
+            meta.blocks()
+        };
+        FileAttr {
             ino: INodeNo(ino),
-            size: meta.len(),
-            blocks: meta.blocks(),
+            size,
+            blocks,
             atime,
             mtime,
             ctime,
@@ -145,7 +182,17 @@ impl BrainFsLinuxFuse {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        })
+        }
+    }
+
+    fn build_attr(&self, req: &Request, ino: u64, rel: &Path, full: &Path) -> Result<FileAttr, Errno> {
+        let meta = std::fs::symlink_metadata(full).map_err(io_to_errno)?;
+        let size_override = if meta.is_file() {
+            self.daemon.unhydrated_size(&rel.to_string_lossy())
+        } else {
+            None
+        };
+        Ok(self.build_attr_from_meta(req, ino, &meta, size_override))
     }
 }
 
@@ -187,6 +234,12 @@ fn io_to_errno(err: std::io::Error) -> Errno {
 
 impl Filesystem for BrainFsLinuxFuse {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if let Some(s) = name.to_str()
+            && (s.starts_with(".brainfs.tmp.") || s.starts_with("._"))
+        {
+            reply.error(Errno::ENOENT);
+            return;
+        }
         let Ok((parent_rel, parent_full)) = self.resolve_ino(parent) else {
             reply.error(Errno::ENOENT);
             return;
@@ -205,19 +258,30 @@ impl Filesystem for BrainFsLinuxFuse {
             .inodes
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_assign(child_rel);
-        match self.build_attr(req, ino, &child_full) {
+            .get_or_assign(child_rel.clone());
+        match self.build_attr(req, ino, &child_rel, &child_full) {
             Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
 
-    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let Ok((_, full)) = self.resolve_ino(ino) else {
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        if let Some(fh) = fh {
+            let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = fds.get(&fh.0) {
+                let f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(meta) = f.metadata() {
+                    let attr = self.build_attr_from_meta(req, ino.0, &meta, None);
+                    reply.attr(&ATTR_TTL, &attr);
+                    return;
+                }
+            }
+        }
+        let Ok((rel, full)) = self.resolve_ino(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
-        match self.build_attr(req, ino.0, &full) {
+        match self.build_attr(req, ino.0, &rel, &full) {
             Ok(attr) => reply.attr(&ATTR_TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -242,10 +306,19 @@ impl Filesystem for BrainFsLinuxFuse {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let Ok((_, full)) = self.resolve_ino(ino) else {
+        let Ok((rel, full)) = self.resolve_ino(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
+        let rel_str = rel.to_string_lossy().to_string();
+        if size == Some(0) {
+            self.daemon.clear_unhydrated(&rel_str);
+        } else if size.is_some()
+            && let Err(e) = self.daemon.ensure_hydrated_blocking(&rel_str)
+        {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
         if let Some(m) = mode
             && let Err(e) =
                 std::fs::set_permissions(&full, std::fs::Permissions::from_mode(m & 0o7777))
@@ -267,7 +340,7 @@ impl Filesystem for BrainFsLinuxFuse {
                 }
             }
         }
-        match self.build_attr(req, ino.0, &full) {
+        match self.build_attr(req, ino.0, &rel, &full) {
             Ok(attr) => reply.attr(&ATTR_TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -316,8 +389,8 @@ impl Filesystem for BrainFsLinuxFuse {
             .inodes
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_assign(child_rel);
-        match self.build_attr(req, ino, &child_full) {
+            .get_or_assign(child_rel.clone());
+        match self.build_attr(req, ino, &child_rel, &child_full) {
             Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
@@ -334,6 +407,8 @@ impl Filesystem for BrainFsLinuxFuse {
             parent_rel.join(name)
         };
         let child_full = parent_full.join(name);
+        self.daemon
+            .clear_unhydrated(&child_rel.to_string_lossy());
         if let Err(e) = std::fs::remove_file(&child_full) {
             reply.error(io_to_errno(e));
             return;
@@ -385,8 +460,20 @@ impl Filesystem for BrainFsLinuxFuse {
         } else {
             parent_rel.join(link_name)
         };
+        let Some(target_str) = target.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        if target_str.starts_with('/') {
+            reply.error(Errno::EPERM);
+            return;
+        }
+        let Ok(safe_target) = safe_relative_symlink_target(&child_rel.to_string_lossy(), target_str) else {
+            reply.error(Errno::EPERM);
+            return;
+        };
         let child_full = parent_full.join(link_name);
-        if let Err(e) = std::os::unix::fs::symlink(target, &child_full) {
+        if let Err(e) = std::os::unix::fs::symlink(&safe_target, &child_full) {
             reply.error(io_to_errno(e));
             return;
         }
@@ -394,8 +481,8 @@ impl Filesystem for BrainFsLinuxFuse {
             .inodes
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_assign(child_rel);
-        match self.build_attr(req, ino, &child_full) {
+            .get_or_assign(child_rel.clone());
+        match self.build_attr(req, ino, &child_rel, &child_full) {
             Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
@@ -430,6 +517,12 @@ impl Filesystem for BrainFsLinuxFuse {
         } else {
             to_dir_rel.join(newname)
         };
+        let from_str = from_rel.to_string_lossy().to_string();
+        if let Err(e) = self.daemon.ensure_hydrated_blocking(&from_str) {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
+        self.daemon.clear_unhydrated(&to_rel.to_string_lossy());
         if let Err(e) = std::fs::rename(from_dir_full.join(name), to_dir_full.join(newname)) {
             reply.error(io_to_errno(e));
             return;
@@ -453,10 +546,26 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.error(Errno::ENOENT);
             return;
         };
+        let open_permit = match self.daemon.core.budget().acquire_open_slot() {
+            Ok(p) => p,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.os_errno()));
+                return;
+            }
+        };
+
         let raw_flags = flags.0;
         let acc = raw_flags & libc::O_ACCMODE;
         let want_write = acc == libc::O_WRONLY || acc == libc::O_RDWR;
         let truncate = (raw_flags & libc::O_TRUNC) != 0;
+
+        let rel_plain = rel.to_string_lossy().to_string();
+        if want_write && truncate {
+            self.daemon.clear_unhydrated(&rel_plain);
+        } else if let Err(e) = self.daemon.ensure_hydrated_blocking(&rel_plain) {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
 
         let mut oo = std::fs::OpenOptions::new();
         oo.read(acc != libc::O_WRONLY || !want_write);
@@ -471,12 +580,25 @@ impl Filesystem for BrainFsLinuxFuse {
             }
         };
 
-        let rel_str = format!("/{}", rel.to_string_lossy());
+        let rel_str = format!("/{}", rel_plain);
         let is_proj = self.daemon.lookup_projected_tool(&rel_str).is_some();
+        let ram_reservation = if !want_write && !is_proj {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            match self.daemon.core.budget().reserve_ram_bytes(file_len) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    reply.error(Errno::from_i32(e.os_errno()));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let fopen_flags = if is_proj {
             FopenFlags::FOPEN_DIRECT_IO
         } else {
-            FopenFlags::FOPEN_KEEP_CACHE
+            FopenFlags::empty()
         };
 
         let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
@@ -487,6 +609,8 @@ impl Filesystem for BrainFsLinuxFuse {
                 fh,
                 OpenFdBacking {
                     file: Mutex::new(file),
+                    _open_permit: open_permit,
+                    _ram_reservation: ram_reservation,
                 },
             );
         reply.opened(FileHandle(fh), fopen_flags);
@@ -508,6 +632,13 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.error(Errno::ENOENT);
             return;
         };
+        let open_permit = match self.daemon.core.budget().acquire_open_slot() {
+            Ok(p) => p,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.os_errno()));
+                return;
+            }
+        };
         let child_rel = if parent_rel.as_os_str().is_empty() {
             PathBuf::from(name)
         } else {
@@ -517,6 +648,13 @@ impl Filesystem for BrainFsLinuxFuse {
 
         let excl = (flags & libc::O_EXCL) != 0;
         let trunc = (flags & libc::O_TRUNC) != 0;
+        let child_rel_str = child_rel.to_string_lossy().to_string();
+        if trunc || excl {
+            self.daemon.clear_unhydrated(&child_rel_str);
+        } else if let Err(e) = self.daemon.ensure_hydrated_blocking(&child_rel_str) {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
 
         let mut oo = std::fs::OpenOptions::new();
         oo.read(true).write(true);
@@ -542,8 +680,8 @@ impl Filesystem for BrainFsLinuxFuse {
             .inodes
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_assign(child_rel);
-        let attr = match self.build_attr(req, ino, &child_full) {
+            .get_or_assign(child_rel.clone());
+        let attr = match self.build_attr(req, ino, &child_rel, &child_full) {
             Ok(a) => a,
             Err(e) => {
                 reply.error(e);
@@ -559,6 +697,8 @@ impl Filesystem for BrainFsLinuxFuse {
                 fh,
                 OpenFdBacking {
                     file: Mutex::new(file),
+                    _open_permit: open_permit,
+                    _ram_reservation: None,
                 },
             );
         reply.created(
@@ -566,7 +706,7 @@ impl Filesystem for BrainFsLinuxFuse {
             &attr,
             Generation(0),
             FileHandle(fh),
-            FopenFlags::FOPEN_KEEP_CACHE,
+            FopenFlags::empty(),
         );
     }
 
@@ -600,10 +740,14 @@ impl Filesystem for BrainFsLinuxFuse {
         }
         drop(fds);
 
-        let Ok((_, full)) = self.resolve_ino(ino) else {
+        let Ok((rel, full)) = self.resolve_ino(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(e) = self.daemon.ensure_hydrated_blocking(&rel.to_string_lossy()) {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
         match std::fs::File::open(&full) {
             Ok(mut f) => {
                 if let Err(e) = f.seek(SeekFrom::Start(offset)) {
@@ -651,10 +795,14 @@ impl Filesystem for BrainFsLinuxFuse {
         }
         drop(fds);
 
-        let Ok((_, full)) = self.resolve_ino(ino) else {
+        let Ok((rel, full)) = self.resolve_ino(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Err(e) = self.daemon.ensure_hydrated_blocking(&rel.to_string_lossy()) {
+            reply.error(Errno::from_i32(e.os_errno()));
+            return;
+        }
         match std::fs::OpenOptions::new().write(true).open(&full) {
             Ok(mut f) => {
                 if let Err(e) = f.seek(SeekFrom::Start(offset)) {
@@ -761,6 +909,7 @@ impl Filesystem for BrainFsLinuxFuse {
         let mut names: Vec<String> = rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with(".brainfs.tmp.") && !n.starts_with("._"))
             .collect();
         names.sort();
 
@@ -787,26 +936,20 @@ impl Filesystem for BrainFsLinuxFuse {
             }
         }
 
-        for (idx, (entry_ino, ft, name)) in items.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(entry_ino), (idx + 1) as u64, ft, name) {
+        for (idx, (child_ino, ft, name)) in items.into_iter().enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(child_ino), (idx + 1) as u64, ft, name) {
                 break;
             }
         }
         reply.ok();
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        if self.resolve_ino(ino).is_ok() {
-            reply.ok();
-        } else {
-            reply.error(Errno::ENOENT);
-        }
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        reply.ok();
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(
-            1_048_576, 524_288, 524_288, 1_000_000, 900_000, 4096, 255, 4096,
-        );
+        reply.statfs(1_000_000, 500_000, 500_000, 1_000_000, 500_000, 4096, 255, 0);
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {

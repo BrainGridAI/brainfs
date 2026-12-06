@@ -88,7 +88,7 @@ if (claim) {
 }
 ```
 
-If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
+If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
 
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 

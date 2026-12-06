@@ -751,6 +751,7 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                         vec![RemoteMutation {
                             op: "write".to_string(),
                             path: rel_ws.clone(),
+                            from_path: None,
                             sha256: Some(sha),
                             byte_size: Some(bytes.len() as u64),
                             mode: Some(MODE_FILE_DEFAULT),

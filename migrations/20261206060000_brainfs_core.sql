@@ -196,6 +196,7 @@ DECLARE
   v_symlink_target text;
   v_commit_id bigint;
   v_new_used_bytes bigint;
+  v_dest_exists boolean;
   v_claim record;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0));
@@ -311,6 +312,8 @@ BEGIN
 
   -- Pass 2: apply inside a subtransaction so quota overflow rolls back cleanly
   BEGIN
+    v_new_used_bytes := v_ws.used_bytes;
+
     INSERT INTO fs_commits (
       workspace_id,
       parent_commit_id,
@@ -344,6 +347,13 @@ BEGIN
         SELECT * INTO v_current
         FROM fs_files
         WHERE workspace_id = p_workspace_id AND path = v_path;
+        v_dest_exists := FOUND;
+
+        IF v_dest_exists THEN
+          v_new_used_bytes := v_new_used_bytes - v_current.byte_size + v_byte_size;
+        ELSE
+          v_new_used_bytes := v_new_used_bytes + v_byte_size;
+        END IF;
 
         INSERT INTO fs_files (
           workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
@@ -363,11 +373,6 @@ BEGIN
             pending_until = NULL
         WHERE sha256 = v_sha256;
 
-        IF FOUND AND v_current.sha256 IS NOT NULL THEN
-          -- Decrement live fs_files ref on overwritten blob; commit_changes keeps +1 for previous_sha256
-          NULL;
-        END IF;
-
         INSERT INTO fs_commit_changes (
           commit_id, workspace_id, path, previous_path, op, sha256, previous_sha256, mode, symlink_target, byte_size
         ) VALUES (
@@ -377,7 +382,7 @@ BEGIN
           NULL,
           'write',
           v_sha256,
-          CASE WHEN v_current.workspace_id IS NOT NULL THEN v_current.sha256 ELSE NULL END,
+          CASE WHEN v_dest_exists THEN v_current.sha256 ELSE NULL END,
           v_mode,
           v_symlink_target,
           v_byte_size
@@ -395,6 +400,8 @@ BEGIN
         WHERE workspace_id = p_workspace_id AND path = v_path;
 
         IF FOUND THEN
+          v_new_used_bytes := v_new_used_bytes - v_current.byte_size;
+
           DELETE FROM fs_files
           WHERE workspace_id = p_workspace_id AND path = v_path;
 
@@ -425,6 +432,21 @@ BEGIN
         SELECT * INTO v_current
         FROM fs_files
         WHERE workspace_id = p_workspace_id AND path = v_path;
+        v_dest_exists := FOUND;
+
+        v_byte_size := COALESCE((v_mut->>'byteSize')::bigint, v_source.byte_size);
+        IF v_from_path = v_path THEN
+          v_new_used_bytes := v_new_used_bytes - v_source.byte_size + v_byte_size;
+        ELSIF v_copy_source THEN
+          v_new_used_bytes := v_new_used_bytes
+            - (CASE WHEN v_dest_exists THEN v_current.byte_size ELSE 0 END)
+            + v_byte_size;
+        ELSE
+          v_new_used_bytes := v_new_used_bytes
+            - v_source.byte_size
+            - (CASE WHEN v_dest_exists THEN v_current.byte_size ELSE 0 END)
+            + v_byte_size;
+        END IF;
 
         IF NOT v_copy_source AND v_from_path <> v_path THEN
           DELETE FROM fs_files
@@ -437,7 +459,7 @@ BEGIN
           p_workspace_id,
           v_path,
           COALESCE(v_mut->>'sha256', v_source.sha256),
-          COALESCE((v_mut->>'byteSize')::bigint, v_source.byte_size),
+          v_byte_size,
           COALESCE((v_mut->>'mode')::integer, v_source.mode),
           COALESCE(v_mut->>'symlinkTarget', v_source.symlink_target),
           v_commit_id,
@@ -460,10 +482,10 @@ BEGIN
           v_from_path,
           'rename',
           COALESCE(v_mut->>'sha256', v_source.sha256),
-          COALESCE(CASE WHEN v_current.workspace_id IS NOT NULL THEN v_current.sha256 ELSE NULL END, v_source.sha256),
+          COALESCE(CASE WHEN v_dest_exists THEN v_current.sha256 ELSE NULL END, v_source.sha256),
           COALESCE((v_mut->>'mode')::integer, v_source.mode),
           COALESCE(v_mut->>'symlinkTarget', v_source.symlink_target),
-          COALESCE((v_mut->>'byteSize')::bigint, v_source.byte_size)
+          v_byte_size
         )
         ON CONFLICT (commit_id, path) DO UPDATE SET
           previous_path = EXCLUDED.previous_path,
@@ -474,10 +496,6 @@ BEGIN
           byte_size = EXCLUDED.byte_size;
       END IF;
     END LOOP;
-
-    SELECT COALESCE(SUM(byte_size), 0) INTO v_new_used_bytes
-    FROM fs_files
-    WHERE workspace_id = p_workspace_id;
 
     IF v_new_used_bytes > v_ws.max_bytes THEN
       RAISE EXCEPTION 'BRAINFS_QUOTA_EXCEEDED:%:%', v_new_used_bytes, v_ws.max_bytes;

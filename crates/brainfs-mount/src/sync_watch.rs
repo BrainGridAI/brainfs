@@ -8,7 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use brainfs_core::history::CommitEvent;
 use brainfs_core::projection::ProjectionEntry;
-use brainfs_core::vfs::{MODE_FILE_DEFAULT, MODE_SYMLINK, sha256_hex};
+use brainfs_core::vfs::{
+    MODE_FILE_DEFAULT, MODE_SYMLINK, PathViolationContext, resolve_symlink_rel, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
 
-use crate::budget::MountBudgetConfig;
+use crate::budget::{MountBudgetConfig, MountErrno};
 use crate::cache::{
     BrainFsIgnore, GatewayRemoteClient, GatewayTokenBundle, RemoteBlobUpload, RemoteMutation,
     RemoteTreeSnapshot,
@@ -47,6 +49,15 @@ struct BaselineEntry {
     mtime_nsec: u32,
 }
 
+#[derive(Debug, Clone)]
+struct UnhydratedEntry {
+    sha256: String,
+    byte_size: u64,
+    mode: i32,
+}
+
+type RemoteUpdateHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct WorkspaceStagingDaemon {
     pub workspace_id: String,
     pub backend_label: String,
@@ -57,8 +68,11 @@ pub struct WorkspaceStagingDaemon {
     pub brainfs_exe: PathBuf,
     pub client: GatewayRemoteClient,
     pub core: Arc<MountVfsCore>,
+    rt_handle: tokio::runtime::Handle,
     baseline: AsyncMutex<BTreeMap<String, BaselineEntry>>,
+    unhydrated: Mutex<BTreeMap<String, UnhydratedEntry>>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
+    remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
     head_commit: Mutex<i64>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -117,8 +131,11 @@ impl WorkspaceStagingDaemon {
             brainfs_exe: exe,
             client,
             core,
+            rt_handle: tokio::runtime::Handle::current(),
             baseline: AsyncMutex::new(BTreeMap::new()),
+            unhydrated: Mutex::new(BTreeMap::new()),
             projected_tools: Mutex::new(BTreeMap::new()),
+            remote_update_hook: Mutex::new(None),
             head_commit: Mutex::new(snapshot.head_commit_id),
             shutdown_tx,
         });
@@ -127,6 +144,24 @@ impl WorkspaceStagingDaemon {
             .materialize_initial_tree(&snapshot, lazy_hydrate)
             .await?;
         Ok(daemon)
+    }
+
+    pub fn set_remote_update_hook(&self, hook: RemoteUpdateHook) {
+        *self
+            .remote_update_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn notify_remote_path_updated(&self, rel_path: &str) {
+        let hook = self
+            .remote_update_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(rel_path);
+        }
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -157,10 +192,95 @@ impl WorkspaceStagingDaemon {
             .cloned()
     }
 
+    pub fn unhydrated_size(&self, rel_path: &str) -> Option<u64> {
+        let cleaned = rel_path.trim_matches('/');
+        self.unhydrated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cleaned)
+            .map(|u| u.byte_size)
+    }
+
+    pub fn clear_unhydrated(&self, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/');
+        self.unhydrated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cleaned);
+    }
+
+    pub fn ensure_hydrated_blocking(&self, rel_path: &str) -> Result<(), MountErrno> {
+        let cleaned = rel_path.trim_matches('/');
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let is_pending = self
+            .unhydrated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(cleaned);
+        if !is_pending {
+            return Ok(());
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| self.rt_handle.block_on(self.ensure_hydrated(cleaned)))
+        } else {
+            self.rt_handle.block_on(self.ensure_hydrated(cleaned))
+        }
+    }
+
+    pub async fn ensure_hydrated(&self, rel_path: &str) -> Result<(), MountErrno> {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let info = {
+            self.unhydrated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cleaned)
+                .cloned()
+        };
+        let Some(info) = info else {
+            return Ok(());
+        };
+
+        let bytes = self.core.cache().get_or_hydrate(&info.sha256).await?;
+
+        let mut base = self.baseline.lock().await;
+        let still_unhydrated = {
+            let mut u = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
+            if u.get(&cleaned).is_some_and(|cur| cur.sha256 == info.sha256) {
+                u.remove(&cleaned);
+                true
+            } else {
+                false
+            }
+        };
+        if still_unhydrated {
+            let dest = self.work_dir.join(&cleaned);
+            write_file_with_mode(&dest, bytes.as_slice(), info.mode as u32)
+                .map_err(|_| MountErrno::Eio)?;
+            let (ms, mn) = read_mtime(&dest);
+            base.insert(
+                cleaned,
+                BaselineEntry {
+                    sha256: info.sha256,
+                    byte_size: bytes.len() as u64,
+                    mode: info.mode,
+                    symlink_target: None,
+                    mtime_secs: ms,
+                    mtime_nsec: mn,
+                },
+            );
+        }
+        Ok(())
+    }
+
     async fn materialize_initial_tree(
         &self,
         snapshot: &RemoteTreeSnapshot,
-        _lazy_hydrate: bool,
+        lazy_hydrate: bool,
     ) -> Result<(), String> {
         let mut base = self.baseline.lock().await;
 
@@ -171,6 +291,10 @@ impl WorkspaceStagingDaemon {
                 .fetch_blob_bytes(&ignore_entry.sha256, None)
                 .await
         {
+            let _ = self
+                .core
+                .cache()
+                .put_clean_blob(&ignore_entry.sha256, bytes.clone());
             let ignore = BrainFsIgnore::from_ignore_file_text(&String::from_utf8_lossy(&bytes));
             self.core.set_ignore(ignore);
         }
@@ -182,8 +306,9 @@ impl WorkspaceStagingDaemon {
                     .map_err(|e| format!("mkdir '{}' failed: {e}", parent.display()))?;
             }
             if let Some(ref target) = entry.symlink_target {
+                let safe_target = safe_relative_symlink_target(&entry.path, target)?;
                 let _ = std::fs::remove_file(&dest);
-                std::os::unix::fs::symlink(target, &dest)
+                std::os::unix::fs::symlink(&safe_target, &dest)
                     .map_err(|e| format!("symlink '{}' failed: {e}", dest.display()))?;
                 let (mtime_secs, mtime_nsec) = read_mtime(&dest);
                 base.insert(
@@ -192,7 +317,46 @@ impl WorkspaceStagingDaemon {
                         sha256: entry.sha256.clone(),
                         byte_size: entry.byte_size,
                         mode: MODE_SYMLINK,
-                        symlink_target: Some(target.clone()),
+                        symlink_target: Some(safe_target),
+                        mtime_secs,
+                        mtime_nsec,
+                    },
+                );
+            } else if let Some(cached) = self.core.cache().get_if_cached(&entry.sha256) {
+                write_file_with_mode(&dest, cached.as_slice(), entry.mode as u32)?;
+                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                base.insert(
+                    entry.path.clone(),
+                    BaselineEntry {
+                        sha256: entry.sha256.clone(),
+                        byte_size: cached.len() as u64,
+                        mode: entry.mode,
+                        symlink_target: None,
+                        mtime_secs,
+                        mtime_nsec,
+                    },
+                );
+            } else if lazy_hydrate {
+                write_file_with_mode(&dest, &[], entry.mode as u32)?;
+                let (mtime_secs, mtime_nsec) = read_mtime(&dest);
+                self.unhydrated
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        entry.path.clone(),
+                        UnhydratedEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: entry.byte_size,
+                            mode: entry.mode,
+                        },
+                    );
+                base.insert(
+                    entry.path.clone(),
+                    BaselineEntry {
+                        sha256: entry.sha256.clone(),
+                        byte_size: entry.byte_size,
+                        mode: entry.mode,
+                        symlink_target: None,
                         mtime_secs,
                         mtime_nsec,
                     },
@@ -268,17 +432,21 @@ impl WorkspaceStagingDaemon {
                 continue;
             }
             let dest = self.work_dir.join(&rel);
+            let was_unhydrated = self.unhydrated_size(&rel).is_some();
 
             // Do not clobber uncommitted local edits on this path
             if let Some(prev_base) = base.get(&rel)
+                && !is_unhydrated_placeholder(&dest, prev_base, was_unhydrated)
                 && is_locally_modified(&dest, prev_base)
             {
                 continue;
             }
 
             if ch.op == "delete" {
+                self.clear_unhydrated(&rel);
                 let _ = std::fs::remove_file(&dest);
                 base.remove(&rel);
+                self.notify_remote_path_updated(&rel);
                 continue;
             }
 
@@ -287,8 +455,10 @@ impl WorkspaceStagingDaemon {
             {
                 let prev_rel = prev_p.trim_matches('/');
                 if prev_rel != rel {
+                    self.clear_unhydrated(prev_rel);
                     let _ = std::fs::remove_file(self.work_dir.join(prev_rel));
                     base.remove(prev_rel);
+                    self.notify_remote_path_updated(prev_rel);
                 }
             }
 
@@ -296,23 +466,29 @@ impl WorkspaceStagingDaemon {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Some(ref target) = ch.symlink_target {
+                let Ok(safe_target) = safe_relative_symlink_target(&rel, target) else {
+                    continue;
+                };
+                self.clear_unhydrated(&rel);
                 let _ = std::fs::remove_file(&dest);
-                let _ = std::os::unix::fs::symlink(target, &dest);
+                let _ = std::os::unix::fs::symlink(&safe_target, &dest);
                 let (ms, mn) = read_mtime(&dest);
+                self.notify_remote_path_updated(&rel);
                 base.insert(
                     rel,
                     BaselineEntry {
                         sha256: ch.sha256.clone().unwrap_or_default(),
                         byte_size: ch.byte_size,
                         mode: MODE_SYMLINK,
-                        symlink_target: Some(target.clone()),
+                        symlink_target: Some(safe_target),
                         mtime_secs: ms,
                         mtime_nsec: mn,
                     },
                 );
             } else if let Some(ref sha) = ch.sha256 {
                 // Skip network download when local file already matches new sha256 (e.g. our own commit!)
-                if let Ok(local_bytes) = std::fs::read(&dest)
+                if !was_unhydrated
+                    && let Ok(local_bytes) = std::fs::read(&dest)
                     && sha256_hex(&local_bytes) == *sha
                 {
                     let (ms, mn) = read_mtime(&dest);
@@ -329,10 +505,18 @@ impl WorkspaceStagingDaemon {
                     );
                     continue;
                 }
-                let bytes = self.client.fetch_blob_bytes(sha, None).await?;
-                let _ = self.core.cache().put_clean_blob(sha, bytes.clone());
+                let bytes = match self.core.cache().get_if_cached(sha) {
+                    Some(b) => b.as_ref().clone(),
+                    None => {
+                        let fetched = self.client.fetch_blob_bytes(sha, None).await?;
+                        let _ = self.core.cache().put_clean_blob(sha, fetched.clone());
+                        fetched
+                    }
+                };
+                self.clear_unhydrated(&rel);
                 write_file_with_mode(&dest, &bytes, ch.mode as u32)?;
                 let (ms, mn) = read_mtime(&dest);
+                self.notify_remote_path_updated(&rel);
                 base.insert(
                     rel,
                     BaselineEntry {
@@ -361,7 +545,9 @@ impl WorkspaceStagingDaemon {
                 continue;
             }
             let dest = self.work_dir.join(&entry.path);
+            let was_unhydrated = self.unhydrated_size(&entry.path).is_some();
             if let Some(prev_base) = base.get(&entry.path)
+                && !is_unhydrated_placeholder(&dest, prev_base, was_unhydrated)
                 && is_locally_modified(&dest, prev_base)
             {
                 continue;
@@ -370,28 +556,41 @@ impl WorkspaceStagingDaemon {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Some(ref target) = entry.symlink_target {
+                let Ok(safe_target) = safe_relative_symlink_target(&entry.path, target) else {
+                    continue;
+                };
+                self.clear_unhydrated(&entry.path);
                 let _ = std::fs::remove_file(&dest);
-                let _ = std::os::unix::fs::symlink(target, &dest);
+                let _ = std::os::unix::fs::symlink(&safe_target, &dest);
                 let (ms, mn) = read_mtime(&dest);
+                self.notify_remote_path_updated(&entry.path);
                 base.insert(
                     entry.path.clone(),
                     BaselineEntry {
                         sha256: entry.sha256.clone(),
                         byte_size: entry.byte_size,
                         mode: MODE_SYMLINK,
-                        symlink_target: Some(target.clone()),
+                        symlink_target: Some(safe_target),
                         mtime_secs: ms,
                         mtime_nsec: mn,
                     },
                 );
             } else {
-                let bytes = self.client.fetch_blob_bytes(&entry.sha256, None).await?;
-                let _ = self
-                    .core
-                    .cache()
-                    .put_clean_blob(&entry.sha256, bytes.clone());
+                let bytes = match self.core.cache().get_if_cached(&entry.sha256) {
+                    Some(b) => b.as_ref().clone(),
+                    None => {
+                        let fetched = self.client.fetch_blob_bytes(&entry.sha256, None).await?;
+                        let _ = self
+                            .core
+                            .cache()
+                            .put_clean_blob(&entry.sha256, fetched.clone());
+                        fetched
+                    }
+                };
+                self.clear_unhydrated(&entry.path);
                 write_file_with_mode(&dest, &bytes, entry.mode as u32)?;
                 let (ms, mn) = read_mtime(&dest);
+                self.notify_remote_path_updated(&entry.path);
                 base.insert(
                     entry.path.clone(),
                     BaselineEntry {
@@ -419,6 +618,13 @@ impl WorkspaceStagingDaemon {
 
     pub async fn count_dirty_files(&self) -> usize {
         let base = self.baseline.lock().await;
+        let unhydrated_keys: BTreeSet<String> = self
+            .unhydrated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         let ignore = self.refresh_ignore_if_present();
         let proj_paths: BTreeSet<String> = self
             .projected_tools
@@ -434,6 +640,9 @@ impl WorkspaceStagingDaemon {
             match base.get(rel) {
                 None => count += 1,
                 Some(b) => {
+                    if is_unhydrated_placeholder(path, b, unhydrated_keys.contains(rel)) {
+                        continue;
+                    }
                     if is_locally_modified(path, b) {
                         count += 1;
                     }
@@ -454,6 +663,13 @@ impl WorkspaceStagingDaemon {
         self.catch_up_remote_tree().await?;
 
         let mut base = self.baseline.lock().await;
+        let unhydrated_keys: BTreeSet<String> = self
+            .unhydrated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         let ignore = self.refresh_ignore_if_present();
         let proj_paths: BTreeSet<String> = self
             .projected_tools
@@ -486,25 +702,46 @@ impl WorkspaceStagingDaemon {
         let mut next_baseline_updates: Vec<(String, BaselineEntry)> = Vec::new();
         let mut deleted_keys: Vec<String> = Vec::new();
 
+        // Track deleted regular files by sha256 so local `mv` / `git mv` emits `op='rename'`
+        let mut deleted_candidates_by_sha: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut unmatched_deletes: BTreeMap<String, String> = BTreeMap::new();
+        for (rel, b) in base.iter() {
+            if !ignore.is_ignored(rel) && !proj_paths.contains(rel) && !disk_files.contains_key(rel)
+            {
+                if b.symlink_target.is_none() {
+                    deleted_candidates_by_sha
+                        .entry(b.sha256.clone())
+                        .or_default()
+                        .push(rel.clone());
+                }
+                unmatched_deletes.insert(rel.clone(), b.sha256.clone());
+                deleted_keys.push(rel.clone());
+            }
+        }
+
         for (rel, full_path) in &disk_files {
             let meta = match std::fs::symlink_metadata(full_path) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
 
-            if let Some(b) = base.get(rel)
-                && !is_locally_modified(full_path, b)
-            {
-                continue;
+            if let Some(b) = base.get(rel) {
+                if is_unhydrated_placeholder(full_path, b, unhydrated_keys.contains(rel)) {
+                    continue;
+                }
+                if !is_locally_modified(full_path, b) {
+                    continue;
+                }
             }
 
             let expected_sha = base.get(rel).map(|b| b.sha256.clone());
 
             if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(full_path)
+                let raw_target = std::fs::read_link(full_path)
                     .map_err(|e| format!("read_link '{}' failed: {e}", full_path.display()))?
                     .to_string_lossy()
                     .to_string();
+                let target = safe_relative_symlink_target(rel, &raw_target)?;
                 let raw = target.as_bytes();
                 let sha = sha256_hex(raw);
                 uploads_by_sha
@@ -513,6 +750,7 @@ impl WorkspaceStagingDaemon {
                 mutations.push(RemoteMutation {
                     op: "write".to_string(),
                     path: rel.clone(),
+                    from_path: None,
                     sha256: Some(sha.clone()),
                     byte_size: Some(raw.len() as u64),
                     mode: Some(MODE_SYMLINK),
@@ -556,19 +794,50 @@ impl WorkspaceStagingDaemon {
                     continue;
                 }
                 let mode = file_mode_from_meta(&meta);
-                uploads_by_sha
-                    .entry(sha.clone())
-                    .or_insert_with(|| BASE64_STD.encode(&bytes));
-                mutations.push(RemoteMutation {
-                    op: "write".to_string(),
-                    path: rel.clone(),
-                    sha256: Some(sha.clone()),
-                    byte_size: Some(bytes.len() as u64),
-                    mode: Some(mode),
-                    symlink_target: None,
-                    check_expected: true,
-                    expected_sha256: expected_sha,
-                });
+
+                let renamed_from = if expected_sha.is_none() {
+                    deleted_candidates_by_sha
+                        .get_mut(&sha)
+                        .and_then(|list| {
+                            if list.is_empty() {
+                                None
+                            } else {
+                                Some(list.remove(0))
+                            }
+                        })
+                } else {
+                    None
+                };
+
+                if let Some(from_rel) = renamed_from {
+                    unmatched_deletes.remove(&from_rel);
+                    mutations.push(RemoteMutation {
+                        op: "rename".to_string(),
+                        path: rel.clone(),
+                        from_path: Some(from_rel),
+                        sha256: Some(sha.clone()),
+                        byte_size: Some(bytes.len() as u64),
+                        mode: Some(mode),
+                        symlink_target: None,
+                        check_expected: false,
+                        expected_sha256: None,
+                    });
+                } else {
+                    uploads_by_sha
+                        .entry(sha.clone())
+                        .or_insert_with(|| BASE64_STD.encode(&bytes));
+                    mutations.push(RemoteMutation {
+                        op: "write".to_string(),
+                        path: rel.clone(),
+                        from_path: None,
+                        sha256: Some(sha.clone()),
+                        byte_size: Some(bytes.len() as u64),
+                        mode: Some(mode),
+                        symlink_target: None,
+                        check_expected: true,
+                        expected_sha256: expected_sha,
+                    });
+                }
                 let (ms, mn) = read_mtime(full_path);
                 next_baseline_updates.push((
                     rel.clone(),
@@ -584,21 +853,18 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        for (rel, b) in base.iter() {
-            if !ignore.is_ignored(rel) && !proj_paths.contains(rel) && !disk_files.contains_key(rel)
-            {
-                mutations.push(RemoteMutation {
-                    op: "delete".to_string(),
-                    path: rel.clone(),
-                    sha256: None,
-                    byte_size: None,
-                    mode: None,
-                    symlink_target: None,
-                    check_expected: true,
-                    expected_sha256: Some(b.sha256.clone()),
-                });
-                deleted_keys.push(rel.clone());
-            }
+        for (rel, old_sha) in unmatched_deletes {
+            mutations.push(RemoteMutation {
+                op: "delete".to_string(),
+                path: rel,
+                from_path: None,
+                sha256: None,
+                byte_size: None,
+                mode: None,
+                symlink_target: None,
+                check_expected: true,
+                expected_sha256: Some(old_sha),
+            });
         }
 
         if mutations.is_empty() {
@@ -623,9 +889,11 @@ impl WorkspaceStagingDaemon {
             .await?;
 
         for (k, v) in next_baseline_updates {
+            self.clear_unhydrated(&k);
             base.insert(k, v);
         }
         for del in deleted_keys {
+            self.clear_unhydrated(&del);
             base.remove(&del);
         }
         self.set_head_commit_id(outcome.head_commit_id);
@@ -770,6 +1038,27 @@ impl WorkspaceStagingDaemon {
         } else {
             BrainFsIgnore::default()
         }
+    }
+}
+
+pub fn safe_relative_symlink_target(rel_link_path: &str, raw_target: &str) -> Result<String, String> {
+    let cleaned_link = rel_link_path.trim_matches('/');
+    let resolved_rel =
+        resolve_symlink_rel(cleaned_link, raw_target, PathViolationContext::Read)
+            .map_err(|e| format!("symlink target '{raw_target}' escapes workspace root: {e}"))?;
+    if !raw_target.starts_with('/') {
+        return Ok(raw_target.to_string());
+    }
+    let depth = cleaned_link.split('/').filter(|s| !s.is_empty()).count().saturating_sub(1);
+    if depth == 0 {
+        Ok(resolved_rel)
+    } else {
+        let mut prefix = String::new();
+        for _ in 0..depth {
+            prefix.push_str("../");
+        }
+        prefix.push_str(&resolved_rel);
+        Ok(prefix)
     }
 }
 
@@ -929,11 +1218,11 @@ fn walk_dir_rec(
     projected: &BTreeSet<String>,
     out: &mut BTreeMap<String, PathBuf>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    for item in entries.flatten() {
-        let p = item.path();
+    for entry in rd.flatten() {
+        let p = entry.path();
         let Ok(rel_os) = p.strip_prefix(base) else {
             continue;
         };
@@ -954,6 +1243,20 @@ fn walk_dir_rec(
             out.insert(rel, p);
         }
     }
+}
+
+fn is_unhydrated_placeholder(path: &Path, base: &BaselineEntry, is_marked_unhydrated: bool) -> bool {
+    if !is_marked_unhydrated {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || meta.len() != 0 {
+        return false;
+    }
+    let (ms, mn) = mtime_from_meta(&meta);
+    ms == base.mtime_secs && mn == base.mtime_nsec
 }
 
 fn is_locally_modified(path: &Path, base: &BaselineEntry) -> bool {
@@ -984,18 +1287,24 @@ fn is_locally_modified(path: &Path, base: &BaselineEntry) -> bool {
 }
 
 fn write_file_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && (meta.permissions().mode() & 0o200 == 0 || meta.file_type().is_symlink())
-    {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::write(dest, bytes).map_err(|e| format!("write '{}' failed: {e}", dest.display()))?;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".brainfs.tmp.{}", Uuid::new_v4().simple()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write tmp '{}' failed: {e}", tmp.display()))?;
     let clean_mode = if mode == 0 {
         MODE_FILE_DEFAULT as u32
     } else {
         mode & 0o777
     };
-    let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(clean_mode));
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(clean_mode));
+    if let Ok(meta) = std::fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(dest);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename '{}' -> '{}' failed: {e}", tmp.display(), dest.display()));
+    }
     Ok(())
 }
 

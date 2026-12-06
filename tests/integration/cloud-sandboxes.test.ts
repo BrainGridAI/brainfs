@@ -321,6 +321,7 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
   }
 
   const deadline = Date.now() + 25_000;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
   while (Date.now() < deadline) {
     try {
       execFileSync(
@@ -328,12 +329,17 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
         ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_cli_test"],
         { stdio: "ignore", env: DOCKER_ENV },
       );
+      execFileSync(
+        "docker",
+        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_cli_test", "-c", "SELECT 1"],
+        { stdio: "ignore", env: DOCKER_ENV },
+      );
       return {
         containerId: cid,
         url: `postgres://postgres:postgres@127.0.0.1:${hostPort}/brainfs_cli_test`,
       };
     } catch {
-      execFileSync("sleep", ["0.2"]);
+      Atomics.wait(sleepBuf, 0, 0, 200);
     }
   }
   throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");

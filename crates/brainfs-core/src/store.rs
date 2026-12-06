@@ -713,13 +713,17 @@ impl BrainFsStore for PostgresStore {
             })?;
         let rows = match rel_prefix {
             Some(prefix) if !prefix.is_empty() => {
-                let sub_like = format!("{}/%", prefix.trim_end_matches('/'));
                 let exact = prefix.trim_end_matches('/').to_string();
+                let escaped = exact
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let sub_like = format!("{escaped}/%");
                 client
                     .query(
                         "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
                          FROM fs_files
-                         WHERE workspace_id = $1 AND (path = $2 OR path LIKE $3)
+                         WHERE workspace_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\')
                          ORDER BY path ASC",
                         &[&workspace_id, &exact, &sub_like],
                     )
@@ -800,7 +804,7 @@ impl BrainFsStore for PostgresStore {
             .map_err(|e| BrainFsError::Storage(format!("start gc transaction failed: {e}")))?;
 
         tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))",
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
             &[&workspace_id],
         )
         .await

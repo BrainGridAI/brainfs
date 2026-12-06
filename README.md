@@ -4,8 +4,8 @@
 
 One five-crate Rust workspace compiles into two deliverables:
 
-1. **`brainfs` on npm** (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`brainfs`), Vercel AI SDK tools (`brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`brainfs/gateway`).
-2. **`brainfs` CLI binary** (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
+1. `brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`brainfs`), Vercel AI SDK tools (`brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`brainfs/gateway`).
+2. `brainfs` CLI binary (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
 
 ---
 
@@ -363,9 +363,9 @@ brainfs serve \
 
 Cloud sandbox runtimes differ sharply in how their hypervisor or container sentry exposes `/dev/fuse` and `mount(2)`. `brainfs` handles all three Linux regimes from a single static `musl` binary with zero OS package installs (`apt`/`dnf` `fuse3` is never required):
 
-1. **Kernel FUSE3 (`brainfs mount --daemon /workspace`)**: when `geteuid() == 0` with `CAP_SYS_ADMIN` (Firecracker microVMs), `brainfs` opens `/dev/fuse` and invokes `mount(2)` directly.
-2. **Unprivileged namespace FUSE3 (`brainfs mount /workspace -- <cmd...>`)**: when `/dev/fuse` exists or user namespaces are enabled without init-namespace `CAP_SYS_ADMIN` (gVisor sandboxes), `brainfs` calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)`, maps your UID/GID, mounts FUSE3 for the child process tree, and flushes on exit.
-3. **Automatic watch-sync fallback (`brainfs mount --auto --daemon /workspace`)**: when a container drops `/dev/fuse` (`ENOENT`), blocks `mount(2)` across independent `exec` sessions (`EPERM`), or omits FUSE (`ENOSYS`), `--auto` transitions transparently to `brainfs sync --watch` (`notify` + CAS commits + SSE `Last-Event-ID`).
+1. Kernel FUSE3 (`brainfs mount --daemon /workspace`): when `geteuid() == 0` with `CAP_SYS_ADMIN` (Firecracker microVMs), `brainfs` opens `/dev/fuse` and invokes `mount(2)` directly.
+2. Unprivileged namespace FUSE3 (`brainfs mount /workspace -- <cmd...>`): when `/dev/fuse` exists or user namespaces are enabled without init-namespace `CAP_SYS_ADMIN` (gVisor sandboxes), `brainfs` calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)`, maps your UID/GID, mounts FUSE3 for the child process tree, and flushes on exit.
+3. Automatic watch-sync fallback (`brainfs mount --auto --daemon /workspace`): when a container drops `/dev/fuse` (`ENOENT`), blocks `mount(2)` across independent `exec` sessions (`EPERM`), or omits FUSE (`ENOSYS`), `--auto` transitions transparently to `brainfs sync --watch` (`notify` + CAS commits + SSE `Last-Event-ID`).
 
 ### 1. Modal Sandboxes
 
@@ -593,11 +593,11 @@ await fetch(`https://api.machines.dev/v1/apps/${process.env.FLY_APP_NAME}/machin
 
 ### Architectural trade-offs in depth
 
-- **`turso/agentfs`**: stores each agent's filesystem and key-value audit trail inside a dedicated SQLite/libSQL database with Linux FUSE and macOS NFS support. That model fits local CLI agents or apps already standardized on Turso per-tenant databases. If your SaaS product already runs on Postgres (Supabase, Neon, RDS, Cloud SQL), introducing a second database engine for workspaces splits transactional backups, tenant provisioning, and `pgvector` search across two systems.
-- **`vercel-labs/just-bash` + `bash-tool`**: gives TypeScript AI SDK apps a fast in-memory Bash interpreter with zero native binaries. Because it lives purely in JS memory without a Postgres CAS schema or OS FUSE/NFS mount, handing the workspace off to a real cloud sandbox for `git`, `cargo`, or `pytest` requires custom file export/import glue and offers no cross-process conflict detection.
-- **`everruns/bashkit`**: provides the sandboxed pure-Rust Bash parser and interpreter that `brainfs-shell` embeds directly! On its own, `bashkit` is an interpreter library rather than a persistent database, Mount Gateway, or POSIX FUSE/NFS daemon; `brainfs` builds the Postgres storage engine, `ripgrep` crate integration, gateway protocol, and OS mounts around it.
-- **`openai/mcpfs`**: pioneered mounting MCP resources and tools into sandboxes over FUSE/`virtio-fs` with open-fd snapshot caching, semaphore budgets, and xattrs. `brainfs` adopts those VFS cache and budget mechanics (`D4`) while dropping OpenSSL for `rustls`, mounting `/dev/fuse` directly without `fusermount3`, adding `--auto` fallback for gVisor/unprivileged containers, and backing regular files with atomic Postgres turns so workspaces persist across VM lifecycles.
-- **Provider-native volumes and S3 FUSE (`s3fs`, Mountpoint for S3, Modal Volumes)**: excel at multi-gigabyte ML checkpoints and dataset streaming. They struggle as shared transactional agent workspaces because S3 lacks multi-file Compare-And-Set commits, rename lineage, and sub-10ms small-file metadata turns from serverless functions, while provider-proprietary volumes lock your workspace state to one sandbox vendor.
+- `turso/agentfs`: stores each agent's filesystem and key-value audit trail inside a dedicated SQLite/libSQL database with Linux FUSE and macOS NFS support. That model fits local CLI agents or apps already standardized on Turso per-tenant databases. If your SaaS product already runs on Postgres (Supabase, Neon, RDS, Cloud SQL), introducing a second database engine for workspaces splits transactional backups, tenant provisioning, and `pgvector` search across two systems.
+- `vercel-labs/just-bash` + `bash-tool`: gives TypeScript AI SDK apps a fast in-memory Bash interpreter with zero native binaries. Because it lives purely in JS memory without a Postgres CAS schema or OS FUSE/NFS mount, handing the workspace off to a real cloud sandbox for `git`, `cargo`, or `pytest` requires custom file export/import glue and offers no cross-process conflict detection.
+- `everruns/bashkit`: provides the sandboxed pure-Rust Bash parser and interpreter that `brainfs-shell` embeds directly. On its own, `bashkit` is an interpreter library rather than a persistent database, Mount Gateway, or POSIX FUSE/NFS daemon; `brainfs` builds the Postgres storage engine, `ripgrep` crate integration, gateway protocol, and OS mounts around it.
+- `openai/mcpfs`: pioneered mounting MCP resources and tools into sandboxes over FUSE/`virtio-fs` with open-fd snapshot caching, semaphore budgets, and xattrs. `brainfs` adopts those VFS cache and budget mechanics (`D4`) while dropping OpenSSL for `rustls`, mounting `/dev/fuse` directly without `fusermount3`, adding `--auto` fallback for gVisor/unprivileged containers, and backing regular files with atomic Postgres turns so workspaces persist across VM lifecycles.
+- Provider-native volumes and S3 FUSE (`s3fs`, Mountpoint for S3, Modal Volumes): excel at multi-gigabyte ML checkpoints and dataset streaming. They struggle as shared transactional agent workspaces because S3 lacks multi-file Compare-And-Set commits, rename lineage, and sub-10ms small-file metadata turns from serverless functions, while provider-proprietary volumes lock your workspace state to one sandbox vendor.
 
 ---
 
@@ -605,11 +605,11 @@ await fetch(`https://api.machines.dev/v1/apps/${process.env.FLY_APP_NAME}/machin
 
 Pick a simpler or more specialized tool when your workload matches one of these cases:
 
-1. **Multi-gigabyte media, video rendering, or ML weight streaming**: `brainfs` optimizes for source trees, documents, structured data, and build artifacts (`<= 256 KiB` inline in Postgres, larger blobs content-addressed in S3/R2/GCS). If sandboxes stream 50 GB Parquet shards or PyTorch checkpoints continuously, mount Mountpoint for S3 or a provider volume directly alongside `brainfs`.
-2. **Ephemeral one-shot browser or serverless prompt transforms**: if files never outlive a single HTTP request and never enter a cloud sandbox or multi-turn history, an in-memory `just-bash` or `bashkit` instance avoids database round trips entirely.
-3. **Single-user local desktop tools with no Postgres server**: if your app runs purely offline on a developer's laptop with no backend database, a local directory or SQLite-backed `turso/agentfs` file avoids running Postgres.
-4. **High-IOPS shared POSIX databases mounted inside the FUSE tree**: do not point a production Postgres or RocksDB data directory at `/workspace` over a remote HTTPS Mount Gateway; keep high-frequency local scratch databases or package caches in `.brainfsignore` so they run on native local disk.
-5. **Hosted Git Smart-HTTP remote servers (`git clone https://...`)**: `brainfs` supports real `.git` working trees (`git init`, `git status`, `git diff`, `git commit`) inside mounted sandboxes, whereas hosting a multi-tenant Git packfile server belongs to a dedicated Git server.
+1. Multi-gigabyte media, video rendering, or ML weight streaming: `brainfs` optimizes for source trees, documents, structured data, and build artifacts (`<= 256 KiB` inline in Postgres, larger blobs content-addressed in S3/R2/GCS). If sandboxes stream 50 GB Parquet shards or PyTorch checkpoints continuously, mount Mountpoint for S3 or a provider volume directly alongside `brainfs`.
+2. Ephemeral one-shot browser or serverless prompt transforms: if files never outlive a single HTTP request and never enter a cloud sandbox or multi-turn history, an in-memory `just-bash` or `bashkit` instance avoids database round trips entirely.
+3. Single-user local desktop tools with no Postgres server: if your app runs purely offline on a developer's laptop with no backend database, a local directory or SQLite-backed `turso/agentfs` file avoids running Postgres.
+4. High-IOPS shared POSIX databases mounted inside the FUSE tree: do not point a production Postgres or RocksDB data directory at `/workspace` over a remote HTTPS Mount Gateway; keep high-frequency local scratch databases or package caches in `.brainfsignore` so they run on native local disk.
+5. Hosted Git Smart-HTTP remote servers (`git clone https://...`): `brainfs` supports real `.git` working trees (`git init`, `git status`, `git diff`, `git commit`) inside mounted sandboxes, whereas hosting a multi-tenant Git packfile server belongs to a dedicated Git server.
 
 ---
 

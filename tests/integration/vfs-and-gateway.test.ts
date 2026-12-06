@@ -1218,5 +1218,61 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(race).toBe("NO_LEAK_TIMEOUT");
       });
     });
+
+    it("rejects symlink escape targets on POST /v1/commits and escapes LIKE wildcards on GET /v1/tree", async () => {
+      const wsId = `kernos-sec-${randomUUID().slice(0, 6)}`;
+      const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+      const seed = fs.beginTurn({ sessionId: "s1", turnId: "seed-sec" });
+      await seed.writeFile("/docs/guide.md", "# Guide\n");
+      await seed.writeFile("/secret/key.txt", "private\n");
+      await seed.commit("seed docs and secret");
+
+      const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+      const restrictedTok = await gateway.mintToken({
+        sessionId: "s-sec",
+        readRoots: ["/docs"],
+        writeRules: { allow: ["/docs/**"] },
+      });
+
+      for (const badTarget of ["../../../../etc/passwd", "/etc/passwd", "../secret/key.txt"]) {
+        const rawB64 = Buffer.from(badTarget, "utf8").toString("base64");
+        const badSha = sha256Hex(badTarget);
+        const res = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${restrictedTok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: `bad-${badSha.slice(0, 8)}`,
+              message: "attempt symlink escape",
+              blobs: [{ sha256: badSha, contentBase64: rawB64 }],
+              mutations: [
+                {
+                  op: "write",
+                  path: "/docs/escape",
+                  sha256: badSha,
+                  byteSize: badTarget.length,
+                  mode: 0o120777,
+                  symlinkTarget: badTarget,
+                },
+              ],
+            }),
+          }),
+        );
+        expect(res.status).toBe(403);
+      }
+
+      const fullTok = await gateway.mintToken({ sessionId: "s-wildcard" });
+      const treeRes = await gateway(
+        new Request("http://gw.local/v1/tree?prefix=%25", {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      expect(treeRes.status).toBe(200);
+      const treeBody = (await treeRes.json()) as { entries: Array<{ path: string }> };
+      expect(treeBody.entries).toEqual([]);
+    });
   });
 });

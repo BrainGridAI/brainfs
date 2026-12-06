@@ -17,7 +17,7 @@ use brainfs_core::projection::{ProjectionEntry, ProjectionRegistry};
 use brainfs_core::store::{
     BrainFsStore, CommitTurnInput, FileEntry, ObjectStoreBackend, RawMutation,
 };
-use brainfs_core::vfs::{MODE_FILE_DEFAULT, PathViolationContext, normalize_rel_path, to_abs_path};
+use brainfs_core::vfs::{MODE_FILE_DEFAULT, PathViolationContext, to_abs_path};
 use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt;
@@ -787,6 +787,25 @@ async fn handle_post_commits(
             }
         }
 
+        if let Some(ref sym_target) = m.symlink_target {
+            if sym_target.starts_with('/') {
+                return brainfs_error_response(BrainFsError::OutsideReadRoots {
+                    path: sym_target.clone(),
+                });
+            }
+            let target_rel = match brainfs_core::vfs::resolve_symlink_rel(
+                &rel_path,
+                sym_target,
+                PathViolationContext::Read,
+            ) {
+                Ok(r) => r,
+                Err(err) => return brainfs_error_response(err),
+            };
+            if let Err(err) = policy.check_read(&to_abs_path(&target_rel)) {
+                return brainfs_error_response(err);
+            }
+        }
+
         raw_mutations.push(RawMutation {
             op: m.op,
             path: rel_path,
@@ -992,7 +1011,6 @@ async fn handle_write_projection(
             &format!("no projection registered at '{abs}'"),
         );
     };
-    let _ = normalize_rel_path(&req.path, PathViolationContext::Write);
     match provider.write(&sub_path, &bytes).await {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
         Err(err) => brainfs_error_response(err),
