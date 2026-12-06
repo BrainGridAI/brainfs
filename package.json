@@ -16,6 +16,8 @@
     "test:unit": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
     "test:integration": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --project integration --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs integration",
     "test:all": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs test",
+    "test:e2e:console": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=1 vitest run --project integration tests/integration/cloud-sandboxes.test.ts --reporter=verbose",
+    "test:e2e:gate": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=1 vitest run --project integration tests/integration/cloud-sandboxes.test.ts --reporter=verbose",
     "verify": "pnpm validate && pnpm test:all",
     "preflight": "node scripts/release-preflight.mjs",
     "lint-staged": "lint-staged",
