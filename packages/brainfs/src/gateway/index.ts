@@ -320,6 +320,7 @@ export function createGatewayHandler(options: CreateGatewayOptions): GatewayFetc
   fn.listen = async (port = 0, host = "127.0.0.1"): Promise<GatewayListenHandle> => {
     try {
       const srv = await gw.listenTcp(`${host}:${port}`);
+      const keepAlive = setInterval(() => {}, 60_000);
       return {
         get port() {
           return srv.port;
@@ -328,6 +329,7 @@ export function createGatewayHandler(options: CreateGatewayOptions): GatewayFetc
           return srv.url;
         },
         close() {
+          clearInterval(keepAlive);
           srv.close();
         },
       };

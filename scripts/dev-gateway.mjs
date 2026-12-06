@@ -19,9 +19,11 @@ const gateway = createGatewayHandler({
 });
 
 const server = await gateway.listen(port, "127.0.0.1");
+const keepAlive = setInterval(() => {}, 60_000);
 process.stdout.write(`brainfs dev gateway listening on ${server.url}\n`);
 
 const shutdown = () => {
+  clearInterval(keepAlive);
   server.close();
   process.exit(0);
 };

@@ -68,11 +68,11 @@ const commit = await turn.commit("seed ledger and compute total");
 Start the stateless Mount Gateway (standalone via `brainfs serve` or embedded in Next.js via `brainfs/gateway`), mint a scoped token, and mount:
 
 ```sh
-export BRAINFS_GATEWAY_SECRET="replace-with-32-byte-hmac-secret"
+export BRAINFS_SECRET="replace-with-32-byte-hmac-secret"
 
 # Host: start gateway and mint a 15-minute rolling token for workspace "kernos"
 brainfs serve --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
-  --listen 127.0.0.1:8787 &
+  --listen 127.0.0.1:7480 &
 
 eval "$(brainfs token mint \
   --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
@@ -81,7 +81,7 @@ eval "$(brainfs token mint \
   --json | jq -r '"export BRAINFS_TOKEN=\(.accessToken)\nexport BRAINFS_REFRESH_TOKEN=\(.refreshToken)"')"
 
 # Sandbox or laptop: mount with zero database credentials
-export BRAINFS_GATEWAY_URL="http://127.0.0.1:8787"
+export BRAINFS_GATEWAY_URL="http://127.0.0.1:7480"
 mkdir -p /tmp/kernos-ws
 brainfs mount --auto --daemon /tmp/kernos-ws
 
@@ -204,7 +204,7 @@ Session-scoped features have one distinction to plan around:
 
 - `LISTEN/NOTIFY` live push requires a direct or session-mode Postgres connection. When your gateway connects through a transaction pooler that blocks `LISTEN`, `brainfs-gateway` continues serving SSE streams seamlessly by polling `fs_commits` above `Last-Event-ID`.
 - Serverless hosts that already maintain a `pg.Pool` or Prisma client should pass `dbAdapter` so `brainfs` shares existing connections rather than opening a second pool per function instance.
-- Enable `pgvector` (`CREATE EXTENSION IF NOT EXISTS vector;`) to unlock hybrid `tsvector` + HNSW cosine search (`k = 60` RRF). Without `pgvector`, `brainfs migrate` still succeeds and `search` falls back to ranked full-text search.
+- Enable `pgvector` (`CREATE EXTENSION IF NOT EXISTS vector;`) and pass `withSearch: true` on `BrainFs.open` to apply `20261206060001_brainfs_search.sql` (`fs_chunks` hybrid `tsvector` + HNSW cosine search with `k = 60` RRF). Without `pgvector`, omit `withSearch` so `migrate: true` applies only the core workspace schema.
 - Blobs larger than `256 KiB` require an `objectStore` adapter (`put`, `get`, `delete`) paired with your cloud's object bucket.
 
 ### 1. Supabase
@@ -348,13 +348,13 @@ docker run -d --name brainfs-db \
   -p 5432:5432 \
   pgvector/pgvector:pg17
 
-brainfs migrate --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs"
+brainfs migrate --with-search --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs"
 
 brainfs serve \
   --database-url "postgresql://postgres:postgres@127.0.0.1:5432/brainfs" \
-  --object-dir /var/lib/brainfs/objects \
-  --signing-secret "$BRAINFS_GATEWAY_SECRET" \
-  --listen 0.0.0.0:8787
+  --object-store-dir /var/lib/brainfs/objects \
+  --secret "$BRAINFS_SECRET" \
+  --listen 0.0.0.0:7480
 ```
 
 ---

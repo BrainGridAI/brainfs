@@ -865,9 +865,9 @@ export class BrainFs {
     }
   }
 
-  async indexFile(path: string, opts: { embedding?: number[] } = {}): Promise<void> {
+  async indexFile(path: string, opts: { embedding?: number[] } | null = {}): Promise<void> {
     try {
-      await this._native.indexFile(path, opts.embedding ?? null);
+      await this._native.indexFile(path, opts?.embedding ?? null);
     } catch (err) {
       unwrapNativeError(err);
     }
@@ -875,11 +875,11 @@ export class BrainFs {
 
   async search(
     query: string,
-    opts: { embedding?: number[]; limit?: number } = {},
+    opts: { embedding?: number[]; limit?: number } | null = {},
   ): Promise<SearchHit[]> {
     try {
       return JSON.parse(
-        await this._native.search(query, opts.embedding ?? null, opts.limit ?? 10),
+        await this._native.search(query, opts?.embedding ?? null, opts?.limit ?? 10),
       ) as SearchHit[];
     } catch (err) {
       unwrapNativeError(err);

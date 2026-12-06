@@ -9,20 +9,20 @@ The `brainfs` binary operates in two modes:
 
 | Flag | Environment variable | Default | Purpose |
 |---|---|---|---|
-| `--database-url <URL>` | `BRAINFS_DATABASE_URL` / `DATABASE_URL` | none | Postgres connection string (direct mode). |
-| `--workspace <ID>` | `BRAINFS_WORKSPACE` | `default` | Target `workspace_id`. |
+| `--database-url <URL>` | `BRAINFS_DATABASE_URL` | none | Postgres connection string (direct mode). |
+| `-w, --workspace <ID>` | `BRAINFS_WORKSPACE` | none | Target `workspace_id`. |
 | `--gateway-url <URL>` | `BRAINFS_GATEWAY_URL` | none | Mount Gateway base URL (sandbox mode). |
 | `--token <TOKEN>` | `BRAINFS_TOKEN` | none | Short-lived gateway bearer access token. |
 | `--refresh-token <TOKEN>` | `BRAINFS_REFRESH_TOKEN` | none | Rolling session refresh token. |
-| `--object-dir <DIR>` | `BRAINFS_OBJECT_DIR` | none | Local directory store for blobs `> 256 KiB` when running standalone. |
+| `--object-store-dir <DIR>` | `BRAINFS_OBJECT_STORE_DIR` | none | Local directory store for blobs `> 256 KiB` when running standalone. |
 
 ## Subcommands
 
 ### Database and gateway administration
 
-- `brainfs migrate`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql` and `20261206060001_brainfs_search.sql`).
-- `brainfs serve [--listen 127.0.0.1:8787] [--signing-secret <SECRET>]`: runs the standalone Axum HTTP + SSE Mount Gateway backed by Postgres.
-- `brainfs token mint --workspace <ID> --session <SID> [--read-root /] [--allow-write /] [--deny-write /.locked] [--ttl-secs 900] [--max-session-secs 86400] [--json]`: registers a gateway session and prints `{ sessionId, accessToken, refreshToken, expiresAt, maxExpiresAt }`.
+- `brainfs migrate [--with-search]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql`, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed).
+- `brainfs serve [--listen 127.0.0.1:7480] --secret <SECRET> [--max-workspace-bytes 10737418240]`: runs the standalone Axum HTTP + SSE Mount Gateway (`BRAINFS_LISTEN` and `BRAINFS_SECRET` also accepted).
+- `brainfs token mint --secret <SECRET> --workspace <ID> [--session <SID>] [--read-root /] [--allow-write /] [--deny-write /.locked] [--ttl-secs 900] [--max-session-secs 28800] [--json]`: registers a gateway session and prints its token bundle.
 - `brainfs token revoke --workspace <ID> --session <SID>`: revokes an active gateway session immediately.
 
 ### Workspace inspection, history, search, and virtual Bash
@@ -33,11 +33,11 @@ The `brainfs` binary operates in two modes:
 - `brainfs push <LOCAL_PATH> <WORKSPACE_PATH> [-m <MSG>] [--with-search]`: commits a local file into the workspace.
 - `brainfs pull <WORKSPACE_PATH> <LOCAL_PATH>`: downloads a workspace file to local disk.
 - `brainfs mv <FROM_PATH> <TO_PATH> [--from-local <FILE>] [-m <MSG>] [--with-search]`: renames a workspace file atomically while preserving its `file_lineage_id`.
-- `brainfs log [PATH] [--limit 50] [--json]`: prints workspace commit history or rename-aware `.history/` revisions for a single path.
-- `brainfs diff <PATH> --from-commit <ID> --to-commit <ID>`: prints a unified diff across two commits, following renames.
-- `brainfs restore <PATH> --commit <ID> [-m <MSG>]`: restores `<PATH>` to its bytes at `--commit` as a new atomic commit.
+- `brainfs log <PATH> [--limit 50] [--json]`: prints rename-aware `.history/` revisions for a path.
+- `brainfs diff <FROM_COMMIT> <TO_COMMIT> [--json]`: shows changed paths between two workspace commits.
+- `brainfs restore <PATH> --commit <ID> [--json]`: restores `<PATH>` to its bytes at `--commit` as a new atomic commit.
 - `brainfs index <PATH>`: indexes a workspace file for hybrid full-text + vector search.
-- `brainfs search <QUERY> [--prefix /] [--limit 10] [--json]`: runs Reciprocal Rank Fusion (`k = 60`) over full-text `tsvector` and `pgvector` chunks.
+- `brainfs search <QUERY> [--limit 10] [--hybrid] [--json]`: runs Reciprocal Rank Fusion (`k = 60`) over full-text `tsvector` and `pgvector` chunks.
 - `brainfs exec <COMMAND> [--commit] [-m <MSG>]`: executes a command inside the pure-Rust virtual Bash shell (`rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`).
 
 ### OS mounts and unprivileged directory sync
@@ -53,14 +53,14 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 | `--max-open-files <N>` | `1024` | Maximum concurrent open file descriptors before returning `EMFILE`. |
 | `--max-ram-mb <MB>` | `256` | Maximum pinned RAM snapshot bytes before returning `ENOSPC`. |
 | `--max-cache-mb <MB>` | `2048` | Local on-disk content-addressed blob cache ceiling with cold LRU eviction. |
-| `--max-inflight-fetches <N>` | `16` | Maximum concurrent gateway blob downloads. |
+| `--max-inflight-fetches <N>` | `64` | Maximum concurrent gateway blob downloads. |
 | `-- <SUBCOMMAND>...` | none | On Linux when `geteuid() != 0`, enters an unprivileged user and mount namespace (`CLONE_NEWUSER \| CLONE_NEWNS`), mounts FUSE3, runs `<SUBCOMMAND>...`, flushes dirty writes, and unmounts on exit. |
 
 Companion lifecycle commands:
 
-- `brainfs sync <DIR> [--watch]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
-- `brainfs flush <MOUNTPOINT> [--json]`: forces an immediate atomic commit of all dirty local writes and prints `{ ok, headCommitId, dirtyFiles }`.
-- `brainfs status <MOUNTPOINT> [--json]`: reports `{ ok, mode, workspaceId, headCommitId, dirtyFiles }` over the local Unix control socket.
+- `brainfs sync <DIR> [--watch] [--daemon]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
+- `brainfs flush [MOUNTPOINT] [--json]`: forces an immediate atomic commit of all dirty local writes and prints `{ ok, headCommitId, dirtyFiles }`.
+- `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, mode, workspaceId, headCommitId, dirtyFiles }` over the local Unix control socket.
 - `brainfs unmount <MOUNTPOINT>`: flushes pending writes, unmounts `<MOUNTPOINT>`, and stops the background daemon.
 
 ## `.brainfsignore` rules

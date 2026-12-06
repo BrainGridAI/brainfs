@@ -11,7 +11,7 @@ flowchart LR
   end
 
   subgraph DB["Postgres + optional Object Store"]
-    PG[("fs_workspaces\nfs_files · fs_blobs\nfs_commits · fs_file_history\nfs_path_claims · fs_search_chunks")]
+    PG[("fs_workspaces\nfs_files · fs_blobs\nfs_commits · fs_file_history\nfs_path_claims · fs_chunks")]
     OBJ[("S3 / R2 / GCS\nblobs > 256 KiB")]
   end
 
@@ -45,7 +45,7 @@ Every network client in the workspace compiles against `rustls`. `Cargo.lock` co
 Two timestamped SQL migrations define the storage engine:
 
 1. `migrations/20261206060000_brainfs_core.sql` creates `fs_workspaces`, `fs_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_file_history`, `fs_path_claims`, `fs_gateway_sessions`, and the `app_commit_fs_turn` PL/pgSQL function.
-2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) when installed on the server and creates `fs_search_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index.
+2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) and creates `fs_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index when `withSearch: true` (or `brainfs migrate`) is run.
 
 ### How `app_commit_fs_turn` serializes mutations
 
