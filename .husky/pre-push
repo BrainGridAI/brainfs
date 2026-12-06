@@ -1,0 +1,2 @@
+# Kit: a push runs no test. `kit check run` + `kit check publish` own verification.
+exit 0

@@ -1,0 +1,43 @@
+{
+  "name": "brainfs-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "node scripts/dev-gateway.mjs",
+    "build": "node scripts/rust-gate.mjs build",
+    "validate": "sh .kit/kit.sh guards && biome check . && pnpm type-check && node scripts/rust-gate.mjs check",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "type-check": "tsc --noEmit",
+    "test": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
+    "test:unit": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
+    "test:integration": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --project integration --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs integration",
+    "test:all": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=${RUN_INTEGRATION:-1} vitest run --reporter=verbose && RUN_INTEGRATION=${RUN_INTEGRATION:-1} node scripts/rust-gate.mjs test",
+    "test:e2e:console": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=1 vitest run --project integration tests/integration/cloud-sandboxes.test.ts --reporter=verbose",
+    "test:e2e:gate": "node scripts/rust-gate.mjs build && RUN_INTEGRATION=1 vitest run --project integration tests/integration/cloud-sandboxes.test.ts --reporter=verbose",
+    "verify": "pnpm validate && pnpm test:all",
+    "preflight": "node scripts/release-preflight.mjs",
+    "lint-staged": "lint-staged",
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.16",
+    "@commitlint/cli": "21.2.3",
+    "@commitlint/config-conventional": "21.2.3",
+    "@types/node": "24.19.0",
+    "@vercel/sandbox": "^1.10.2",
+    "brainfs": "workspace:*",
+    "husky": "9.1.7",
+    "lint-staged": "17.6.0",
+    "modal": "^0.9.0",
+    "typescript": "5.9.3",
+    "vitest": "5.0.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.6.0+sha512.3ef68f951cb111ac204b4a5c16f0b2ddf0da56a96e0413e81d855d9f0b55ef926714709028e1cd00c405c2c5fb7b9e8ec4dc46777c805d0373c2f2ff00fd20ec"
+}

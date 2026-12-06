@@ -1,0 +1,173 @@
+# TypeScript SDK guide
+
+The `brainfs` package ships three entrypoints with zero runtime npm dependencies:
+
+- `brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionRegistration` types.
+- `brainfs/ai`: `createBrainFsTools` for Vercel AI SDK v6 and v7 tool loops.
+- `brainfs/gateway`: `createGatewayHandler`, `mintGatewayToken`, and `revokeGatewaySession`.
+
+## Opening a workspace
+
+Pass `databaseUrl` for a direct Rust `deadpool-postgres` pool, `dbAdapter` to attach a serverless Node database pool, or omit both in unit tests to use an isolated in-memory store.
+
+```ts
+import { BrainFs } from "brainfs";
+
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  maxBytes: 512 * 1024 * 1024, // 512 MiB workspace quota
+  migrate: true,
+});
+```
+
+### Sharing a serverless Node connection pool (`dbAdapter`)
+
+On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
+
+```ts
+import { BrainFs } from "brainfs";
+import { Pool } from "pg";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  dbAdapter: {
+    connectionString: process.env.DATABASE_URL,
+    query: (sql, params) => pool.query(sql, params),
+  },
+});
+```
+
+### Pairing external object storage (`> 256 KiB` blobs)
+
+Files up to `256 KiB` (`262,144` bytes) stay inline in `fs_blobs.content`. Supply `objectStore` to store larger artifacts in S3, Cloudflare R2, or GCS:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  objectStore: {
+    async put(key, bytes) {
+      await s3Client.putObject({ Bucket: "kernos-blobs", Key: key, Body: bytes });
+    },
+    async get(key) {
+      const out = await s3Client.getObject({ Bucket: "kernos-blobs", Key: key });
+      return Buffer.from(await out.Body.transformToByteArray());
+    },
+    async delete(key) {
+      await s3Client.deleteObject({ Bucket: "kernos-blobs", Key: key });
+    },
+  },
+});
+```
+
+## Atomic turns, Compare-And-Set, and path claims
+
+`beginTurn` opens an isolated overlay. Reads inside the turn see uncommitted writes immediately, while concurrent sessions see nothing until `commit()` succeeds.
+
+```ts
+const [claim] = await fs.claimPaths("agent-a", ["/src/billing/**"], 300);
+
+const turn = fs.beginTurn({
+  sessionId: "agent-a",
+  turnId: "turn-01",
+});
+
+await turn.writeFile("/src/billing/calc.ts", "export const taxRate = 0.0825;\n");
+await turn.editFile(
+  "/src/billing/calc.ts",
+  "export const taxRate = 0.0825;",
+  "export const taxRate = 0.085;",
+);
+
+const committed = await turn.commit("update billing tax rate");
+if (claim) {
+  await fs.releaseClaim(claim.claimId);
+}
+```
+
+If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
+
+## Projected files and secret-zero host tools (`ProjectionProvider`)
+
+Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  projections: [
+    {
+      kind: "tool",
+      prefix: "/.tools/lookup_ticket",
+      description: "Fetch a ticket from the host tracker API",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: { id: { type: "string" } },
+      },
+      invoke: async (args) => {
+        const { id } = args as { id: string };
+        const ticket = await fetchTicketWithHostSecret(id, process.env.LINEAR_API_KEY);
+        return { status: "json", output: ticket };
+      },
+    },
+  ],
+});
+```
+
+Inside both virtual Bash (`/.tools/lookup_ticket --id BFS-1`) and OS-mounted cloud sandboxes (`/workspace/.tools/lookup_ticket --id BFS-1`), `--help` prints generated flag usage from `inputSchema`, arguments validate before crossing the boundary, and `LINEAR_API_KEY` never enters sandbox memory or environment variables.
+
+## Vercel AI SDK integration (`brainfs/ai`)
+
+`createBrainFsTools(turn)` returns a ready-to-pass tool map (`bash`, `read_file`, `write_file`, `edit_file`) bound to a `BrainFsTurn`:
+
+```ts
+import { generateText } from "ai";
+import { BrainFs } from "brainfs";
+import { createBrainFsTools } from "brainfs/ai";
+
+const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: process.env.DATABASE_URL });
+const turn = fs.beginTurn({ sessionId: "chat-42", turnId: "msg-7" });
+
+const result = await generateText({
+  model: yourModel,
+  tools: createBrainFsTools(turn),
+  prompt: "Inspect src/, fix any failing CSV parser edge cases, and summarize your diff.",
+});
+
+await turn.commit("agent turn msg-7");
+```
+
+## Mount Gateway (`brainfs/gateway`)
+
+Embed the Mount Gateway directly inside a Next.js App Router route (`app/api/brainfs/[...path]/route.ts`), Hono, Cloudflare Worker, or standalone Node server:
+
+```ts
+import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+
+const gateway = createGatewayHandler({
+  databaseUrl: process.env.DATABASE_URL,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  basePath: "/api/brainfs",
+});
+
+export const GET = gateway;
+export const POST = gateway;
+
+const credentials = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "sandbox-01",
+  readRoots: ["/"],
+  writeRules: {
+    allow: ["/**"],
+    deny: ["/.locked/**"],
+  },
+  ttlSecs: 900,
+  maxSessionSecs: 86_400,
+});
+```
