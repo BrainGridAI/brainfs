@@ -148,7 +148,10 @@ fn map_mount_errno(err: MountErrno) -> nfsstat3 {
         MountErrno::Eisdir => nfsstat3::NFS3ERR_ISDIR,
         MountErrno::Einval => nfsstat3::NFS3ERR_INVAL,
         MountErrno::Eagain => nfsstat3::NFS3ERR_JUKEBOX,
-        MountErrno::Emfile | MountErrno::Erange | MountErrno::E2big | MountErrno::Enodata
+        MountErrno::Emfile
+        | MountErrno::Erange
+        | MountErrno::E2big
+        | MountErrno::Enodata
         | MountErrno::Eio => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -284,8 +287,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             dir_rel.join(&name)
         };
         let child_full = dir_full.join(&name);
-        self.daemon
-            .clear_unhydrated(&child_rel.to_string_lossy());
+        self.daemon.clear_unhydrated(&child_rel.to_string_lossy());
 
         let _file = std::fs::OpenOptions::new()
             .write(true)
@@ -317,8 +319,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             dir_rel.join(&name)
         };
         let child_full = dir_full.join(&name);
-        self.daemon
-            .clear_unhydrated(&child_rel.to_string_lossy());
+        self.daemon.clear_unhydrated(&child_rel.to_string_lossy());
 
         let _file = std::fs::OpenOptions::new()
             .write(true)
@@ -367,8 +368,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             dir_rel.join(&name)
         };
         let child_full = dir_full.join(&name);
-        self.daemon
-            .clear_unhydrated(&child_rel.to_string_lossy());
+        self.daemon.clear_unhydrated(&child_rel.to_string_lossy());
         let meta = std::fs::symlink_metadata(&child_full).map_err(map_io_err)?;
         if meta.is_dir() {
             std::fs::remove_dir(&child_full).map_err(map_io_err)?;

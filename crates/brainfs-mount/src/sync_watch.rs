@@ -796,15 +796,13 @@ impl WorkspaceStagingDaemon {
                 let mode = file_mode_from_meta(&meta);
 
                 let renamed_from = if expected_sha.is_none() {
-                    deleted_candidates_by_sha
-                        .get_mut(&sha)
-                        .and_then(|list| {
-                            if list.is_empty() {
-                                None
-                            } else {
-                                Some(list.remove(0))
-                            }
-                        })
+                    deleted_candidates_by_sha.get_mut(&sha).and_then(|list| {
+                        if list.is_empty() {
+                            None
+                        } else {
+                            Some(list.remove(0))
+                        }
+                    })
                 } else {
                     None
                 };
@@ -1041,15 +1039,21 @@ impl WorkspaceStagingDaemon {
     }
 }
 
-pub fn safe_relative_symlink_target(rel_link_path: &str, raw_target: &str) -> Result<String, String> {
+pub fn safe_relative_symlink_target(
+    rel_link_path: &str,
+    raw_target: &str,
+) -> Result<String, String> {
     let cleaned_link = rel_link_path.trim_matches('/');
-    let resolved_rel =
-        resolve_symlink_rel(cleaned_link, raw_target, PathViolationContext::Read)
-            .map_err(|e| format!("symlink target '{raw_target}' escapes workspace root: {e}"))?;
+    let resolved_rel = resolve_symlink_rel(cleaned_link, raw_target, PathViolationContext::Read)
+        .map_err(|e| format!("symlink target '{raw_target}' escapes workspace root: {e}"))?;
     if !raw_target.starts_with('/') {
         return Ok(raw_target.to_string());
     }
-    let depth = cleaned_link.split('/').filter(|s| !s.is_empty()).count().saturating_sub(1);
+    let depth = cleaned_link
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count()
+        .saturating_sub(1);
     if depth == 0 {
         Ok(resolved_rel)
     } else {
@@ -1245,7 +1249,11 @@ fn walk_dir_rec(
     }
 }
 
-fn is_unhydrated_placeholder(path: &Path, base: &BaselineEntry, is_marked_unhydrated: bool) -> bool {
+fn is_unhydrated_placeholder(
+    path: &Path,
+    base: &BaselineEntry,
+    is_marked_unhydrated: bool,
+) -> bool {
     if !is_marked_unhydrated {
         return false;
     }
@@ -1289,7 +1297,8 @@ fn is_locally_modified(path: &Path, base: &BaselineEntry) -> bool {
 fn write_file_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".brainfs.tmp.{}", Uuid::new_v4().simple()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write tmp '{}' failed: {e}", tmp.display()))?;
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("write tmp '{}' failed: {e}", tmp.display()))?;
     let clean_mode = if mode == 0 {
         MODE_FILE_DEFAULT as u32
     } else {
@@ -1303,7 +1312,11 @@ fn write_file_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), Stri
     }
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename '{}' -> '{}' failed: {e}", tmp.display(), dest.display()));
+        return Err(format!(
+            "rename '{}' -> '{}' failed: {e}",
+            tmp.display(),
+            dest.display()
+        ));
     }
     Ok(())
 }

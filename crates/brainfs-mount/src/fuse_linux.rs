@@ -185,7 +185,13 @@ impl BrainFsLinuxFuse {
         }
     }
 
-    fn build_attr(&self, req: &Request, ino: u64, rel: &Path, full: &Path) -> Result<FileAttr, Errno> {
+    fn build_attr(
+        &self,
+        req: &Request,
+        ino: u64,
+        rel: &Path,
+        full: &Path,
+    ) -> Result<FileAttr, Errno> {
         let meta = std::fs::symlink_metadata(full).map_err(io_to_errno)?;
         let size_override = if meta.is_file() {
             self.daemon.unhydrated_size(&rel.to_string_lossy())
@@ -407,8 +413,7 @@ impl Filesystem for BrainFsLinuxFuse {
             parent_rel.join(name)
         };
         let child_full = parent_full.join(name);
-        self.daemon
-            .clear_unhydrated(&child_rel.to_string_lossy());
+        self.daemon.clear_unhydrated(&child_rel.to_string_lossy());
         if let Err(e) = std::fs::remove_file(&child_full) {
             reply.error(io_to_errno(e));
             return;
@@ -468,7 +473,9 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.error(Errno::EPERM);
             return;
         }
-        let Ok(safe_target) = safe_relative_symlink_target(&child_rel.to_string_lossy(), target_str) else {
+        let Ok(safe_target) =
+            safe_relative_symlink_target(&child_rel.to_string_lossy(), target_str)
+        else {
             reply.error(Errno::EPERM);
             return;
         };
@@ -949,7 +956,9 @@ impl Filesystem for BrainFsLinuxFuse {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(1_000_000, 500_000, 500_000, 1_000_000, 500_000, 4096, 255, 0);
+        reply.statfs(
+            1_000_000, 500_000, 500_000, 1_000_000, 500_000, 4096, 255, 0,
+        );
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
