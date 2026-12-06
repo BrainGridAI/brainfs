@@ -235,7 +235,49 @@ interface NativeFsBinding {
   search(query: string, embedding: number[] | null | undefined, limit: number): Promise<string>;
 }
 
-interface NativeModule {
+export interface NativeBufferedGatewayResponse {
+  status: number;
+  headersJson: string;
+  body: Buffer;
+}
+
+export interface NativeSseSubscriptionBinding {
+  nextChunk(): Promise<Buffer | null>;
+  close(): void;
+}
+
+export interface NativeEitherSseResult {
+  status: number;
+  errorJson: string | null;
+  takeSubscription(): NativeSseSubscriptionBinding | null;
+}
+
+export interface NativeGatewayServerBinding {
+  readonly port: number;
+  readonly url: string;
+  close(): void;
+}
+
+export interface NativeGatewayBinding {
+  registerWorkspace(fs: NativeFsBinding): void;
+  setTestClock(epochSecs?: number | null): void;
+  mintToken(optsJson: string): Promise<string>;
+  revokeSession(workspaceId: string, sessionId: string): Promise<boolean>;
+  dispatchHttp(
+    method: string,
+    uri: string,
+    headersJson: string,
+    body: Buffer,
+  ): Promise<NativeBufferedGatewayResponse>;
+  openSse(
+    headersJson: string,
+    queryWorkspaceId?: string | null,
+    lastEventId?: number | null,
+  ): Promise<NativeEitherSseResult>;
+  listenTcp(bindAddr: string): Promise<NativeGatewayServerBinding>;
+}
+
+export interface NativeModule {
   NativeBrainFs: {
     open(
       configJson: string,
@@ -243,6 +285,15 @@ interface NativeModule {
       projectionsJson?: string | null,
       projectionCb?: ((reqJson: string) => Promise<string>) | null,
     ): Promise<NativeFsBinding>;
+  };
+  NativeGateway: {
+    fromBrainFs(fs: NativeFsBinding, signingSecret: Buffer): NativeGatewayBinding;
+    openPostgres(
+      databaseUrl: string,
+      signingSecret: Buffer,
+      objectStoreDir?: string | null,
+      maxBytes?: number | null,
+    ): NativeGatewayBinding;
   };
 }
 

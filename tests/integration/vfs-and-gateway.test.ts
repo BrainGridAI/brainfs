@@ -1,7 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
 import { createBrainFsTools } from "brainfs/ai";
+import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const DOCKER_ENV = {
@@ -543,6 +546,677 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       // 1 seed commit + 1 atomic AI turn commit = 2 revisions
       expect(history).toHaveLength(2);
       expect(await fs.readText("src/server.ts")).toContain("app.listen(port);");
+    });
+  });
+
+  describe("R6, R7, R12: Mount Gateway Fetch handler, rolling tokens, SSE replay, and workspace isolation", () => {
+    const GW_SECRET = "brainfs-test-gateway-hmac-secret-2026-32bytes";
+
+    async function mountFetchHandlerOnHttpServer(
+      handler: (req: Request) => Promise<Response>,
+    ): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+      const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const ch of req) {
+            chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+          }
+          const bodyBuf = Buffer.concat(chunks);
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) {
+                headers.append(k, item);
+              }
+            } else if (v !== undefined) {
+              headers.set(k, v);
+            }
+          }
+          const method = req.method ?? "GET";
+          const webReq = new Request(`http://127.0.0.1${req.url ?? "/"}`, {
+            method,
+            headers,
+            body: method === "GET" || method === "HEAD" ? undefined : bodyBuf,
+          });
+          const webRes = await handler(webReq);
+          const outHeaders: Record<string, string> = {};
+          webRes.headers.forEach((val, key) => {
+            outHeaders[key] = val;
+          });
+          res.writeHead(webRes.status, outHeaders);
+          if (webRes.body) {
+            const reader = webRes.body.getReader();
+            req.on("close", () => {
+              void reader.cancel();
+            });
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                break;
+              }
+              res.write(Buffer.from(value));
+            }
+          }
+          res.end();
+        } catch (err) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: String(err) }));
+        }
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address() as AddressInfo;
+      return {
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        close: () =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+          }),
+      };
+    }
+
+    it("BFS-1 AC11: Next.js Fetch handler from brainfs/gateway serves tree, blob, and commit requests for a minted token", async () => {
+      const wsId = `kernos-ac11-${randomUUID().slice(0, 6)}`;
+      const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+      const seed = fs.beginTurn({ sessionId: "seed", turnId: "seed-ac11" });
+      await seed.writeFile("hello.txt", "world");
+      await seed.commit("seed hello.txt");
+
+      const handler = createGatewayHandler({
+        fs,
+        signingSecret: GW_SECRET,
+      });
+      const httpSrv = await mountFetchHandlerOnHttpServer(handler);
+
+      try {
+        const session = await mintGatewayToken({
+          fs,
+          signingSecret: GW_SECRET,
+          sessionId: "sandbox-ac11",
+          ttlSecs: 120,
+          maxSessionSecs: 3600,
+        });
+
+        const authHeader = { Authorization: `Bearer ${session.accessToken}` };
+
+        const treeRes = await fetch(`${httpSrv.baseUrl}/v1/tree`, { headers: authHeader });
+        expect(treeRes.status).toBe(200);
+        const treeJson = (await treeRes.json()) as {
+          workspaceId: string;
+          headCommitId: number;
+          entries: Array<{ path: string; sha256: string }>;
+        };
+        expect(treeJson.workspaceId).toBe(wsId);
+        const helloEntry = treeJson.entries.find((e) => e.path === "hello.txt");
+        expect(helloEntry?.sha256).toBe(sha256Hex("world"));
+
+        const blobRes = await fetch(`${httpSrv.baseUrl}/v1/blobs/${helloEntry?.sha256}`, {
+          headers: authHeader,
+        });
+        expect(blobRes.status).toBe(200);
+        expect(await blobRes.text()).toBe("world");
+
+        const commitRes = await fetch(`${httpSrv.baseUrl}/v1/commits`, {
+          method: "POST",
+          headers: { ...authHeader, "content-type": "application/json" },
+          body: JSON.stringify({
+            turnId: "gw-turn-1",
+            message: "add added.txt",
+            mutations: [
+              {
+                op: "write",
+                path: "added.txt",
+                contentUtf8: "from gateway client",
+              },
+            ],
+          }),
+        });
+        expect(commitRes.status).toBe(200);
+        const commitJson = (await commitRes.json()) as { commitId: number; headCommitId: number };
+        expect(commitJson.commitId).toBeGreaterThan(treeJson.headCommitId);
+        expect(await fs.readText("added.txt")).toBe("from gateway client");
+      } finally {
+        await httpSrv.close();
+      }
+    });
+
+    it("BFS-1 AC23: Mount Gateway tree, ranged blob, and CAS commit endpoints persist and hydrate workspace files", async () => {
+      const wsId = `kernos-ac23-${randomUUID().slice(0, 6)}`;
+      const objectStore = new InMemoryTestObjectStore();
+      const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl, objectStore });
+
+      const assetBytes = Buffer.alloc(300_000);
+      for (let i = 0; i < assetBytes.length; i += 1) {
+        assetBytes[i] = (i * 7 + 13) & 0xff;
+      }
+      const assetSha = sha256Hex(assetBytes);
+
+      const seed = fs.beginTurn({ sessionId: "seed", turnId: "seed-ac23" });
+      await seed.writeFile("asset.bin", assetBytes);
+      const seedCommit = await seed.commit("seed 300KB asset.bin");
+
+      const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+      const tok = await gateway.mintToken({ sessionId: "s-ac23" });
+      const headers = { Authorization: `Bearer ${tok.accessToken}` };
+
+      const treeRes = await gateway(new Request("http://gw.local/v1/tree", { headers }));
+      expect(treeRes.status).toBe(200);
+      const tree = (await treeRes.json()) as {
+        headCommitId: number;
+        entries: Array<{ path: string; sha256: string; byteSize: number }>;
+      };
+      expect(tree.entries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: "asset.bin",
+            sha256: assetSha,
+            byteSize: 300_000,
+          }),
+        ]),
+      );
+
+      const rangeRes = await gateway(
+        new Request(`http://gw.local/v1/blobs/${assetSha}`, {
+          headers: { ...headers, Range: "bytes=0-1023" },
+        }),
+      );
+      expect(rangeRes.status).toBe(206);
+      expect(rangeRes.headers.get("content-range")).toBe("bytes 0-1023/300000");
+      const rangedBuf = Buffer.from(await rangeRes.arrayBuffer());
+      expect(rangedBuf).toHaveLength(1024);
+      expect(rangedBuf.equals(assetBytes.subarray(0, 1024))).toBe(true);
+
+      const commitRes = await gateway(
+        new Request("http://gw.local/v1/commits", {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({
+            turnId: "ac23-commit-notes",
+            message: "add notes.txt",
+            mutations: [
+              {
+                op: "write",
+                path: "notes.txt",
+                contentUtf8: "persisted over CAS gateway",
+                checkExpected: true,
+                expectedSha256: null,
+              },
+            ],
+          }),
+        }),
+      );
+      expect(commitRes.status).toBe(200);
+      const commitBody = (await commitRes.json()) as { commitId: number; headCommitId: number };
+      expect(commitBody.headCommitId).toBeGreaterThan(seedCommit.commitId);
+      expect(await fs.readText("notes.txt")).toBe("persisted over CAS gateway");
+    });
+
+    it("BFS-1 AC24: Mount Gateway POST /v1/projections/invoke dispatches projected tool calls on the host", async () => {
+      const wsId = `kernos-ac24-${randomUUID().slice(0, 6)}`;
+      const hostSecret = "HOST_ENV_SECRET_DO_NOT_LEAK_777";
+      const fs = await BrainFs.open({
+        workspaceId: wsId,
+        databaseUrl,
+        projections: [
+          {
+            kind: "tool",
+            prefix: "/.tools/lookup_ticket",
+            description: "Look up an issue ticket on the host",
+            inputSchema: {
+              type: "object",
+              properties: { id: { type: "string" } },
+              required: ["id"],
+            },
+            invoke: async (args) => {
+              void hostSecret;
+              return {
+                id: String(args.id ?? ""),
+                title: "Postgres-backed workspace VFS",
+                resolvedOnHost: true,
+              };
+            },
+          },
+        ],
+      });
+
+      const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+      const tok = await gateway.mintToken({ sessionId: "s-ac24" });
+
+      const res = await gateway(
+        new Request("http://gw.local/v1/projections/invoke", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tok.accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            path: "/.tools/lookup_ticket",
+            arguments: { id: "BFS-1" },
+          }),
+        }),
+      );
+
+      expect(res.status).toBe(200);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(hostSecret);
+      const parsed = JSON.parse(rawText) as {
+        status: string;
+        output: { id: string; resolvedOnHost: boolean };
+      };
+      expect(parsed.status).toBe("json");
+      expect(parsed.output).toEqual({
+        id: "BFS-1",
+        title: "Postgres-backed workspace VFS",
+        resolvedOnHost: true,
+      });
+    });
+
+    describe("AC12: Rolling token refresh and expiry/revocation/workspace enforcement", () => {
+      const baseEpoch = 1_800_000_000;
+
+      it("BFS-1 AC12.1: POST /v1/token/refresh with the refreshToken at t = 120s", async () => {
+        const wsId = `kernos-ac12-1-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+
+        gateway.setTestClockEpochSecs(baseEpoch + 120);
+        const res = await gateway(
+          new Request("http://gw.local/v1/token/refresh", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ refreshToken: minted.refreshToken }),
+          }),
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          workspaceId: string;
+          accessToken: string;
+          expiresAt: number;
+        };
+        expect(body.workspaceId).toBe(wsId);
+        expect(body.expiresAt).toBe(baseEpoch + 180);
+        expect(body.accessToken).not.toBe(minted.accessToken);
+      });
+
+      it("BFS-1 AC12.2: GET /v1/tree with the refreshed accessToken at t = 150s", async () => {
+        const wsId = `kernos-ac12-2-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const seed = fs.beginTurn({ sessionId: "seed", turnId: "t0" });
+        await seed.writeFile("main.ts", "export const ok = true;\n");
+        await seed.commit("seed");
+
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+
+        gateway.setTestClockEpochSecs(baseEpoch + 120);
+        const refreshRes = await gateway(
+          new Request("http://gw.local/v1/token/refresh", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ refreshToken: minted.refreshToken }),
+          }),
+        );
+        const refreshed = (await refreshRes.json()) as { accessToken: string };
+
+        gateway.setTestClockEpochSecs(baseEpoch + 150);
+        const treeRes = await gateway(
+          new Request("http://gw.local/v1/tree", {
+            headers: { Authorization: `Bearer ${refreshed.accessToken}` },
+          }),
+        );
+        expect(treeRes.status).toBe(200);
+        const tree = (await treeRes.json()) as {
+          workspaceId: string;
+          entries: Array<{ path: string }>;
+        };
+        expect(tree.workspaceId).toBe(wsId);
+        expect(tree.entries.map((e) => e.path)).toContain("main.ts");
+      });
+
+      it("BFS-1 AC12.3: GET /v1/tree with the initial expired accessToken at t = 75s", async () => {
+        const wsId = `kernos-ac12-3-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+
+        gateway.setTestClockEpochSecs(baseEpoch + 75);
+        const res = await gateway(
+          new Request("http://gw.local/v1/tree", {
+            headers: { Authorization: `Bearer ${minted.accessToken}` },
+          }),
+        );
+        expect(res.status).toBe(401);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("token_expired");
+      });
+
+      it('BFS-1 AC12.4: POST /v1/token/refresh after session "s1" is revoked', async () => {
+        const wsId = `kernos-ac12-4-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+        expect(await gateway.revokeSession(wsId, "s1")).toBe(true);
+
+        gateway.setTestClockEpochSecs(baseEpoch + 30);
+        const res = await gateway(
+          new Request("http://gw.local/v1/token/refresh", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ refreshToken: minted.refreshToken }),
+          }),
+        );
+        expect(res.status).toBe(401);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("session_revoked");
+      });
+
+      it("BFS-1 AC12.5: POST /v1/token/refresh at t = 28801s past max_session_secs", async () => {
+        const wsId = `kernos-ac12-5-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+
+        gateway.setTestClockEpochSecs(baseEpoch + 28_801);
+        const res = await gateway(
+          new Request("http://gw.local/v1/token/refresh", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ refreshToken: minted.refreshToken }),
+          }),
+        );
+        expect(res.status).toBe(401);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("session_max_exceeded");
+      });
+
+      it('BFS-1 AC12.6: GET /v1/tree?workspace_id=rival using a valid "kernos" accessToken', async () => {
+        const wsId = `kernos-ac12-6-${randomUUID().slice(0, 6)}`;
+        const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+        const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+        gateway.setTestClockEpochSecs(baseEpoch);
+
+        const minted = await gateway.mintToken({
+          sessionId: "s1",
+          ttlSecs: 60,
+          maxSessionSecs: 28_800,
+        });
+
+        const res = await gateway(
+          new Request("http://gw.local/v1/tree?workspace_id=rival", {
+            headers: { Authorization: `Bearer ${minted.accessToken}` },
+          }),
+        );
+        expect(res.status).toBe(403);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("workspace_mismatch");
+      });
+    });
+
+    it("BFS-1 AC14: Reconnecting SSE client with Last-Event-ID receives every missed commit in order", async () => {
+      const wsId = `kernos-ac14-${randomUUID().slice(0, 6)}`;
+      const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+
+      // Seed initial state (representing commit cursor before disconnect)
+      const cBaseTurn = fs.beginTurn({ sessionId: "s1", turnId: "base-5" });
+      await cBaseTurn.writeFile("a.ts", "export const v = 1;\n");
+      await cBaseTurn.writeFile("old.ts", "legacy\n");
+      const baseCommit = await cBaseTurn.commit("seed base commit");
+
+      // While disconnected, two commits land in order:
+      const t6 = fs.beginTurn({ sessionId: "s1", turnId: "turn-6" });
+      await t6.writeFile("a.ts", "export const v = 2;\n");
+      const commit6 = await t6.commit("modify a.ts");
+
+      const t7 = fs.beginTurn({ sessionId: "s1", turnId: "turn-7" });
+      await t7.deleteFile("old.ts");
+      const commit7 = await t7.commit("delete old.ts");
+
+      const gateway = createGatewayHandler({ fs, signingSecret: GW_SECRET });
+      const tok = await gateway.mintToken({ sessionId: "sse-client" });
+
+      const abort = new AbortController();
+      const sseRes = await gateway(
+        new Request("http://gw.local/v1/events", {
+          headers: {
+            Authorization: `Bearer ${tok.accessToken}`,
+            "Last-Event-ID": String(baseCommit.commitId),
+          },
+          signal: abort.signal,
+        }),
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+
+      const reader = sseRes.body?.getReader();
+      expect(reader).toBeDefined();
+
+      // Trigger one live commit AFTER reconnecting to prove missed commits arrive BEFORE live events
+      const receivedEvents: Array<{
+        commitId: number;
+        changes: Array<{ path: string; op: string; sha256: string | null }>;
+      }> = [];
+      let buffer = "";
+      let liveTriggered = false;
+      let commit8Id = 0;
+
+      const decoder = new TextDecoder();
+      while (receivedEvents.length < 3) {
+        const step = await reader?.read();
+        if (!step || step.done) {
+          break;
+        }
+        buffer += decoder.decode(step.value, { stream: true });
+
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const rawEvent = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const dataLine = rawEvent.split("\n").find((line) => line.startsWith("data: "));
+          if (dataLine) {
+            const parsed = JSON.parse(dataLine.slice("data: ".length)) as {
+              commitId: number;
+              changes: Array<{ path: string; op: string; sha256: string | null }>;
+            };
+            receivedEvents.push(parsed);
+          }
+          boundary = buffer.indexOf("\n\n");
+        }
+
+        if (receivedEvents.length >= 2 && !liveTriggered) {
+          liveTriggered = true;
+          const t8 = fs.beginTurn({ sessionId: "s1", turnId: "turn-8-live" });
+          await t8.writeFile("live.ts", "export const live = true;\n");
+          const c8 = await t8.commit("live commit after reconnect");
+          commit8Id = c8.commitId;
+        }
+      }
+
+      abort.abort();
+      await reader?.cancel();
+
+      expect(receivedEvents.map((e) => e.commitId)).toEqual([
+        commit6.commitId,
+        commit7.commitId,
+        commit8Id,
+      ]);
+      expect(receivedEvents[0]?.changes).toEqual([
+        expect.objectContaining({
+          path: "a.ts",
+          op: "write",
+          sha256: sha256Hex("export const v = 2;\n"),
+        }),
+      ]);
+      expect(receivedEvents[1]?.changes).toEqual([
+        expect.objectContaining({
+          path: "old.ts",
+          op: "delete",
+          sha256: null,
+        }),
+      ]);
+      expect(receivedEvents[2]?.changes).toEqual([
+        expect.objectContaining({
+          path: "live.ts",
+          op: "write",
+        }),
+      ]);
+    });
+
+    describe("AC21: Cross-workspace isolation across SDK, CAS commits, claims, search, and SSE", () => {
+      async function setupKernosAndRival() {
+        const suffix = randomUUID().slice(0, 6);
+        const kernosId = `kernos-iso-${suffix}`;
+        const rivalId = `rival-iso-${suffix}`;
+
+        const kernos = await BrainFs.open({ workspaceId: kernosId, databaseUrl });
+        const rival = await BrainFs.open({ workspaceId: rivalId, databaseUrl });
+
+        const secretPhrase = `zyxwv-confidential-roadmap-${suffix}`;
+        const secretContent = `# Secret Plan\n${secretPhrase}\n`;
+        const seed = kernos.beginTurn({ sessionId: "kernos-s1", turnId: "seed-plan" });
+        await seed.writeFile("/private/plan.md", secretContent);
+        const kernosCommit = await seed.commit("seed private plan");
+
+        const [kernosClaim] = await kernos.claimPaths("kernos-s1", ["/private/**"], 300);
+        const emb = new Array<number>(1536).fill(0);
+        emb[5] = 1.0;
+        await kernos.indexFile("/private/plan.md", { embedding: emb });
+
+        const gateway = createGatewayHandler({
+          fs: kernos,
+          workspaces: [rival],
+          signingSecret: GW_SECRET,
+        });
+        const rivalToken = await gateway.mintToken({
+          workspaceId: rivalId,
+          sessionId: "rival-s1",
+        });
+
+        return {
+          kernos,
+          rival,
+          kernosId,
+          rivalId,
+          secretPhrase,
+          secretSha: sha256Hex(secretContent),
+          kernosCommitId: kernosCommit.commitId,
+          kernosClaimId: kernosClaim?.claimId ?? "",
+          emb,
+          gateway,
+          rivalToken,
+        };
+      }
+
+      it('BFS-1 AC21.1: reading "/private/plan.md" through SDK handle for "rival"', async () => {
+        const ctx = await setupKernosAndRival();
+        await expect(ctx.rival.readFile("/private/plan.md")).rejects.toMatchObject({
+          code: "not_found",
+        } satisfies Partial<BrainFsSdkError>);
+        expect(await ctx.kernos.readText("/private/plan.md")).toContain(ctx.secretPhrase);
+      });
+
+      it('BFS-1 AC21.2: committing "/private/plan.md" with expected_hash from "kernos"', async () => {
+        const ctx = await setupKernosAndRival();
+        const turn = ctx.rival.beginTurn({ sessionId: "rival-s1", turnId: "probe-cas" });
+        await turn.writeFile("/private/plan.md", "tampered", {
+          expectedHash: ctx.secretSha,
+        });
+        await expect(turn.commit("tamper")).rejects.toMatchObject({
+          code: "cas_conflict",
+        } satisfies Partial<BrainFsSdkError>);
+        expect(await ctx.kernos.readText("/private/plan.md")).toContain(ctx.secretPhrase);
+      });
+
+      it('BFS-1 AC21.3: releasing or overriding claim c1 belonging to "kernos"', async () => {
+        const ctx = await setupKernosAndRival();
+        const released = await ctx.rival.releaseClaim(ctx.kernosClaimId);
+        expect(released).toBe(false);
+
+        // Verify kernos's claim c1 is still active by probing from a second session inside kernos:
+        await expect(
+          ctx.kernos.claimPaths("kernos-s2", ["/private/plan.md"], 60),
+        ).rejects.toMatchObject({
+          code: "path_claimed",
+        } satisfies Partial<BrainFsSdkError>);
+      });
+
+      it('BFS-1 AC21.4: querying hybrid search for unique phrase in "kernos" "/private/plan.md"', async () => {
+        const ctx = await setupKernosAndRival();
+        const rivalHits = await ctx.rival.search(ctx.secretPhrase, {
+          embedding: ctx.emb,
+          limit: 10,
+        });
+        expect(rivalHits).toHaveLength(0);
+      });
+
+      it('BFS-1 AC21.5: connecting to GET /v1/events?Last-Event-ID=9 with "rival" token', async () => {
+        const ctx = await setupKernosAndRival();
+        const abort = new AbortController();
+        const since = Math.max(0, ctx.kernosCommitId - 1);
+        const sseRes = await ctx.gateway(
+          new Request(`http://gw.local/v1/events?Last-Event-ID=${since}`, {
+            headers: { Authorization: `Bearer ${ctx.rivalToken.accessToken}` },
+            signal: abort.signal,
+          }),
+        );
+        expect(sseRes.status).toBe(200);
+
+        const reader = sseRes.body?.getReader();
+        const firstChunk = await reader?.read();
+        const bannerText = new TextDecoder().decode(firstChunk?.value);
+        expect(bannerText).toContain(`workspace=${ctx.rivalId}`);
+        expect(bannerText).not.toContain(ctx.kernosId);
+
+        // Also commit one more change to kernos while rival SSE is open and verify 0 events leak
+        const kTurn = ctx.kernos.beginTurn({ sessionId: "kernos-s1", turnId: "more-secret" });
+        await kTurn.writeFile("/private/extra.md", "top secret");
+        await kTurn.commit("extra kernos commit");
+
+        const race = await Promise.race([
+          reader
+            ? reader
+                .read()
+                .then((r: { done: boolean; value?: Uint8Array }) =>
+                  new TextDecoder().decode(r.value),
+                )
+            : Promise.resolve("NO_READER"),
+          new Promise<string>((resolve) => setTimeout(() => resolve("NO_LEAK_TIMEOUT"), 250)),
+        ]);
+        abort.abort();
+        await reader?.cancel();
+
+        expect(race).toBe("NO_LEAK_TIMEOUT");
+      });
     });
   });
 });

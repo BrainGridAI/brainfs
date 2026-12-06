@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/brainfs-core",
+  "crates/brainfs-gateway",
   "crates/brainfs-shell",
   "packages/brainfs",
 ]
@@ -14,6 +15,7 @@ repository = "https://github.com/BrainGridAI/brainfs"
 
 [workspace.dependencies]
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 bashkit = { version = "0.23", features = ["jq"] }
 bytes = "1.10"
@@ -25,6 +27,9 @@ globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 hex = "0.4"
+hmac = "0.12"
+http = "1.2"
+http-body-util = "0.1"
 napi = { version = "2.16", default-features = false, features = ["napi9", "async", "tokio_rt", "serde-json"] }
 napi-build = "2.1"
 napi-derive = "2.16"
@@ -37,4 +42,5 @@ thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "signal"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tokio-postgres-rustls = "0.13"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }

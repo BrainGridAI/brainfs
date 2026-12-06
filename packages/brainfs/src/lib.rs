@@ -706,3 +706,273 @@ impl NativeBrainFsTurn {
         serde_json::to_string(&out).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
     }
 }
+
+#[napi(object)]
+pub struct JsBufferedGatewayResponse {
+    pub status: u16,
+    pub headers_json: String,
+    pub body: Buffer,
+}
+
+#[napi]
+pub struct NativeSseSubscription {
+    stream: Arc<tokio::sync::Mutex<Option<brainfs_gateway::sse::SseByteStream>>>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[napi]
+impl NativeSseSubscription {
+    #[napi]
+    pub async fn next_chunk(&self) -> Result<Option<Buffer>> {
+        use futures_util::StreamExt;
+        use std::sync::atomic::Ordering;
+
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let notified = self.cancel_notify.notified();
+        tokio::pin!(notified);
+
+        let mut guard = tokio::select! {
+            _ = &mut notified => return Ok(None),
+            g = self.stream.lock() => g,
+        };
+
+        if self.closed.load(Ordering::SeqCst) {
+            *guard = None;
+            return Ok(None);
+        }
+
+        let Some(stream) = guard.as_mut() else {
+            return Ok(None);
+        };
+
+        tokio::select! {
+            _ = &mut notified => {
+                *guard = None;
+                Ok(None)
+            }
+            item = stream.next() => {
+                match item {
+                    Some(Ok(bytes)) => Ok(Some(Buffer::from(bytes.to_vec()))),
+                    None => {
+                        *guard = None;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+    }
+}
+
+#[napi]
+pub struct NativeGatewayServer {
+    addr: std::net::SocketAddr,
+    shutdown: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[napi]
+impl NativeGatewayServer {
+    #[napi(getter)]
+    pub fn port(&self) -> u32 {
+        self.addr.port() as u32
+    }
+
+    #[napi(getter)]
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.shutdown.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[napi]
+pub struct NativeGateway {
+    svc: brainfs_gateway::GatewayService,
+}
+
+#[napi]
+impl NativeGateway {
+    #[napi(factory)]
+    pub fn from_brain_fs(fs: &NativeBrainFs, signing_secret: Buffer) -> Result<Self> {
+        let svc = brainfs_gateway::GatewayService::new(
+            fs.handle.store_arc(),
+            fs.handle.object_store_arc(),
+            signing_secret.to_vec(),
+            fs.handle.max_bytes(),
+        )
+        .map_err(to_napi_err)?;
+        svc.set_global_projections(fs.handle.projections().clone());
+        svc.set_workspace_projections(
+            fs.handle.workspace_id().to_string(),
+            fs.handle.projections().clone(),
+        );
+        Ok(Self { svc })
+    }
+
+    #[napi(factory)]
+    pub fn open_postgres(
+        database_url: String,
+        signing_secret: Buffer,
+        object_store_dir: Option<String>,
+        max_bytes: Option<i64>,
+    ) -> Result<Self> {
+        let pg = PostgresStore::connect(&database_url).map_err(to_napi_err)?;
+        let store: Arc<dyn BrainFsStore> = Arc::new(pg);
+        let obj_store: Option<Arc<dyn ObjectStoreBackend>> = match object_store_dir {
+            Some(dir) => Some(Arc::new(LocalDirObjectStore::new(dir))),
+            None => Some(Arc::new(MemoryObjectStore::new())),
+        };
+        let max_b = max_bytes
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(DEFAULT_WORKSPACE_MAX_BYTES);
+        let svc =
+            brainfs_gateway::GatewayService::new(store, obj_store, signing_secret.to_vec(), max_b)
+                .map_err(to_napi_err)?;
+        Ok(Self { svc })
+    }
+
+    #[napi]
+    pub fn register_workspace(&self, fs: &NativeBrainFs) {
+        self.svc.set_workspace_projections(
+            fs.handle.workspace_id().to_string(),
+            fs.handle.projections().clone(),
+        );
+    }
+
+    #[napi]
+    pub fn set_test_clock(&self, epoch_secs: Option<i64>) {
+        self.svc.set_test_clock_epoch_secs(epoch_secs);
+    }
+
+    #[napi]
+    pub async fn mint_token(&self, opts_json: String) -> Result<String> {
+        let opts: brainfs_gateway::MintTokenOptions =
+            serde_json::from_str(&opts_json).map_err(|e| {
+                Error::new(Status::InvalidArg, format!("invalid MintTokenOptions: {e}"))
+            })?;
+        let minted = self.svc.mint_token(opts).await.map_err(to_napi_err)?;
+        serde_json::to_string(&minted)
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
+    pub async fn revoke_session(&self, workspace_id: String, session_id: String) -> Result<bool> {
+        self.svc
+            .revoke_session(&workspace_id, &session_id)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn dispatch_http(
+        &self,
+        method: String,
+        uri: String,
+        headers_json: String,
+        body: Buffer,
+    ) -> Result<JsBufferedGatewayResponse> {
+        let headers: Vec<(String, String)> = serde_json::from_str(&headers_json)
+            .map_err(|e| Error::new(Status::InvalidArg, format!("invalid headers JSON: {e}")))?;
+        let res = self
+            .svc
+            .dispatch_buffered(&method, &uri, headers, bytes::Bytes::from(body.to_vec()))
+            .await
+            .map_err(to_napi_err)?;
+        let resp_headers_json = serde_json::to_string(&res.headers)
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
+        Ok(JsBufferedGatewayResponse {
+            status: res.status,
+            headers_json: resp_headers_json,
+            body: Buffer::from(res.body.to_vec()),
+        })
+    }
+
+    #[napi]
+    pub async fn open_sse(
+        &self,
+        headers_json: String,
+        query_workspace_id: Option<String>,
+        last_event_id: Option<i64>,
+    ) -> Result<EitherSseResult> {
+        let pairs: Vec<(String, String)> = serde_json::from_str(&headers_json)
+            .map_err(|e| Error::new(Status::InvalidArg, format!("invalid headers JSON: {e}")))?;
+        let mut hmap = http::HeaderMap::new();
+        for (k, v) in pairs {
+            if let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_bytes(k.as_bytes()),
+                http::header::HeaderValue::from_str(&v),
+            ) {
+                hmap.insert(name, val);
+            }
+        }
+
+        match self
+            .svc
+            .open_sse_stream(&hmap, query_workspace_id.as_deref(), last_event_id)
+            .await
+        {
+            Ok(stream) => Ok(EitherSseResult {
+                status: 200,
+                error_json: None,
+                subscription: Some(NativeSseSubscription {
+                    stream: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+                    cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                    closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }),
+            }),
+            Err(err) => {
+                let err_body = json!({
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                    }
+                });
+                Ok(EitherSseResult {
+                    status: err.status.as_u16(),
+                    error_json: Some(err_body.to_string()),
+                    subscription: None,
+                })
+            }
+        }
+    }
+
+    #[napi]
+    pub async fn listen_tcp(&self, bind_addr: String) -> Result<NativeGatewayServer> {
+        let (addr, shutdown_tx) = self.svc.bind_tcp(&bind_addr).await.map_err(to_napi_err)?;
+        Ok(NativeGatewayServer {
+            addr,
+            shutdown: std::sync::Mutex::new(Some(shutdown_tx)),
+        })
+    }
+}
+
+#[napi]
+pub struct EitherSseResult {
+    pub status: u16,
+    pub error_json: Option<String>,
+    subscription: Option<NativeSseSubscription>,
+}
+
+#[napi]
+impl EitherSseResult {
+    #[napi]
+    pub fn take_subscription(&mut self) -> Option<NativeSseSubscription> {
+        self.subscription.take()
+    }
+}

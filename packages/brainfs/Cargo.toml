@@ -13,9 +13,12 @@ crate-type = ["cdylib", "rlib"]
 async-trait.workspace = true
 base64.workspace = true
 brainfs-core = { path = "../../crates/brainfs-core" }
+brainfs-gateway = { path = "../../crates/brainfs-gateway" }
 brainfs-shell = { path = "../../crates/brainfs-shell" }
+bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+http.workspace = true
 napi.workspace = true
 napi-derive.workspace = true
 serde.workspace = true
