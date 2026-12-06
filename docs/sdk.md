@@ -2,13 +2,13 @@
 
 The `brainfs` package ships three entrypoints with zero runtime npm dependencies:
 
-- `brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionProvider` types.
+- `brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionRegistration` types.
 - `brainfs/ai`: `createBrainFsTools` for Vercel AI SDK v6 and v7 tool loops.
-- `brainfs/gateway`: `createGatewayHandler`, `createGatewayServer`, `mintGatewayToken`, and `revokeGatewaySession`.
+- `brainfs/gateway`: `createGatewayHandler`, `mintGatewayToken`, and `revokeGatewaySession`.
 
 ## Opening a workspace
 
-Pass `databaseUrl` for a direct Rust `deadpool-postgres` pool, `dbAdapter` to reuse an existing Node database pool, or omit both in unit tests to use an isolated in-memory store.
+Pass `databaseUrl` for a direct Rust `deadpool-postgres` pool, `dbAdapter` to attach a serverless Node database pool, or omit both in unit tests to use an isolated in-memory store.
 
 ```ts
 import { BrainFs } from "brainfs";
@@ -17,14 +17,13 @@ const fs = await BrainFs.open({
   workspaceId: "kernos",
   databaseUrl: process.env.DATABASE_URL,
   maxBytes: 512 * 1024 * 1024, // 512 MiB workspace quota
+  migrate: true,
 });
-
-await fs.migrate();
 ```
 
 ### Sharing a serverless Node connection pool (`dbAdapter`)
 
-On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already hold a `pg.Pool` or Prisma client, pass `dbAdapter` so `brainfs` executes its SQL batch through your existing pool without opening extra Postgres connections:
+On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
 
 ```ts
 import { BrainFs } from "brainfs";
@@ -35,11 +34,8 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 const fs = await BrainFs.open({
   workspaceId: "kernos",
   dbAdapter: {
-    async query(sql, paramsJson) {
-      const params = JSON.parse(paramsJson) as unknown[];
-      const result = await pool.query(sql, params);
-      return JSON.stringify(result.rows);
-    },
+    connectionString: process.env.DATABASE_URL,
+    query: (sql, params) => pool.query(sql, params),
   },
 });
 ```
@@ -72,33 +68,31 @@ const fs = await BrainFs.open({
 `beginTurn` opens an isolated overlay. Reads inside the turn see uncommitted writes immediately, while concurrent sessions see nothing until `commit()` succeeds.
 
 ```ts
-const claim = await fs.acquireClaim({
-  path: "/src/billing",
-  sessionId: "agent-a",
-  ttlSeconds: 300,
-});
+const [claim] = await fs.claimPaths("agent-a", ["/src/billing/**"], 300);
 
 const turn = fs.beginTurn({
   sessionId: "agent-a",
   turnId: "turn-01",
-  policy: {
-    readRoots: ["/"],
-    writeRules: [{ prefix: "/src", allow: true }],
-  },
 });
 
 await turn.writeFile("/src/billing/calc.ts", "export const taxRate = 0.0825;\n");
-await turn.editRange("/src/billing/calc.ts", 1, 1, "export const taxRate = 0.085;\n");
+await turn.editFile(
+  "/src/billing/calc.ts",
+  "export const taxRate = 0.0825;",
+  "export const taxRate = 0.085;",
+);
 
 const committed = await turn.commit("update billing tax rate");
-await fs.releaseClaim(claim.claimId, "agent-a");
+if (claim) {
+  await fs.releaseClaim(claim.claimId);
+}
 ```
 
-If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "CONFLICT"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
+If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
 
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 
-Register a `ProjectionProvider` to expose live application rows as files or mount executable `0555` tools under `/.tools/` whose implementation runs on your host:
+Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:
 
 ```ts
 const fs = await BrainFs.open({
@@ -106,23 +100,15 @@ const fs = await BrainFs.open({
   databaseUrl: process.env.DATABASE_URL,
   projections: [
     {
-      prefix: "/.tools",
-      list: () => [
-        {
-          subPath: "lookup_ticket",
-          byteSize: 0,
-          writable: false,
-          executable: true,
-          description: "Fetch a ticket from the host tracker API",
-          inputSchema: {
-            type: "object",
-            required: ["id"],
-            properties: { id: { type: "string" } },
-          },
-        },
-      ],
-      read: () => null,
-      invoke: async (_subPath, args) => {
+      kind: "tool",
+      prefix: "/.tools/lookup_ticket",
+      description: "Fetch a ticket from the host tracker API",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: { id: { type: "string" } },
+      },
+      invoke: async (args) => {
         const { id } = args as { id: string };
         const ticket = await fetchTicketWithHostSecret(id, process.env.LINEAR_API_KEY);
         return { status: "json", output: ticket };
@@ -136,7 +122,7 @@ Inside both virtual Bash (`/.tools/lookup_ticket --id BFS-1`) and OS-mounted clo
 
 ## Vercel AI SDK integration (`brainfs/ai`)
 
-`createBrainFsTools` returns a ready-to-pass tool map (`bash`, `readFile`, `writeFile`, `editFile`, `listFiles`, `searchFiles`) bound to a `BrainFsTurn`:
+`createBrainFsTools(turn)` returns a ready-to-pass tool map (`bash`, `read_file`, `write_file`, `edit_file`) bound to a `BrainFsTurn`:
 
 ```ts
 import { generateText } from "ai";
@@ -148,7 +134,7 @@ const turn = fs.beginTurn({ sessionId: "chat-42", turnId: "msg-7" });
 
 const result = await generateText({
   model: yourModel,
-  tools: createBrainFsTools({ fs, turn }),
+  tools: createBrainFsTools(turn),
   prompt: "Inspect src/, fix any failing CSV parser edge cases, and summarize your diff.",
 });
 
@@ -162,26 +148,26 @@ Embed the Mount Gateway directly inside a Next.js App Router route (`app/api/bra
 ```ts
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
 
-const gateway = await createGatewayHandler({
+const gateway = createGatewayHandler({
   databaseUrl: process.env.DATABASE_URL,
-  signingSecret: process.env.BRAINFS_GATEWAY_SECRET,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
   basePath: "/api/brainfs",
 });
 
-export const GET = gateway.fetch;
-export const POST = gateway.fetch;
+export const GET = gateway;
+export const POST = gateway;
 
 const credentials = await mintGatewayToken({
   databaseUrl: process.env.DATABASE_URL,
-  signingSecret: process.env.BRAINFS_GATEWAY_SECRET,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
   workspaceId: "kernos",
   sessionId: "sandbox-01",
   readRoots: ["/"],
-  writeRules: [
-    { prefix: "/", allow: true },
-    { prefix: "/.locked", allow: false },
-  ],
-  ttlSeconds: 900,
-  sessionMaxSeconds: 86_400,
+  writeRules: {
+    allow: ["/**"],
+    deny: ["/.locked/**"],
+  },
+  ttlSecs: 900,
+  maxSessionSecs: 86_400,
 });
 ```

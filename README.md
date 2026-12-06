@@ -46,9 +46,8 @@ const fs = await BrainFs.open({
   workspaceId: "kernos",
   databaseUrl: "postgresql://postgres:postgres@127.0.0.1:5432/brainfs",
   maxBytes: 256 * 1024 * 1024, // 256 MiB workspace quota
+  migrate: true,
 });
-
-await fs.migrate();
 
 const turn = fs.beginTurn({ sessionId: "chat-01", turnId: "turn-01" });
 await turn.writeFile(
@@ -145,22 +144,20 @@ import { generateText } from "ai";
 import { BrainFs } from "brainfs";
 import { createBrainFsTools } from "brainfs/ai";
 
-const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: process.env.DATABASE_URL });
-const turn = fs.beginTurn({
-  sessionId: "agent-run-9",
-  turnId: "step-1",
-  policy: {
-    readRoots: ["/"],
-    writeRules: [
-      { prefix: "/src", allow: true },
-      { prefix: "/src/generated", allow: false },
-    ],
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  readRoots: ["/"],
+  writeRules: {
+    allow: ["/src/**"],
+    deny: ["/src/generated/**"],
   },
 });
+const turn = fs.beginTurn({ sessionId: "agent-run-9", turnId: "step-1" });
 
 const response = await generateText({
   model: yourModel,
-  tools: createBrainFsTools({ fs, turn }),
+  tools: createBrainFsTools(turn),
   prompt: "Search /src for hardcoded currency codes and extract them into /src/currencies.ts.",
 });
 
@@ -177,23 +174,15 @@ const fs = await BrainFs.open({
   databaseUrl: process.env.DATABASE_URL,
   projections: [
     {
-      prefix: "/.tools",
-      list: () => [
-        {
-          subPath: "lookup_invoice",
-          byteSize: 0,
-          writable: false,
-          executable: true,
-          description: "Look up an invoice status from the billing host",
-          inputSchema: {
-            type: "object",
-            required: ["id"],
-            properties: { id: { type: "string" } },
-          },
-        },
-      ],
-      read: () => null,
-      invoke: async (_subPath, args) => {
+      kind: "tool",
+      prefix: "/.tools/lookup_invoice",
+      description: "Look up an invoice status from the billing host",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: { id: { type: "string" } },
+      },
+      invoke: async (args) => {
         const { id } = args as { id: string };
         const invoice = await fetchInvoiceFromBillingApi(id, process.env.STRIPE_SECRET_KEY);
         return { status: "json", output: { id, paid: invoice.paid } };
@@ -243,10 +232,8 @@ const s3 = new S3Client({
 export const fs = await BrainFs.open({
   workspaceId: "kernos",
   dbAdapter: {
-    async query(sql, paramsJson) {
-      const res = await pool.query(sql, JSON.parse(paramsJson) as unknown[]);
-      return JSON.stringify(res.rows);
-    },
+    connectionString: process.env.SUPABASE_POOLER_URL,
+    query: (sql, params) => pool.query(sql, params),
   },
   objectStore: {
     async put(key, bytes) {
