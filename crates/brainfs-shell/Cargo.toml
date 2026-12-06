@@ -1,0 +1,18 @@
+[package]
+name = "brainfs-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust virtual Bash shell and agent tool builtins over BrainFS turns"
+
+[dependencies]
+async-trait.workspace = true
+bashkit.workspace = true
+brainfs-core = { path = "../brainfs-core" }
+csv.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

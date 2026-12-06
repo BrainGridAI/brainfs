@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
+import { createBrainFsTools } from "brainfs/ai";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const DOCKER_ENV = {
@@ -489,6 +490,59 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         turnId: "restore-1",
       });
       expect(await fs.readText("docs/architecture.md")).toContain("RRF k=60 hybrid search");
+    });
+  });
+
+  describe("R4: Vercel AI SDK ToolSet integration", () => {
+    it("BFS-1 AC7: The Vercel AI SDK ToolSet runs virtual Bash and ranged file edits in one turn commit", async () => {
+      const wsId = `kernos-ac7-${randomUUID().slice(0, 6)}`;
+      const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
+
+      const lines: string[] = [];
+      for (let i = 1; i <= 200; i += 1) {
+        lines.push(i === 15 ? "const port = 3000;" : `// server line ${i}`);
+      }
+      const seedTurn = fs.beginTurn({ sessionId: "seed", turnId: "seed-ac7" });
+      await seedTurn.writeFile("src/server.ts", `${lines.join("\n")}\n`);
+      const seedCommit = await seedTurn.commit("seed 200-line server.ts");
+
+      const aiTurn = fs.beginTurn({ sessionId: "ai-session", turnId: "turn-1" });
+      const tools = createBrainFsTools(aiTurn);
+
+      const ranged = await tools.read_file.execute({
+        path: "src/server.ts",
+        startLine: 10,
+        endLine: 25,
+      });
+      const rangedLines = ranged.content.trimEnd().split("\n");
+      expect(rangedLines).toHaveLength(16);
+      expect(ranged.content).toContain("const port = 3000;");
+      expect(ranged.content).not.toContain("// server line 9\n");
+
+      await tools.edit_file.execute({
+        path: "src/server.ts",
+        oldText: "const port = 3000;",
+        newText: "const port = 3000;\napp.listen(port);",
+      });
+
+      // Uncommitted edit is NOT yet visible in base workspace before commit:
+      const baseBeforeCommit = await fs.readText("src/server.ts");
+      expect(baseBeforeCommit).not.toContain("app.listen(port);");
+
+      // Virtual Bash inside the turn sees the uncommitted edit immediately:
+      const bashOut = await tools.bash.execute({
+        command: "rg -c 'listen' src/server.ts",
+      });
+      expect(bashOut.exitCode).toBe(0);
+      expect(bashOut.stdout.trim()).toBe("1");
+
+      const finishCommit = await aiTurn.commit("add app.listen to server.ts");
+      expect(finishCommit.commitId).toBeGreaterThan(seedCommit.commitId);
+
+      const history = await fs.fileHistory("src/server.ts", 10);
+      // 1 seed commit + 1 atomic AI turn commit = 2 revisions
+      expect(history).toHaveLength(2);
+      expect(await fs.readText("src/server.ts")).toContain("app.listen(port);");
     });
   });
 });

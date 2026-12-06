@@ -33,6 +33,33 @@ function buildNativeAddon() {
   if (existsSync(built)) {
     copyFileSync(built, "packages/brainfs/brainfs.node");
   }
+  execFileSync(
+    "./node_modules/.bin/tsc",
+    [
+      "--rootDir",
+      "packages/brainfs/src",
+      "--outDir",
+      "packages/brainfs/dist",
+      "--declaration",
+      "--target",
+      "ES2023",
+      "--module",
+      "NodeNext",
+      "--moduleResolution",
+      "NodeNext",
+      "--strict",
+      "--skipLibCheck",
+      "--verbatimModuleSyntax",
+      "packages/brainfs/src/index.ts",
+      ...(existsSync("packages/brainfs/src/ai/index.ts")
+        ? ["packages/brainfs/src/ai/index.ts"]
+        : []),
+      ...(existsSync("packages/brainfs/src/gateway/index.ts")
+        ? ["packages/brainfs/src/gateway/index.ts"]
+        : []),
+    ],
+    { stdio: "inherit", env },
+  );
   if (existsSync("crates/brainfs-cli/Cargo.toml")) {
     runCargo(["build", "--package", "brainfs-cli", "--locked"]);
   }

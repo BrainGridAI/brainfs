@@ -690,4 +690,19 @@ impl NativeBrainFsTurn {
         let out = self.turn.commit(message).await.map_err(to_napi_err)?;
         serde_json::to_string(&out).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
     }
+
+    #[napi]
+    pub async fn exec_shell(&self, command: String, limits_json: Option<String>) -> Result<String> {
+        let limits = match limits_json {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str::<brainfs_shell::ShellLimits>(&raw).map_err(|e| {
+                    Error::new(Status::InvalidArg, format!("invalid ShellLimits: {e}"))
+                })?
+            }
+            _ => brainfs_shell::ShellLimits::default(),
+        };
+        let shell = brainfs_shell::VirtualShell::new(Arc::new(self.turn.clone()), limits);
+        let out = shell.exec(&command).await;
+        serde_json::to_string(&out).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
 }

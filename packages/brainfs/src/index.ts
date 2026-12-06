@@ -157,6 +157,13 @@ export interface GcResult {
   deletedBlobs: string[];
 }
 
+export interface ShellExecOutput {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  limitExceeded: boolean;
+}
+
 export interface TurnWriteOptions {
   mode?: number;
   symlinkTarget?: string;
@@ -200,6 +207,7 @@ interface NativeTurnBinding {
   listFiles(prefix?: string | null): Promise<string>;
   checkpoint(force: boolean): Promise<string | null>;
   commit(message: string): Promise<string>;
+  execShell(command: string, limitsJson?: string | null): Promise<string>;
 }
 
 interface NativeFsBinding {
@@ -569,6 +577,24 @@ export class BrainFsTurn {
     try {
       const raw = await this._native.commit(message);
       return JSON.parse(raw) as CommitTurnOutcome;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async exec(command: string, limits?: ShellLimits): Promise<ShellExecOutput> {
+    const merged: ShellLimits = {
+      ...(this._fs.shellLimits ?? {}),
+      ...(limits ?? {}),
+    };
+    const hasAny =
+      merged.maxLoopIterations !== undefined ||
+      merged.maxFuel !== undefined ||
+      merged.maxOutputBytes !== undefined ||
+      merged.maxMemoryBytes !== undefined;
+    try {
+      const raw = await this._native.execShell(command, hasAny ? JSON.stringify(merged) : null);
+      return JSON.parse(raw) as ShellExecOutput;
     } catch (err) {
       unwrapNativeError(err);
     }

@@ -78,6 +78,40 @@ impl BrainFsTurn {
         (st.session_id.clone(), st.turn_id.clone())
     }
 
+    pub async fn overlay_changes(&self) -> Vec<(String, String)> {
+        let st = self.state.lock().await;
+        st.overlay
+            .iter()
+            .map(|(path, entry)| {
+                let op = match entry {
+                    OverlayEntry::Deleted => "delete",
+                    OverlayEntry::CopyOrRenameRef { copy_source, .. } => {
+                        if *copy_source {
+                            "copy"
+                        } else {
+                            "rename"
+                        }
+                    }
+                    OverlayEntry::Present { renamed_from, .. } => {
+                        if renamed_from.is_some() {
+                            "rename"
+                        } else if st
+                            .expected_hashes
+                            .get(path)
+                            .and_then(Option::as_ref)
+                            .is_some()
+                        {
+                            "modify"
+                        } else {
+                            "add"
+                        }
+                    }
+                };
+                (op.to_string(), path.clone())
+            })
+            .collect()
+    }
+
     pub async fn read_file(&self, raw_path: &str) -> Result<Vec<u8>, BrainFsError> {
         let rel = self.handle.policy().check_read(raw_path)?;
         let abs = to_abs_path(&rel);
