@@ -1,0 +1,9 @@
+[scripts]
+setup = "sh .kit/kit.sh setup"
+archive = "sh .kit/kit.sh archive"
+run_mode = "concurrent"
+[scripts.run.dev]
+command = "exec sh .kit/kit.sh dev"
+default = true
+[scripts.run.test]
+command = "sh .kit/kit.sh test"

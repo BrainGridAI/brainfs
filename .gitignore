@@ -1,0 +1,20 @@
+# Build outputs (Rust + Node + N-API)
+target/
+node_modules/
+dist/
+*.node
+*.tsbuildinfo
+coverage/
+
+# Environment (.env holds shared dev creds when needed; *.local is per-machine or kit-generated)
+.env
+.env.local
+.env*.local
+
+# Workspace kit: local stack (.context/ ignores itself)
+.local-stack/
+.supabase/
+supabase/.temp/
+.claude/skills
+.claude/**/*local*
+.gstack/

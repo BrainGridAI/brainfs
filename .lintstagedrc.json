@@ -1,0 +1,4 @@
+{
+  "**/*.{ts,tsx,js,mjs}": ["biome format --write --no-errors-on-unmatched"],
+  "**/*.json": ["biome format --write --no-errors-on-unmatched"]
+}
