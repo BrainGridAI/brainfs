@@ -1145,6 +1145,9 @@ modify:
   version-tracked `migrate`, `to_napi_err` with `sha256s`, the `NativeBrainFs` N-API methods.
 - `packages/brainfs/src/index.ts`: `BrainFs` methods, types, `BrainFsSdkError.sha256s`,
   `unwrapNativeError`, the `limit` check, the native binding interface.
+- `crates/brainfs-gateway/src/lib.rs`: the restricted `GET /v1/blobs` answer of D12 (404 when
+  the workspace cannot read the digest, so AC13 holds for read root `/`) and the error map
+  (added in the build, D23).
 - `package.json`: `pg` in `devDependencies` for the test adapter.
 - `docs/sdk.md`, `docs/architecture.md`, `docs/changelog.md`, `CLAUDE.md`.
 
@@ -1156,6 +1159,10 @@ create:
   the SQL result parser.
 - `tests/integration/blob-pins.test.ts`: the `@integration` scenarios and the async test adapter.
 - `tests/unit/blob-pins-migration.test.ts`: AC17 and AC19.
+- `tests/integration/blob-pins-migrate.test.ts`: AC16, the migrate paths, apart so they run
+  alone (added in the build, D23).
+- `tests/integration/blob-pins-probes.test.ts`: the plans of the `app_pin_blobs` authorization
+  probes and the SQL blank-scope rule (added in the build, D23).
 
 ## Record
 

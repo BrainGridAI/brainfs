@@ -86,7 +86,7 @@ Sandboxes never receive `DATABASE_URL`, object-storage credentials, or third-par
 | `/healthz` | `GET` | Liveness check (`{"ok":true}`). |
 | `/v1/token/refresh` | `POST` | Exchanges a non-revoked `refreshToken` within `max_expires_at` for a fresh `accessToken` and rotated `refreshToken`. |
 | `/v1/tree` | `GET` | Returns `head_commit_id`, workspace file entries filtered by token `read_roots`, and active projections. |
-| `/v1/blobs/{sha256}` | `GET` | Streams blob bytes (supports `Range: bytes=start-end`) only when `sha256` is reachable within the workspace and allowed `read_roots`. |
+| `/v1/blobs/{sha256}` | `GET` | Streams blob bytes (supports `Range: bytes=start-end`) only when `sha256` is reachable within the workspace and allowed `read_roots`. Answers `404 not_found` when the workspace cannot read the digest (absent, or held only by another workspace). For a token with `read_roots`, answers `403 outside_read_roots` when the workspace holds the digest but no path under those roots names it. |
 | `/v1/blobs/{sha256}` | `PUT` | Streams raw binary blobs up to 256 MiB, verifies SHA-256 integrity, and stages workspace blob authorization prior to `POST /v1/commits`. |
 | `/v1/commits` | `POST` | Uploads small inline blobs and commits a turn atomically after validating token `write_rules`, `read_roots`, and active path claims. |
 | `/v1/projections/read` | `GET` | Reads dynamic bytes from a host `ProjectionProvider`. |
