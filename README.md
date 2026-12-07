@@ -220,7 +220,7 @@ node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale
 pnpm bench:ab
 ```
 
-Because `origin/dev` already includes these storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to reproduce the full speedup over `v0.1.0`.
+Because `origin/dev` already includes these storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to reproduce the full speedup over `v0.1.0`. The `--ab` runner prints `W1` through `W9` directly (`fs.readFiles` was added after `7317cd4`); the `B1` row in both A/B tables compares `B1` from `pnpm bench` and `pnpm bench:scale` against the A/B `W3` point-read baseline.
 
 ---
 

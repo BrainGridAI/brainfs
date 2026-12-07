@@ -14,18 +14,21 @@ function githubHeadingSlug(rawHeading: string): string {
     .trim()
     .toLowerCase()
     .replace(/`/g, "")
-    .replace(/[^\w\s-]/g, "")
-    .trim()
-    .replace(/\s+/g, "-");
+    .replace(/[^\w -]/g, "")
+    .replace(/ /g, "-");
 }
 
 function extractHeadingSlugs(markdown: string): Set<string> {
   const slugs = new Set<string>();
+  const counts = new Map<string, number>();
   const stripped = stripFencedCodeBlocks(markdown);
   for (const line of stripped.split(/\r?\n/)) {
     const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
     if (match?.[2]) {
-      slugs.add(githubHeadingSlug(match[2]));
+      const baseSlug = githubHeadingSlug(match[2]);
+      const seen = counts.get(baseSlug) ?? 0;
+      counts.set(baseSlug, seen + 1);
+      slugs.add(seen === 0 ? baseSlug : `${baseSlug}-${seen}`);
     }
   }
   return slugs;
@@ -505,22 +508,71 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     ).toBeGreaterThan(perfIdx);
 
     const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
-    expect(perfSection).toContain("180,728.3 ms -> 3,295.1 ms");
-    expect(perfSection).toContain("54.8x");
-    expect(perfSection).toContain("7,587 files/s");
-    expect(perfSection).toContain("7,569 files/s");
-    expect(perfSection).toContain("12,426.3 ms -> 1,007.5 ms");
-    expect(perfSection).toContain("12.3x");
-    expect(perfSection).toContain("7,379 -> 238");
-    expect(perfSection).toContain("31.0x");
-    expect(perfSection).toContain("7,379 -> 240");
-    expect(perfSection).toContain("30.7x");
+    const perfIntro = perfSection.slice(0, perfSection.indexOf("### "));
+    for (const headlineFigure of [
+      "180,728.3 ms -> 3,295.1 ms",
+      "54.8x",
+      "7,587 files/s",
+      "3,303.0 ms",
+      "7,569 files/s",
+      "12,426.3 ms -> 1,007.5 ms",
+      "12.3x",
+      "4,963 files/s",
+      "250.8 ms",
+      "3,987 files/s",
+      "1,245.49 ms -> 10.89 ms",
+      "114.4x",
+      "189 -> 17",
+      "576.25 ms -> 10.04 ms",
+      "57.4x",
+      "996.4 cmds/s",
+      "2.43 ms",
+      "84.9x",
+      "41,152.3 reads/s",
+      "600 -> 1",
+      "2.66 ms",
+      "75.5x",
+      "37,594.0 reads/s",
+      "48.45 ms",
+      "35.1x",
+      "1,503 -> 2",
+      "1.80 ms",
+      "2.86 ms",
+      "10.5x",
+      "27 -> 2",
+      "7,379 -> 238",
+      "31.0x",
+      "7,379 -> 240",
+      "30.7x",
+    ]) {
+      expect(perfIntro, `missing headline figure '${headlineFigure}'`).toContain(headlineFigure);
+    }
+
+    const assertAbArithmetic = (rows: string[][], expectedNowRttSum: number) => {
+      let baseRttSum = 0;
+      let nowRttSum = 0;
+      for (const row of rows) {
+        const [id, , baseStr, nowStr, speedupStr, , , rttStr] = row;
+        const baseMs = Number(baseStr);
+        const nowMs = Number(nowStr);
+        const speedup = Number(speedupStr?.replace(/^\*\*|\*\*$/g, "").replace(/x$/, ""));
+        expect(Math.abs(speedup - baseMs / nowMs), `speedup mismatch on ${id}`).toBeLessThan(0.11);
+        const [rttBase, rttNow] = (rttStr ?? "").split("->").map((s) => Number(s.trim()));
+        if (id?.startsWith("W")) {
+          baseRttSum += rttBase ?? 0;
+          nowRttSum += rttNow ?? 0;
+        }
+      }
+      expect(baseRttSum).toBe(7379);
+      expect(nowRttSum).toBe(expectedNowRttSum);
+    };
 
     const ab25k = extractH3Subsection(
       perfSection,
       "25,000-file workspace (same-window alternating A/B, 2 rounds)",
     );
     expect(ab25k).toContain("7,587 files/s");
+    expect(Math.round((25000 * 1000) / 3295.1)).toBe(7587);
     const ab25kRows = parseMarkdownTableRows(ab25k);
     expect(ab25kRows[0]).toEqual([
       "ID",
@@ -533,11 +585,14 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
       "SQL RTTs (Base -> Now)",
     ]);
     expect(ab25kRows.slice(1)).toEqual(EXPECTED_25K_AB_ROWS);
+    assertAbArithmetic(ab25kRows.slice(1), 240);
 
     const ab5k = extractH3Subsection(
       perfSection,
       "5,000-file workspace (same-window alternating A/B, 2 rounds)",
     );
+    expect(ab5k).toContain("4,963 files/s");
+    expect(Math.round((5000 * 1000) / 1007.5)).toBe(4963);
     const ab5kRows = parseMarkdownTableRows(ab5k);
     expect(ab5kRows[0]).toEqual([
       "ID",
@@ -550,6 +605,7 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
       "SQL RTTs (Base -> Now)",
     ]);
     expect(ab5kRows.slice(1)).toEqual(EXPECTED_5K_AB_ROWS);
+    assertAbArithmetic(ab5kRows.slice(1), 238);
   });
 
   it("BFS-14 AC1.2: 1,000 -> 5,000 -> 25,000 multi-scale latency and SQL round-trip table (W1..B3)", () => {
@@ -561,10 +617,13 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     const scaleSub = extractH3Subsection(perfSection, "Scaling from 1,000 to 25,000 files");
     expect(scaleSub).toContain("250.8 ms");
     expect(scaleSub).toContain("3,987 files/s");
+    expect(Math.round((1000 * 1000) / 250.8)).toBe(3987);
     expect(scaleSub).toContain("981.6 ms");
     expect(scaleSub).toContain("5,094 files/s");
+    expect(Math.round((5000 * 1000) / 981.6)).toBe(5094);
     expect(scaleSub).toContain("3,303.0 ms");
     expect(scaleSub).toContain("7,569 files/s");
+    expect(Math.round((25000 * 1000) / 3303.0)).toBe(7569);
 
     const scaleRows = parseMarkdownTableRows(scaleSub);
     expect(scaleRows[0]).toEqual([
@@ -577,6 +636,17 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
       "25x Tree Drift",
     ]);
     expect(scaleRows.slice(1)).toEqual(EXPECTED_SCALE_ROWS);
+    for (const row of scaleRows.slice(1)) {
+      const [id, , p50_1k, , p50_25k, , driftStr] = row;
+      expect(
+        `${(Number(p50_25k) / Number(p50_1k)).toFixed(2)}x`,
+        `drift ratio mismatch on ${id}`,
+      ).toBe(driftStr);
+    }
+
+    for (const driftBound of ["0.87x", "2.09x", "1.53x", "1.68x", "2.77x", "4.39x"]) {
+      expect(scaleSub).toContain(driftBound);
+    }
     expect(scaleSub).toMatch(/skip-scan/i);
     expect(scaleSub).toContain("list_dir_entries");
     expect(scaleSub).toContain("UNNEST");
@@ -614,6 +684,8 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     );
     expect(reproSub).toContain("origin/dev");
     expect(reproSub).toContain("~1.0x");
+    expect(reproSub).toMatch(/--ab.*W1.*W9/);
+    expect(reproSub).toMatch(/B1.*W3/);
 
     const rootPkg = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")) as {
       scripts?: Record<string, string>;
@@ -630,12 +702,18 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     for (const flag of ["--ab", "--ab-ref", "--tree-files", "--scale", "--scale-list"]) {
       expect(benchRunner).toContain(`"${flag}"`);
     }
+    expect(benchRunner).toContain('abRef: "origin/dev"');
+    expect(benchRunner).toContain("abRounds: 2");
+    expect(benchRunner).toContain('"pgvector/pgvector:pg17"');
   });
 
   it("BFS-14 AC1.4: prose hygiene and relative markdown link integrity across README.md and docs/", () => {
     const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
     expect(readme, "README.md must contain zero em dashes").not.toContain("\u2014");
     expect(readme, "never call workspace_id a sandbox tenant").not.toMatch(/sandbox_id/i);
+    expect(perfSection).not.toMatch(/sandbox[ -](workspace|tenant)/i);
+    expect(perfSection).not.toMatch(/\bbattery\b/i);
 
     const docFiles = [
       readmePath,
