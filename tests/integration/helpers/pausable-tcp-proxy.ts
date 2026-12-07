@@ -108,10 +108,14 @@ export class PausableTcpProxy {
 
   /**
    * Hold the responses of each connection whose request path starts with `pathPrefix`: of the
-   * open connections (for example a long event stream) and of the later requests.
+   * open connections (for example a long event stream) and of the later requests. With
+   * `onlyNewRequests`, only of the later requests: the rest of a reply just released still passes.
    */
-  holdResponses(pathPrefix: string): void {
+  holdResponses(pathPrefix: string, opts: { onlyNewRequests?: boolean } = {}): void {
     this.responseHolds.add(pathPrefix);
+    if (opts.onlyNewRequests) {
+      return;
+    }
     for (const c of this.conns) {
       if (c.hold === null && c.lastPath.startsWith(pathPrefix)) {
         c.hold = { prefix: pathPrefix, chunks: [], ended: false };

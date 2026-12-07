@@ -877,6 +877,85 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
+  it("BFS-17 AC7.7: a stream of remote commits does not stop a save", async () => {
+    await withMount(h, "ac7-7", { seed: { "other/s.txt": "s0" } }, async (m) => {
+      const head = async () =>
+        (JSON.parse((await m.cli("status", m.dir, "--json")).stdout) as { headCommitId: number })
+          .headCommitId;
+      const remote = async (turnId: string, text: string) => {
+        const turn = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId });
+        await turn.writeFile("other/s.txt", text);
+        return (await turn.commit(`remote agent writes other/s.txt ${text}`)).commitId;
+      };
+      m.proxy.holdResponses("/v1/events");
+      m.proxy.holdRequests("/v1/tree");
+      m.proxy.holdResponses("/v1/tree", { onlyNewRequests: true });
+      await m.write("a.txt", "a\n");
+      // Each try of the save gets a tree reply with a commit in it, and a newer commit is
+      // applied from the event stream before that reply arrives.
+      const saved = async () => (await m.workspaceText("a.txt")) === "a\n";
+      let last = "s0";
+      for (let i = 1; i <= 6; i++) {
+        await waitUntil(async () => m.proxy.heldCount > 0 || (await saved()), 8000).catch(
+          async () => {
+            throw new Error(
+              `cycle ${i}: no held tree request\n${JSON.stringify(m.proxy.requests())}\n${await m.daemonLog()}`,
+            );
+          },
+        );
+        if (m.proxy.heldCount === 0) {
+          break;
+        }
+        await remote(`ac7-7-${i}a`, `s${i}a`);
+        m.proxy.releaseHeld();
+        await waitUntil(() => m.proxy.heldResponses("/v1/tree") > 0, 8000);
+        const newest = await remote(`ac7-7-${i}b`, `s${i}b`);
+        last = `s${i}b`;
+        m.proxy.releaseResponses("/v1/events");
+        await waitUntil(async () => (await head()) === newest, 8000);
+        m.proxy.holdResponses("/v1/events");
+        m.proxy.holdRequests("/v1/tree");
+        m.proxy.releaseResponses("/v1/tree");
+        m.proxy.holdResponses("/v1/tree", { onlyNewRequests: true });
+      }
+      await waitUntil(saved, 3000).catch(async () => {
+        throw new Error(`a.txt not saved during the stream\n${await m.daemonLog()}`);
+      });
+      m.proxy.releaseHeld();
+      m.proxy.releaseResponses("/v1/tree");
+      m.proxy.releaseResponses("/v1/events");
+      await waitUntil(async () => (await m.read("other/s.txt")) === last, 8000);
+    });
+  });
+
+  it.runIf(h.linux)(
+    "BFS-17 AC15.3: a late tree reply after the last close never rolls back a newer remote commit",
+    async () => {
+      await withMount(h, "ac15-3", { seed: { "other/z.txt": "v0" } }, async (m) => {
+        expect(await m.read("other/z.txt")).toBe("v0");
+        // A remote commit to an open file waits for the close; the close fetches the tree.
+        const holder = await holdOpen(m, "other/z.txt", "");
+        const first = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac15-3-1" });
+        await first.writeFile("other/z.txt", "v1");
+        await first.commit("remote agent writes other/z.txt v1");
+        await sleep(1000);
+        expect(await m.read("other/z.txt")).toBe("v0");
+        m.proxy.holdResponses("/v1/tree");
+        await holder.release();
+        await waitUntil(() => m.proxy.heldResponses("/v1/tree") > 0, 8000);
+
+        const second = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac15-3-2" });
+        await second.writeFile("other/z.txt", "v2");
+        await second.commit("remote agent writes other/z.txt v2");
+        await waitUntil(async () => (await m.read("other/z.txt")) === "v2", 8000);
+
+        m.proxy.releaseResponses("/v1/tree");
+        await sleep(1500);
+        expect(await m.read("other/z.txt"), await m.daemonLog()).toBe("v2");
+      });
+    },
+  );
+
   it("BFS-17 AC20: a remote commit that the mount applies starts no save", async () => {
     await withMount(h, "ac20", {}, async (m) => {
       await sleep(500);

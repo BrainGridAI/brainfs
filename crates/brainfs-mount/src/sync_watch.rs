@@ -1735,9 +1735,10 @@ impl WorkspaceStagingDaemon {
                 return Ok(());
             }
             let base = self.baseline.lock().await;
-            // Every head change holds the baseline lock. A head that moved during the fetch means
-            // a newer commit is applied already: this snapshot is older, so fetch again.
-            if self.head_commit_id() == cur {
+            // Every head change holds the baseline lock. The gateway never reports a head newer
+            // than its entries, so a snapshot at or past the head is as new as the mount. A head
+            // past the snapshot means a newer commit is applied already: fetch again.
+            if self.head_commit_id() <= snap.head_commit_id {
                 break (cur, snap, base);
             }
             drop(base);
@@ -1940,8 +1941,21 @@ impl WorkspaceStagingDaemon {
         {
             return Ok(());
         }
-        let snap = self.client.fetch_tree(None).await?;
-        let mut base = self.baseline.lock().await;
+        // A newer remote commit can be applied while the full tree is on its way. Apply only a
+        // snapshot at or past the head, as catch_up_remote_tree does.
+        let mut attempt = 0usize;
+        let (snap, mut base) = loop {
+            let snap = self.client.fetch_tree(None).await?;
+            let base = self.baseline.lock().await;
+            if self.head_commit_id() <= snap.head_commit_id {
+                break (snap, base);
+            }
+            drop(base);
+            attempt += 1;
+            if attempt >= 4 {
+                return Err(FLUSH_BUSY_ERROR.to_string());
+            }
+        };
         if self.has_open_write(&rel) {
             self.defer_remote_sync_for_open_writer(&rel);
             return Ok(());
@@ -2128,7 +2142,12 @@ impl WorkspaceStagingDaemon {
     pub async fn flush_dirty(&self, message: &str) -> Result<Option<i64>, String> {
         let flush_start_gen = self.snapshot_dirty_gen();
         // First catch up any missed remote commits (including refreshing expired accessToken!)
-        self.catch_up_remote_tree().await?;
+        // A busy catch up means the head moved on each try: the event stream applies remote
+        // commits as they land. The commit goes on; its expected hashes guard each path.
+        match self.catch_up_remote_tree().await {
+            Err(e) if e != FLUSH_BUSY_ERROR => return Err(e),
+            _ => {}
+        }
 
         let mut base = self.baseline.lock().await;
         let ignore = self.refresh_ignore_if_present();
