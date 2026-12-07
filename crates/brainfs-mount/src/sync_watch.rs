@@ -1518,6 +1518,10 @@ impl WorkspaceStagingDaemon {
             .collect();
 
         let mut base = self.baseline.lock().await;
+        // A catch-up can apply a newer head while this event waits for the lock.
+        if event.commit_id <= self.head_commit_id() {
+            return Ok(());
+        }
         for ch in &event.changes {
             let rel = ch.path.trim_matches('/').to_string();
             if self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
@@ -1719,16 +1723,29 @@ impl WorkspaceStagingDaemon {
     }
 
     pub async fn catch_up_remote_tree(&self) -> Result<(), String> {
-        let cur = self.head_commit_id();
-        let snap = self.client.fetch_tree(Some(cur)).await?;
-        if snap.head_commit_id <= cur
-            && !snap.full_snapshot
-            && snap.entries.is_empty()
-            && snap.deleted_paths.is_empty()
-        {
-            return Ok(());
-        }
-        let mut base = self.baseline.lock().await;
+        let mut attempt = 0usize;
+        let (cur, snap, mut base) = loop {
+            let cur = self.head_commit_id();
+            let snap = self.client.fetch_tree(Some(cur)).await?;
+            if snap.head_commit_id <= cur
+                && !snap.full_snapshot
+                && snap.entries.is_empty()
+                && snap.deleted_paths.is_empty()
+            {
+                return Ok(());
+            }
+            let base = self.baseline.lock().await;
+            // Every head change holds the baseline lock. A head that moved during the fetch means
+            // a newer commit is applied already: this snapshot is older, so fetch again.
+            if self.head_commit_id() == cur {
+                break (cur, snap, base);
+            }
+            drop(base);
+            attempt += 1;
+            if attempt >= 4 {
+                return Err(FLUSH_BUSY_ERROR.to_string());
+            }
+        };
         let mut all_deleted: BTreeSet<String> = snap
             .deleted_paths
             .iter()
@@ -2550,11 +2567,11 @@ impl WorkspaceStagingDaemon {
         }
         drop(base);
         if foreign_commit_intervened || outcome.commit_id != head_before_commit + 1 {
-            // Catch up any intervening commit in this workspace, and guarantee `head_commit_id`
-            // advances at least to `outcome.commit_id` even if the catch-up poll fails transiently.
-            if self.catch_up_remote_tree().await.is_err() {
-                self.set_head_commit_id(outcome.commit_id);
-            }
+            // Catch up any intervening commit in this workspace. When the catch-up fails, the
+            // head stays: moving it past the foreign commits would drop them on this mount. The
+            // next save starts with a catch-up from this head, and the events of those commits
+            // still apply.
+            let _ = self.catch_up_remote_tree().await;
         }
         if !skipped_raced_file {
             self.clear_local_dirty_marker_if_unchanged(flush_start_gen);

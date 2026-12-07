@@ -851,6 +851,32 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
+  it("BFS-17 AC7.6: a late catch-up reply never rolls back a newer remote commit", async () => {
+    await withMount(h, "ac7-6", { seed: { "other/y.txt": "v0" } }, async (m) => {
+      expect(await m.read("other/y.txt")).toBe("v0");
+      // The event stream and the save's tree reply wait in the proxy.
+      m.proxy.holdResponses("/v1/events");
+      m.proxy.holdResponses("/v1/tree");
+      const first = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-6-1" });
+      await first.writeFile("other/y.txt", "v1");
+      await first.commit("remote agent writes other/y.txt v1");
+      await m.write("a.txt", "a\n");
+      // The save's catch-up asked for the tree; its reply holds v1.
+      await waitUntil(() => m.proxy.heldResponses("/v1/tree") > 0, 8000);
+
+      const second = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-6-2" });
+      await second.writeFile("other/y.txt", "v2");
+      await second.commit("remote agent writes other/y.txt v2");
+      m.proxy.releaseResponses("/v1/events");
+      await waitUntil(async () => (await m.read("other/y.txt")) === "v2", 8000);
+
+      m.proxy.releaseResponses("/v1/tree");
+      await waitUntil(async () => (await m.workspaceText("a.txt")) === "a\n", 8000);
+      await sleep(1500);
+      expect(await m.read("other/y.txt"), await m.daemonLog()).toBe("v2");
+    });
+  });
+
   it("BFS-17 AC20: a remote commit that the mount applies starts no save", async () => {
     await withMount(h, "ac20", {}, async (m) => {
       await sleep(500);

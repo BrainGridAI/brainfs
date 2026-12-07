@@ -9,10 +9,19 @@ const RESPONSE_503 =
 
 type ProxyMode = "pass" | "drop" | "fail503";
 
+/** One proxied connection, for the response hold. */
+interface Conn {
+  client: Socket;
+  lastPath: string;
+  /** The prefix that holds the responses of this connection now, with the held bytes. */
+  hold: { prefix: string; chunks: Buffer[]; ended: boolean } | null;
+}
+
 /**
  * A TCP proxy in front of a test gateway. It counts the HTTP requests by method and path, and it
- * can drop every connection (`pause`), answer 503 to every request (`failWith503`), or hold the
- * requests whose path starts with a prefix until `releaseHeld` (`holdRequests`).
+ * can drop every connection (`pause`), answer 503 to every request (`failWith503`), hold the
+ * requests whose path starts with a prefix until `releaseHeld` (`holdRequests`), or hold the
+ * responses to them until `releaseResponses` (`holdResponses`).
  *
  * Tests that use it must call the CLI and the file system through async APIs, because the proxy
  * forwards bytes on the Node event loop.
@@ -23,6 +32,8 @@ export class PausableTcpProxy {
   private readonly sockets = new Set<Socket>();
   private holdPrefix: string | null = null;
   private readonly heldFlushes: Array<() => void> = [];
+  private readonly responseHolds = new Set<string>();
+  private readonly conns = new Set<Conn>();
   private readonly server = createServer((clientSock) => this.onConnection(clientSock));
 
   constructor(private readonly targetPort: number) {}
@@ -95,7 +106,52 @@ export class PausableTcpProxy {
     }
   }
 
+  /**
+   * Hold the responses of each connection whose request path starts with `pathPrefix`: of the
+   * open connections (for example a long event stream) and of the later requests.
+   */
+  holdResponses(pathPrefix: string): void {
+    this.responseHolds.add(pathPrefix);
+    for (const c of this.conns) {
+      if (c.hold === null && c.lastPath.startsWith(pathPrefix)) {
+        c.hold = { prefix: pathPrefix, chunks: [], ended: false };
+      }
+    }
+  }
+
+  /** The number of connections that hold response bytes for `pathPrefix` now. */
+  heldResponses(pathPrefix: string): number {
+    let n = 0;
+    for (const c of this.conns) {
+      if (c.hold?.prefix === pathPrefix && c.hold.chunks.length > 0) {
+        n += 1;
+      }
+    }
+    return n;
+  }
+
+  /** Send the held responses of `pathPrefix`, in order, and stop holding them. */
+  releaseResponses(pathPrefix: string): void {
+    this.responseHolds.delete(pathPrefix);
+    for (const c of this.conns) {
+      const hold = c.hold;
+      if (hold?.prefix !== pathPrefix) {
+        continue;
+      }
+      c.hold = null;
+      for (const chunk of hold.chunks) {
+        c.client.write(chunk);
+      }
+      if (hold.ended) {
+        c.client.end();
+      }
+    }
+  }
+
   async close(): Promise<void> {
+    for (const prefix of [...this.responseHolds]) {
+      this.releaseResponses(prefix);
+    }
     this.releaseHeld();
     this.pause();
     await new Promise<void>((r) => this.server.close(() => r()));
@@ -149,9 +205,21 @@ export class PausableTcpProxy {
     this.sockets.add(upstream);
     upstream.on("close", () => this.sockets.delete(upstream));
 
+    const conn: Conn = { client: clientSock, lastPath: "", hold: null };
+    this.conns.add(conn);
+    clientSock.on("close", () => this.conns.delete(conn));
+
     let held: Buffer[] | null = null;
     clientSock.on("data", (chunk: Buffer) => {
       const lines = this.count(chunk, carry);
+      const last = lines.at(-1);
+      if (last !== undefined) {
+        conn.lastPath = last.path;
+        const holdBy = [...this.responseHolds].find((p) => last.path.startsWith(p));
+        if (conn.hold === null && holdBy !== undefined) {
+          conn.hold = { prefix: holdBy, chunks: [], ended: false };
+        }
+      }
       const prefix = this.holdPrefix;
       if (held === null && prefix !== null && lines.some((l) => l.path.startsWith(prefix))) {
         const buffered: Buffer[] = [];
@@ -174,7 +242,20 @@ export class PausableTcpProxy {
         upstream.end();
       }
     });
-    upstream.pipe(clientSock);
+    upstream.on("data", (chunk: Buffer) => {
+      if (conn.hold !== null) {
+        conn.hold.chunks.push(chunk);
+      } else {
+        clientSock.write(chunk);
+      }
+    });
+    upstream.on("end", () => {
+      if (conn.hold !== null) {
+        conn.hold.ended = true;
+      } else {
+        clientSock.end();
+      }
+    });
 
     const dropBoth = () => {
       clientSock.destroy();
@@ -182,6 +263,10 @@ export class PausableTcpProxy {
     };
     clientSock.on("error", dropBoth);
     upstream.on("error", dropBoth);
-    upstream.on("close", () => clientSock.destroy());
+    upstream.on("close", () => {
+      if (conn.hold === null) {
+        clientSock.destroy();
+      }
+    });
   }
 }
