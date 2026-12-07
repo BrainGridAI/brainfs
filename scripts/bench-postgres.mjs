@@ -373,6 +373,40 @@ function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
 }
 
+/**
+ * BFS-15 AC20: when the tree under test has `fs_blob_pins`, seed 10,000 inline blobs pinned in
+ * 10 scopes after migrate, so commit timing runs against a database that holds pins. A baseline
+ * tree without the table runs unchanged. Connects on the raw URL so the seed is not counted in
+ * the round-trip metrics.
+ */
+async function seedBenchPins(rawDbUrl, runId) {
+  const { default: pg } = await import("pg");
+  const client = new pg.Client({ connectionString: rawDbUrl });
+  await client.connect();
+  try {
+    const exists = await client.query("SELECT to_regclass('fs_blob_pins') IS NOT NULL AS present");
+    if (!exists.rows[0]?.present) return 0;
+    const tag = `bench-pin:${runId}:`;
+    await client.query(
+      `INSERT INTO fs_blobs (sha256, byte_size, content, ref_count)
+       SELECT encode(sha256(c), 'hex'), length(c), c, 1
+       FROM (SELECT convert_to($1 || g::text, 'UTF8') AS c FROM generate_series(1, 10000) AS g) s
+       ON CONFLICT (sha256) DO NOTHING`,
+      [tag],
+    );
+    const pinned = await client.query(
+      `INSERT INTO fs_blob_pins (scope_id, sha256)
+       SELECT 'bench:pins-' || (g % 10)::text, encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex')
+       FROM generate_series(1, 10000) AS g
+       ON CONFLICT DO NOTHING`,
+      [tag],
+    );
+    return pinned.rowCount ?? 0;
+  } finally {
+    await client.end();
+  }
+}
+
 function makeEmbedding1536(seed) {
   const out = new Array(1536);
   let normSq = 0;
@@ -907,6 +941,7 @@ async function main() {
       migrate: true,
       withSearch: true,
     });
+    const pinsSeeded = await seedBenchPins(rawDbUrl, runId);
 
     const moduleCount = opts.treeFiles - 1;
     const seededShas = new Array(moduleCount);
@@ -1516,6 +1551,7 @@ async function main() {
       repoRoot: opts.repoRoot,
       treeFiles: opts.treeFiles,
       seedTreeMs,
+      pinsSeeded,
       timestamp: new Date().toISOString(),
       results,
       batchResults,

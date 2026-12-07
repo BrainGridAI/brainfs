@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Feature
+
+**Keep shared file contents alive across workspaces.** Build your own versioned layer on top
+of brainfs, such as a Git history or a snapshot store, and reuse the file contents brainfs
+already stores instead of copying them. Pin the contents you reference under your own scope,
+and `gcBlobs` keeps them through history pruning and workspace deletion until you release
+them.
+
+- **Pin and release in batches.** `fs.pinBlobs("snapshots:kernos", digests)` keeps up to
+  10,000 contents per call. `unpinBlobs` and `unpinScope` release them, and the next
+  `gcBlobs` reclaims what nothing else uses.
+- **Small and large files alike.** Pins hold contents stored in Postgres and contents in your
+  S3, R2 or GCS bucket.
+- **Pins respect workspace boundaries.** A workspace pins only contents it can read, and a pin
+  never lets another workspace read them. A pin of anything else fails with `blob_not_found`
+  and names each digest.
+- **Restore into a new workspace without copying.** After the original workspace is gone,
+  `fs.stagePinnedBlobs("snapshots:kernos", digests)` makes pinned contents ready to commit in a
+  new workspace in one call, with no upload and no download, even for 50 MiB files.
+- **Read what you pinned.** `fs.readPinnedBlob("snapshots:kernos", digest)` returns the bytes
+  of any pinned content, small or stored in your bucket, for as long as your scope pins it.
+- **See what you hold.** `fs.listPinnedBlobs("snapshots:kernos")` lists a scope's pins in
+  pages of up to 10,000.
+
 ## 0.1.0 (2026-12-06)
 
 ### Feature

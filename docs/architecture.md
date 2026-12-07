@@ -62,6 +62,12 @@ Every turn buffers writes, ranged edits, deletes, and renames in memory, then co
 
 Blobs at or below `262,144` bytes (`256 KiB`, constraint `K1`) live inline in `fs_blobs.content` (`BYTEA`). Blobs larger than `262,144` bytes reserve a `pending_until` lease in `fs_blobs`, stream to external object storage (`storage_key`), and clear `pending_until` once `app_commit_fs_turn` links the digest. Background garbage collection (`gcBlobs`) selects rows with `ref_count = 0` and an expired or null `pending_until` using `FOR UPDATE SKIP LOCKED`, deletes the external object first, and deletes the `fs_blobs` row only after object deletion succeeds.
 
+### Blob pins
+
+`fs_blob_pins (scope_id, sha256)` holds host-wide references from layers built on brainfs (migration `*_blob_pins.sql`). Pins are the fourth reference source: `ref_count` of a blob equals its `fs_files` rows, its distinct `fs_commit_changes` rows and its `fs_blob_pins` rows at every recompute (commit, checkpoint collapse, `gcBlobs` reconcile, pin and unpin). The `gcBlobs` claim and its final delete also refuse any blob with a pin row, so a pin and a GC run never lose bytes between them.
+
+Every pin function takes its locks in one order: the workspace advisory lock (stage only), the scope advisory lock (`hashtextextended('brainfs_pin_scope:' || scope_id, 0)`), the `fs_blobs` rows in ascending `sha256` order `FOR NO KEY UPDATE`, then `fs_workspace_blobs`. A blob that a GC run has claimed (`gc_locked_until` set) is refused with `blob_not_found`. A pin is authorized by the workspace of the handle that writes it; `stagePinnedBlobs` and `readPinnedBlob` are authorized by the scope alone.
+
 ## Mount VFS cache, snapshot, and budget model
 
 `crates/brainfs-mount` implements four invariants that keep POSIX tools fast and predictable under load:

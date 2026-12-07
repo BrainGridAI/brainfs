@@ -1535,4 +1535,55 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
       });
     }
   });
+
+  describe("R10 Pins stay off the gateway and the CLI", () => {
+    const ac14: Array<[number, string, string]> = [
+      [1, "POST", "/v1/pins"],
+      [2, "DELETE", "/v1/pins"],
+      [3, "GET", "/v1/pins"],
+      [4, "POST", "/v1/pins/stage"],
+      [5, "GET", "/v1/pins/blob"],
+    ];
+    for (const [row, method, path] of ac14) {
+      it(`BFS-15 AC14.${row}: the gateway answers ${method} ${path} with 404`, async () => {
+        const kernos = await openFs("databaseUrl", `kernos-${uid()}`);
+        const gw = gatewayFor(kernos);
+        const token = await tokenFor(gw, kernos.workspaceId, ["/"]);
+        const sha = randomDigest();
+        const hasBody = method !== "GET";
+        const res = await gw(
+          new Request(`http://gw.local${path}`, {
+            method,
+            headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+            ...(hasBody
+              ? { body: JSON.stringify({ scopeId: "braingit:kernos:repo", sha256s: [sha] }) }
+              : {}),
+          }),
+        );
+        expect(res.status).toBe(404);
+      });
+    }
+
+    it("BFS-15 AC15: The CLI has no pin command", () => {
+      const home = process.env.HOME ?? "";
+      execFileSync("cargo", ["build", "-p", "brainfs-cli", "--locked"], {
+        cwd: REPO_ROOT,
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          PATH: `${home}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+        },
+      });
+      const help = execFileSync(resolve(REPO_ROOT, "target/debug/brainfs"), ["--help"], {
+        encoding: "utf8",
+      });
+      const section = help.split("Commands:")[1]?.split("Options:")[0] ?? "";
+      const commands = section
+        .split("\n")
+        .map((line) => line.trim().split(/\s+/)[0] ?? "")
+        .filter((name) => name.length > 0);
+      expect(commands).toContain("migrate");
+      expect(commands.filter((name) => name.toLowerCase().includes("pin"))).toEqual([]);
+    }, 900_000);
+  });
 });
