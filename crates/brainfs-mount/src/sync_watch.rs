@@ -69,8 +69,13 @@ impl AutoSync {
 pub const AUTO_SYNC_MAX_DEFER: Duration = Duration::from_secs(30);
 /// How long a shutdown waits for a background save in progress before the final flush.
 pub const AUTO_SYNC_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// The shortest wait before a save that met a busy tree runs again, also with a 1 ms quiet
+/// period: each try scans the whole mount.
+const AUTO_SYNC_BUSY_RETRY_MIN: Duration = Duration::from_millis(50);
 /// The waits after 1, 2, 3, 4, 5 and more failed background saves in a row.
 const AUTO_SYNC_RETRY_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+/// The runtime file that lists the conflict backups on the mount, one path per line.
+const CONFLICT_BACKUPS_FILE: &str = "conflict_backups";
 const FLUSH_BUSY_ERROR: &str =
     "concurrent rename or hydration modified workspace during flush; retry flush";
 
@@ -82,8 +87,6 @@ pub enum AutoSyncOutcome {
     /// A rename or a lazy download changed the tree during the scan: try again soon.
     Busy,
     ConflictResolved,
-    /// A conflicting path has an open writer: its close starts the next save.
-    ConflictDeferred,
     Failed(String),
 }
 
@@ -147,10 +150,9 @@ impl SaveSchedule {
         match outcome {
             AutoSyncOutcome::Committed
             | AutoSyncOutcome::Nothing
-            | AutoSyncOutcome::ConflictResolved
-            | AutoSyncOutcome::ConflictDeferred => self.mark_saved(started_gen),
+            | AutoSyncOutcome::ConflictResolved => self.mark_saved(started_gen),
             AutoSyncOutcome::Busy => {
-                self.retry_at = Some(now + quiet);
+                self.retry_at = Some(now + quiet.max(AUTO_SYNC_BUSY_RETRY_MIN));
             }
             AutoSyncOutcome::Failed(err) => {
                 let wait = AUTO_SYNC_RETRY_SECS[self.failures.min(AUTO_SYNC_RETRY_SECS.len() - 1)];
@@ -164,8 +166,8 @@ impl SaveSchedule {
         }
     }
 
-    /// Records the result of one save of the `sync --watch` scan loop, which has no schedule:
-    /// it keeps `lastAutoSyncError` true for `brainfs status`.
+    /// Records the result of one save of the `sync --watch` scan loop, which uses no quiet
+    /// period: it sets the `lastAutoSyncError` that `brainfs status` shows.
     fn record_scan_outcome(&mut self, outcome: &AutoSyncOutcome) {
         match outcome {
             AutoSyncOutcome::Failed(err) => self.last_error = Some(err.clone()),
@@ -253,13 +255,14 @@ struct PathIoCoord {
     cvar: Condvar,
 }
 
-/// The local content of a path at the time of a conflict.
-#[derive(Debug, PartialEq, Eq)]
+/// The local content of a path at the time of a conflict. A file is an open handle, so the
+/// backup copies it in blocks and holds no copy of its bytes.
+#[derive(Debug)]
 enum LocalVersion {
     Missing,
     Symlink(String),
     File {
-        bytes: Vec<u8>,
+        file: std::fs::File,
         mode: u32,
         stamp: LocalStamp,
     },
@@ -302,9 +305,9 @@ fn read_local_version(work_dir: &Path, rel: &str) -> Result<LocalVersion, String
         Ok(st) if st.is_symlink => readlink_confined(work_dir, rel)
             .map(|(target, _)| LocalVersion::Symlink(target))
             .map_err(|e| format!("read the local link failed: {e}")),
-        Ok(st) if st.is_reg => read_confined_regular_file(work_dir, rel)
-            .map(|(bytes, fstat, _)| LocalVersion::File {
-                bytes,
+        Ok(st) if st.is_reg => open_confined_regular_file(work_dir, rel)
+            .map(|(file, fstat)| LocalVersion::File {
+                file,
                 mode: fstat.file_mode() as u32,
                 stamp: file_stamp(&fstat),
             })
@@ -603,7 +606,44 @@ impl WorkspaceStagingDaemon {
         self.lock_changes().dirty_gen
     }
 
+    /// Records a conflict backup. While it is on the mount, the dirty marker stays, so a remount
+    /// moves the staging files with the backup to a `preserved-dirty-` directory.
+    fn record_conflict_backup(&self, backup_rel: &str) {
+        let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
+        let mut list = std::fs::read_to_string(&path).unwrap_or_default();
+        list.push_str(backup_rel);
+        list.push('\n');
+        let _ = write_private_runtime_file(&path, list.as_bytes());
+        self.keep_dirty();
+    }
+
+    /// True while a recorded conflict backup is on the mount. It forgets the backups that the
+    /// operator removed.
+    pub fn has_conflict_backup(&self) -> bool {
+        let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
+        let Ok(list) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let recorded: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+        let live: Vec<&str> = recorded
+            .iter()
+            .copied()
+            .filter(|rel| lstat_confined(&self.work_dir, rel).is_ok())
+            .collect();
+        if live.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        if live.len() != recorded.len() {
+            let _ = write_private_runtime_file(&path, format!("{}\n", live.join("\n")).as_bytes());
+        }
+        true
+    }
+
     fn clear_local_dirty_marker_if_unchanged(&self, expected_gen: u64) {
+        if self.has_conflict_backup() {
+            return;
+        }
         let has_open_writers = !self
             .path_io
             .state
@@ -2074,9 +2114,17 @@ impl WorkspaceStagingDaemon {
             if let Some(proj) = self.lookup_projected_tool(proj_abs)
                 && proj.writable
                 && !proj.executable
-                && let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, proj_rel)
             {
-                // A projection write runs host code, so send it only when the content changed.
+                // A projection write runs host code: never send content that a process is still
+                // writing. The close of its last writer starts the next save.
+                if self.has_open_write(proj_rel) {
+                    self.defer_save_until_close(proj_rel);
+                    continue;
+                }
+                let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, proj_rel) else {
+                    continue;
+                };
+                // Send it only when the content changed.
                 let digest = sha256_hex(&bytes);
                 let unchanged = self
                     .projection_hashes
@@ -2169,6 +2217,15 @@ impl WorkspaceStagingDaemon {
                     b,
                     unhydrated_map.contains_key(rel),
                 ) {
+                    continue;
+                }
+                // A file that a process holds open for writing is not hashed or read: a large
+                // open log costs no read on each save. Its last close starts a new save.
+                if lstat.is_reg && self.has_open_write(rel) {
+                    if !stat_matches_baseline(&lstat, b) {
+                        skipped_raced_file = true;
+                        self.defer_save_until_close(rel);
+                    }
                     continue;
                 }
                 if !is_locally_modified_confined(&self.work_dir, rel, b) {
@@ -2612,8 +2669,7 @@ impl WorkspaceStagingDaemon {
     /// other files again.
     async fn resolve_save_conflict(&self, rel: &str) -> AutoSyncOutcome {
         if self.has_open_write(rel) {
-            self.defer_save_until_close(rel);
-            return AutoSyncOutcome::ConflictDeferred;
+            return self.conflict_path_busy(rel);
         }
 
         // Fetch the remote version first, so no network wait happens under the path guards.
@@ -2656,7 +2712,7 @@ impl WorkspaceStagingDaemon {
 
         // No process can open the path or the backup for writing while these guards are held.
         // A guard that is not free means a writer opened the path, or a remote apply or a
-        // rename holds it: wait for the close, else try again after the quiet period.
+        // rename holds it.
         let Some(path_guard) = self.try_begin_remote_apply(rel) else {
             return self.conflict_path_busy(rel);
         };
@@ -2677,11 +2733,10 @@ impl WorkspaceStagingDaemon {
             LocalVersion::Missing => true,
             LocalVersion::Symlink(target) => safe_relative_symlink_target(&backup_rel, target)
                 .is_ok_and(|safe_t| symlink_confined(&self.work_dir, &backup_rel, &safe_t).is_ok()),
-            LocalVersion::File { bytes, mode, .. } => {
-                write_confined_file_with_mode(&self.work_dir, &backup_rel, bytes, *mode).is_ok()
+            LocalVersion::File { file, mode, .. } => {
+                write_confined_file_from(&self.work_dir, &backup_rel, &mut { file }, *mode).is_ok()
             }
         };
-        // The backup holds the local bytes now: free them before the remote bytes are written.
         drop(local);
         if !backup_saved {
             // Never overwrite or unlink a conflicted local file unless its backup succeeded.
@@ -2748,6 +2803,9 @@ impl WorkspaceStagingDaemon {
             }
         }
         self.save_persisted_sync_baseline(&base);
+        if local_stamp != LocalStamp::Missing {
+            self.record_conflict_backup(&backup_rel);
+        }
         drop(backup_guard);
         drop(path_guard);
         drop(base);
@@ -2762,12 +2820,15 @@ impl WorkspaceStagingDaemon {
         }
     }
 
+    /// The conflict path is in use. The next save comes after the quiet period: it skips the
+    /// path while a writer holds it open and saves the other files. The close of the last writer
+    /// starts the save that resolves the conflict.
     fn conflict_path_busy(&self, rel: &str) -> AutoSyncOutcome {
         if self.has_open_write(rel) {
             self.defer_save_until_close(rel);
-            return AutoSyncOutcome::ConflictDeferred;
+        } else {
+            self.keep_dirty();
         }
-        self.keep_dirty();
         AutoSyncOutcome::Busy
     }
 
@@ -3591,7 +3652,7 @@ async fn handle_control_client(
             if !force {
                 let _ = daemon.flush_dirty("post-unmount final flush").await;
             }
-            if daemon.count_dirty_files().await == 0 {
+            if daemon.count_dirty_files().await == 0 && !daemon.has_conflict_backup() {
                 let _ = std::fs::remove_file(daemon.runtime_dir.join("dirty_marker"));
             } else {
                 let _ = write_private_runtime_file(
@@ -3959,8 +4020,17 @@ fn write_confined_file_with_mode(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(i64, u32), String> {
+    write_confined_file_from(work_dir, rel_path, &mut &bytes[..], mode)
+}
+
+/// Writes all of `reader` to `rel_path` in blocks, through a temporary file and a rename.
+fn write_confined_file_from(
+    work_dir: &Path,
+    rel_path: &str,
+    reader: &mut impl std::io::Read,
+    mode: u32,
+) -> Result<(i64, u32), String> {
     use std::ffi::CString;
-    use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let (parent_fd, leaf) = open_confined_parent_dir_fd(work_dir, rel_path, true)?;
@@ -3991,7 +4061,7 @@ fn write_confined_file_with_mode(
     }
 
     let mut tmp_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_tmp) });
-    if let Err(e) = tmp_file.write_all(bytes) {
+    if let Err(e) = std::io::copy(reader, &mut tmp_file) {
         drop(tmp_file);
         unsafe {
             libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
@@ -4180,6 +4250,14 @@ fn is_unhydrated_placeholder_confined(
     st.mtime_secs == base.mtime_secs && st.mtime_nsec == base.mtime_nsec
 }
 
+/// True when the size, the modification time and the mode of a file are the baseline's.
+fn stat_matches_baseline(st: &ConfinedStat, base: &BaselineEntry) -> bool {
+    st.size == base.byte_size
+        && st.mtime_secs == base.mtime_secs
+        && st.mtime_nsec == base.mtime_nsec
+        && st.file_mode() == base.mode
+}
+
 fn is_locally_modified_confined(work_dir: &Path, rel_path: &str, base: &BaselineEntry) -> bool {
     let Ok(st) = lstat_confined(work_dir, rel_path) else {
         return true;
@@ -4194,11 +4272,7 @@ fn is_locally_modified_confined(work_dir: &Path, rel_path: &str, base: &Baseline
     if !st.is_reg {
         return true;
     }
-    if st.size == base.byte_size
-        && st.mtime_secs == base.mtime_secs
-        && st.mtime_nsec == base.mtime_nsec
-        && st.file_mode() == base.mode
-    {
+    if stat_matches_baseline(&st, base) {
         return false;
     }
     match hash_confined_regular_file_streaming(work_dir, rel_path) {
@@ -4546,6 +4620,31 @@ mod tests {
     }
 
     #[test]
+    fn bfs_17_a_busy_retry_waits_at_least_50_ms() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        let started = st.sched.begin_save(clock.at(1), quiet);
+        st.sched
+            .finish_save(started, &AutoSyncOutcome::Busy, clock.at(1), quiet);
+        assert_eq!(st.sched.due_at(quiet).map(|t| clock.ms(t)), Some(51));
+    }
+
+    #[test]
+    fn bfs_17_a_save_that_saved_nothing_of_a_change_stays_due() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        for outcome in [AutoSyncOutcome::Busy, AutoSyncOutcome::Failed("x".to_string())] {
+            let mut st = LocalChanges::default();
+            st.note_activity(clock.at(0));
+            let started = st.sched.begin_save(clock.at(1000), quiet);
+            st.sched.finish_save(started, &outcome, clock.at(1000), quiet);
+            assert!(st.sched.due_at(quiet).is_some(), "{outcome:?} must keep a save due");
+        }
+    }
+
+    #[test]
     fn bfs_17_ac5_a_save_that_skipped_an_open_file_does_not_repeat() {
         let clock = SimClock::new();
         let quiet = Duration::from_millis(1000);
@@ -4600,10 +4699,10 @@ mod tests {
         std::fs::create_dir_all(work_dir.join("locked")).expect("mkdir locked");
         std::fs::write(work_dir.join("locked/x.txt"), b"local edit").expect("write x.txt");
 
-        assert_eq!(
+        assert!(matches!(
             read_local_version(&work_dir, "gone.txt"),
             Ok(LocalVersion::Missing)
-        );
+        ));
         assert_eq!(
             read_local_stamp(&work_dir, "gone.txt"),
             Some(LocalStamp::Missing)

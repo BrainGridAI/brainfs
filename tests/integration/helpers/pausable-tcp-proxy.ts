@@ -101,9 +101,17 @@ export class PausableTcpProxy {
     await new Promise<void>((r) => this.server.close(() => r()));
   }
 
-  private count(chunk: Buffer): Array<{ method: string; path: string }> {
+  /**
+   * Counts the complete request lines of `chunk`. A line that a read splits is kept in `carry`
+   * and counted when its end arrives.
+   */
+  private count(chunk: Buffer, carry: { text: string }): Array<{ method: string; path: string }> {
     const found: Array<{ method: string; path: string }> = [];
-    for (const m of chunk.toString("latin1").matchAll(REQUEST_LINE)) {
+    const text = carry.text + chunk.toString("latin1");
+    const end = text.lastIndexOf("\r\n");
+    const complete = end >= 0 ? text.slice(0, end + 2) : "";
+    carry.text = (end >= 0 ? text.slice(end + 2) : text).slice(-8192);
+    for (const m of complete.matchAll(REQUEST_LINE)) {
       const key = `${m[1]} ${m[2]}`;
       this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
       found.push({ method: m[1] ?? "", path: m[2] ?? "" });
@@ -126,9 +134,10 @@ export class PausableTcpProxy {
     this.sockets.add(clientSock);
     clientSock.on("close", () => this.sockets.delete(clientSock));
 
+    const carry = { text: "" };
     if (this.mode === "fail503") {
       clientSock.on("data", (chunk: Buffer) => {
-        if (this.count(chunk).length > 0) {
+        if (this.count(chunk, carry).length > 0) {
           clientSock.end(RESPONSE_503);
         }
       });
@@ -142,7 +151,7 @@ export class PausableTcpProxy {
 
     let held: Buffer[] | null = null;
     clientSock.on("data", (chunk: Buffer) => {
-      const lines = this.count(chunk);
+      const lines = this.count(chunk, carry);
       const prefix = this.holdPrefix;
       if (held === null && prefix !== null && lines.some((l) => l.path.startsWith(prefix))) {
         const buffered: Buffer[] = [];

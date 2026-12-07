@@ -325,7 +325,12 @@ class MountedWorkspace {
       proxyPort,
     );
     if (opts.mountFlags !== null) {
-      await mw.mount(opts.mountFlags ?? []);
+      try {
+        await mw.mount(opts.mountFlags ?? []);
+      } catch (err) {
+        await mw.close();
+        throw err;
+      }
     }
     return mw;
   }
@@ -456,19 +461,23 @@ async function holdOpen(
   const id = randomUUID().slice(0, 8);
   const gate = `/tmp/gate-${id}`;
   const done = `/tmp/done-${id}`;
+  const ready = `/tmp/ready-${id}`;
   await m.h.shDetached(
     [
       'mkdir -p "$(dirname "$1/$2")"',
       truncate ? 'exec 3>"$1/$2"' : 'exec 3>>"$1/$2"',
       'printf "%s" "$3" >&3',
+      'touch "$7"',
       'while [ ! -e "$5" ]; do sleep 0.05; done',
       'printf "%s" "$4" >&3',
       "exec 3>&-",
       'touch "$6"',
     ].join("\n"),
     m.env,
-    [m.dir, rel, first, last, gate, done],
+    [m.dir, rel, first, last, gate, done, ready],
   );
+  // The ready file proves the descriptor is open, also when `first` is empty.
+  await waitUntil(async () => (await m.h.sh('test -e "$1"', m.env, [ready])).code === 0, 5000);
   await waitUntil(async () => ((await m.read(rel)) ?? "").endsWith(first), 5000);
   return {
     release: async () => {
@@ -615,6 +624,33 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       });
     });
   });
+
+  it.runIf(h.linux)(
+    "BFS-17 AC5.5: a saved 8 MiB log open for appending is not read again on each save",
+    async () => {
+      const big = "z".repeat(8 * 1024 * 1024);
+      await withMount(h, "ac5-5", { seed: { "logs/run.log": big } }, async (m) => {
+        const writer = await holdOpen(m, "logs/run.log", "more\n");
+        const pid = await m.daemonPid();
+        expect(pid).not.toBeNull();
+        const rchar = async () => {
+          const io = await m.h.sh('cat "/proc/$1/io"', m.env, [String(pid)]);
+          return Number(/rchar: (\d+)/.exec(io.stdout)?.[1] ?? Number.NaN);
+        };
+        await sleep(2500);
+        const before = await rchar();
+        for (let i = 1; i <= 3; i++) {
+          const head = await m.head();
+          await m.write(`src/f${i}.ts`, `export const f${i} = ${i};\n`);
+          await waitUntil(async () => (await m.head()) > head, 5000);
+        }
+        const read = (await rchar()) - before;
+        expect(read, `the daemon read ${read} bytes`).toBeLessThan(4 * 1024 * 1024);
+        expect(await m.workspaceText("logs/run.log")).toBe(big);
+        await writer.release();
+      });
+    },
+  );
 
   describe("BFS-17 AC8: The flag sets when a closed edit is saved", () => {
     const rows: Array<{ n: number; flags: string[]; wait: number; saved: boolean }> = [
@@ -768,6 +804,26 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
+  it("BFS-17 AC7.4: the backup of a conflict survives an unmount and a mount", async () => {
+    await withMount(h, "ac7-4", { seed: { "other/x.txt": "base" } }, async (m) => {
+      await m.write("other/x.txt", "local");
+      const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-4" });
+      await remote.writeFile("other/x.txt", "remote");
+      await remote.commit("remote agent writes other/x.txt");
+      await waitUntil(async () => (await m.read("other/x.txt.brainfs-conflict")) === "local", 5000);
+
+      const un = await m.cli("unmount", m.dir);
+      expect(un.code, un.stderr).toBe(0);
+      await m.mount();
+      const rt = await m.runtimeDir();
+      const kept = await m.h.sh('cat "$1"/preserved-dirty-*/other/x.txt.brainfs-conflict', m.env, [
+        rt,
+      ]);
+      expect(kept.stdout, await m.daemonLog()).toBe("local");
+      expect(await m.workspaceText("other/x.txt.brainfs-conflict")).toBeNull();
+    });
+  });
+
   it.runIf(h.linux)("BFS-17 AC18: A conflict waits for the open writer", async () => {
     await withMount(h, "ac18", { seed: { "other/x.txt": "base\n" } }, async (m) => {
       const writer = await holdOpen(m, "other/x.txt", "local-1\n", "local-2\n", true);
@@ -818,7 +874,7 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       expect(res.code, res.stderr).toBe(0);
       const flushed = JSON.parse(res.stdout) as { ok: boolean; headCommitId: number };
       expect(flushed.ok).toBe(true);
-      expect(flushed.headCommitId).toBeGreaterThan(before);
+      expect(flushed.headCommitId).toBe(before + 1);
       expect(await m.head()).toBe(flushed.headCommitId);
       expect(await m.workspaceText("now.txt")).toBe("now\n");
       await sleep(3000);
@@ -932,6 +988,44 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       expect(listing.stdout).not.toContain("preserved-dirty-");
     });
   });
+
+  it.runIf(h.linux)(
+    "BFS-17 AC22.2: A projection that a process holds open is sent only after the close",
+    async () => {
+      const writes: string[] = [];
+      const projections: ProjectionRegistration[] = [
+        {
+          kind: "provider",
+          prefix: "/.tools",
+          writable: true,
+          list: () => [
+            {
+              path: "/.tools/notes.md",
+              byteSize: 12,
+              mode: 0o644,
+              writable: true,
+              executable: false,
+            },
+          ],
+          read: () => Buffer.from("tool notes!\n"),
+          write: (_path: string, content: Buffer) => {
+            writes.push(content.toString("utf8"));
+          },
+        },
+      ];
+      await withMount(h, "ac22-2", { projections }, async (m) => {
+        expect(await m.read(".tools/notes.md")).toBe("tool notes!\n");
+        const writer = await holdOpen(m, ".tools/notes.md", "part", "-done", true);
+        const head = await m.head();
+        await m.write("other/f.txt", "f\n");
+        await waitUntil(async () => (await m.head()) > head, 5000);
+        expect(writes).toEqual([]);
+        await writer.release();
+        await waitUntil(async () => writes.length > 0, 5000);
+        expect(writes).toEqual(["part-done"]);
+      });
+    },
+  );
 
   it("BFS-17 AC22: Unchanged projections are not written again", async () => {
     let hostWrites = 0;
