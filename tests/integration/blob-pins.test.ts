@@ -689,6 +689,18 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         expect(await refCount(p1)).toBe(rcBefore);
       });
     }
+
+    it("dbAdapter pinBlobs of an empty list returns pinned 0, alreadyPinned 0 and writes nothing", async () => {
+      const id = uid();
+      const kernos = await openFs("dbAdapter", `kernos-${id}`);
+      const scope = `braingit:kernos-repo-${id}`;
+      const p1 = await commitBlob(kernos, "src/p1.bin", randomBytes(1024));
+      await kernos.pinBlobs(scope, [p1]);
+      const rcBefore = await refCount(p1);
+      expect(await kernos.pinBlobs(scope, [])).toEqual({ pinned: 0, alreadyPinned: 0 });
+      expect(await scopePins(scope)).toEqual([p1]);
+      expect(await refCount(p1)).toBe(rcBefore);
+    });
   });
 
   describe("J2 Release shared blobs", () => {
@@ -914,14 +926,40 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
       });
     }
 
-    it("listPinnedBlobs accepts the largest page, limit 10000", async () => {
+    for (const kind of ["databaseUrl", "dbAdapter"] as const) {
+      it(`${kind} listPinnedBlobs accepts the largest page, limit 10000`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const scope = `braingit:a-${id}`;
+        const d = await commitBlob(kernos, "src/d.bin", randomBytes(64));
+        await kernos.pinBlobs(scope, [d]);
+        const pins = await kernos.listPinnedBlobs(scope, { limit: 10_000 });
+        expect(pins.map((p) => p.sha256)).toEqual([d]);
+      });
+    }
+
+    it("dbAdapter listPinnedBlobs pages with after and refuses each invalid argument", async () => {
       const id = uid();
-      const kernos = await openFs("databaseUrl", `kernos-${id}`);
-      const scope = `braingit:a-${id}`;
-      const d = await commitBlob(kernos, "src/d.bin", randomBytes(64));
-      await kernos.pinBlobs(scope, [d]);
-      const pins = await kernos.listPinnedBlobs(scope, { limit: 10_000 });
-      expect(pins.map((p) => p.sha256)).toEqual([d]);
+      const kernos = await openFs("dbAdapter", `kernos-${id}`);
+      const shas: string[] = [];
+      for (const i of [0, 1, 2]) {
+        shas.push(await commitBlob(kernos, `src/d${i}.bin`, randomBytes(100 + i)));
+      }
+      const [d1, d2, d3] = [...shas].sort() as [string, string, string];
+      const a = `braingit:a-${id}`;
+      await kernos.pinBlobs(a, [d1, d2, d3]);
+      expect((await kernos.listPinnedBlobs(a, { after: d2 })).map((p) => p.sha256)).toEqual([d3]);
+      expect(await kernos.listPinnedBlobs(a, { after: d3 })).toEqual([]);
+      for (const opts of [
+        { limit: 0 },
+        { limit: -1 },
+        { limit: 1.5 },
+        { limit: 10_001 },
+        { after: "zz" },
+      ]) {
+        await expectSdkError(kernos.listPinnedBlobs(a, opts), "invalid_argument");
+      }
+      await expectSdkError(kernos.listPinnedBlobs(" "), "invalid_argument");
     });
   });
 
@@ -991,6 +1029,7 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         expect(second?.res.unpinned).toBe(0);
         expect(await scopePins(scope)).toEqual([added]);
       } finally {
+        await pinner.query("ROLLBACK");
         pinner.release();
       }
     });
@@ -1018,8 +1057,9 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
           }
           // A pin needs a live staging authorization and a GC claim needs none, so a blob is
           // both pinnable and claimable only at the instant its window ends. Each blob of the
-          // round gets a window that ends 0 to 175 ms from now, so the pins and GC claims race
-          // across those instants. The blob's own window has passed, and the staging row is
+          // round gets a window that ends 4 to 32 ms from now, about the time a pin takes, so
+          // the pins and GC claims race across those instants. The claim-refusal order alone is
+          // proven step by step in the tests below. The blob's own window has passed, and the staging row is
           // old, so only the live authorization keeps a blob from the GC claim.
           await q(
             "UPDATE fs_blobs SET pending_until = now() - interval '16 minutes' WHERE sha256 = ANY($1)",
@@ -1028,7 +1068,7 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
           await q(
             `UPDATE fs_workspace_blobs wb
              SET staged_at = now() - interval '16 minutes',
-                 pending_until = now() + make_interval(secs => 0.025 * (array_position($2::text[], wb.sha256) - 1))
+                 pending_until = now() + make_interval(secs => 0.004 * array_position($2::text[], wb.sha256))
              WHERE wb.workspace_id = $1 AND wb.sha256 = ANY($2)`,
             [kernos.workspaceId, round],
           );
@@ -1074,6 +1114,71 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         );
         expect(orphans).toHaveLength(0);
       });
+    }
+
+    // A pin reads its staging window at its transaction's start time, and GC claims a blob only
+    // after the window ends. A pin that began inside the window and reaches the blob row after a
+    // GC claim must refuse the digest: there the claim refuses it, not the window (R7).
+    for (const kind of ["databaseUrl", "dbAdapter"] as const) {
+      for (const claim of ["held", "deleted"] as const) {
+        it(`${kind} a pin that began inside its window refuses a blob a GC claim ${claim === "held" ? "holds" : "deleted"}`, async () => {
+          const id = uid();
+          const ws = `kernos-${id}`;
+          const rival = await openFs(kind, `rival-${id}`);
+          const scope = `braingit:claim-${id}`;
+          const [x] = (await seedStagedInline(ws, 1)) as [string];
+          await q(
+            "UPDATE fs_blobs SET pending_until = now() - interval '16 minutes' WHERE sha256 = $1",
+            [x],
+          );
+          await q(
+            `UPDATE fs_workspace_blobs
+             SET staged_at = now() - interval '16 minutes',
+                 pending_until = now() + interval '300 milliseconds'
+             WHERE workspace_id = $1 AND sha256 = $2`,
+            [ws, x],
+          );
+          const liveAtStart = `SELECT EXISTS (
+            SELECT 1 FROM fs_workspace_blobs wb
+            WHERE wb.workspace_id = $1 AND wb.sha256 = $2 AND wb.pending_until > now()
+          ) AS live`;
+          const pinner = await pool.connect();
+          try {
+            await pinner.query("BEGIN");
+            expect((await pinner.query(liveAtStart, [ws, x])).rows[0]).toEqual({ live: true });
+            await new Promise((r) => setTimeout(r, 400));
+            if (claim === "held") {
+              // The state of a GC run between its claim and its delete.
+              await q(
+                "UPDATE fs_blobs SET gc_locked_until = now() + interval '60 seconds' WHERE sha256 = $1",
+                [x],
+              );
+            } else {
+              await rival.gcBlobs({ retainCommits: 0 });
+              expect(await blobRow(x)).toBeNull();
+            }
+            if (claim === "held") {
+              // The window is still live for the pin's transaction; only the claim refuses x.
+              expect((await pinner.query(liveAtStart, [ws, x])).rows[0]).toEqual({ live: true });
+            }
+            const res = await pinner.query("SELECT app_pin_blobs($1, $2, $3::text[]) AS r", [
+              ws,
+              scope,
+              [x],
+            ]);
+            expect((res.rows[0] as { r: unknown }).r).toMatchObject({
+              ok: false,
+              code: "blob_not_found",
+              sha256s: [x],
+            });
+            await pinner.query("COMMIT");
+          } finally {
+            await pinner.query("ROLLBACK");
+            pinner.release();
+          }
+          expect(await scopePins(scope)).toEqual([]);
+        });
+      }
     }
   });
 
