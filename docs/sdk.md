@@ -115,12 +115,20 @@ await turn.commit("batch stage index and math modules");
 Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
 
 ```ts
+const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+
 const fs = await BrainFs.open({
   workspaceId: "kernos",
   databaseUrl: process.env.DATABASE_URL,
   withSearch: true,
   readRoots: ["/projects/a"],
+  writeRules: [{ prefix: "/projects/a", allow: true }],
 });
+
+const turn = fs.beginTurn({ sessionId: "agent-a", turnId: "turn-search-01" });
+await turn.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
+await turn.commit("add q3 invoice summary");
 
 await fs.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
 
@@ -130,7 +138,12 @@ const hits = await fs.search("invoice", {
 });
 ```
 
-When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation. A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files. Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target.
+When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation:
+
+- A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files.
+- `readRoots: []` returns no hits, and `readRoots: ["/"]` searches the whole workspace.
+- `fs.indexFile` throws `BrainFsSdkError` with `code === "not_found"` when the path does not exist, and `code === "outside_read_roots"` when the path or a symlink's resolved target is outside `readRoots` (matching `fs.readFile`).
+- Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target. A `readRoots` entry that is itself a symlink to a directory matches nothing.
 
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 

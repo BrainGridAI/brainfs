@@ -614,9 +614,6 @@ impl BrainFsHandle {
             .is_read_restricted()
             .then(|| self.policy().read_roots());
         let scope = SearchScope::from_read_roots(raw_roots);
-        if matches!(&scope, SearchScope::Prefixes(roots) if roots.is_empty()) {
-            return Ok(Vec::new());
-        }
         let hits = self
             .store()
             .search_hybrid(self.workspace_id(), query, embedding, limit, &scope)
@@ -1072,14 +1069,130 @@ mod tests {
             wrapper
                 .search_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "empty readRoots must short-circuit with zero store calls"
+            2,
+            "empty readRoots must still drop every leaked hit via R6 post-filter"
         );
 
         write_kit_test_report(
             "bfs-8-ac7.json",
             "BFS-8 AC7: A store that ignores the scope still leaks nothing",
         );
+    }
+
+    #[tokio::test]
+    async fn ac4_direct_store_scope_probe() {
+        let mut q_emb = vec![0.0_f32; 1536];
+        q_emb[0] = 1.0;
+
+        let mem_store = MemoryStore::new();
+        let mem_ws = format!("kernos-ac4-mem-{}", uuid::Uuid::new_v4());
+        let ac4_paths = [
+            "projects/a/x.md",
+            "projects/ab/y.md",
+            "p%_a/z.md",
+            "pxxa/w.md",
+            "org/n.md",
+        ];
+        for p in ac4_paths {
+            mem_store
+                .index_file_chunks(
+                    &mem_ws,
+                    p,
+                    "sha-ac4",
+                    &[ChunkInput {
+                        chunk_index: 0,
+                        content: "invoice\n".to_string(),
+                        embedding: Some(q_emb.clone()),
+                    }],
+                )
+                .await
+                .expect("seed mem chunk");
+        }
+
+        let cases: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
+            (
+                "ac4_1",
+                vec!["/projects/a".to_string()],
+                vec!["projects/a/x.md"],
+            ),
+            (
+                "ac4_2",
+                vec!["/projects/a/x.md".to_string()],
+                vec!["projects/a/x.md"],
+            ),
+            (
+                "ac4_3",
+                vec!["/".to_string()],
+                vec![
+                    "org/n.md",
+                    "p%_a/z.md",
+                    "projects/a/x.md",
+                    "projects/ab/y.md",
+                    "pxxa/w.md",
+                ],
+            ),
+            ("ac4_4", vec![], vec![]),
+            (
+                "ac4_5",
+                vec!["/projects/a".to_string(), "/org".to_string()],
+                vec!["org/n.md", "projects/a/x.md"],
+            ),
+            ("ac4_6", vec!["/p%_a".to_string()], vec!["p%_a/z.md"]),
+            (
+                "ac4_7",
+                (1..=199)
+                    .map(|i| format!("/none-{i}"))
+                    .chain(std::iter::once("/org".to_string()))
+                    .collect(),
+                vec!["org/n.md"],
+            ),
+        ];
+
+        let mut mem_out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (key, roots, expected) in &cases {
+            let scope = SearchScope::from_read_roots(Some(roots.as_slice()));
+            let mut paths: Vec<String> = mem_store
+                .search_hybrid(&mem_ws, "invoice", Some(&q_emb), 50, &scope)
+                .await
+                .expect("mem search_hybrid")
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            paths.sort();
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(paths, expected_vec, "MemoryStore mismatch on {key}");
+            mem_out.insert((*key).to_string(), paths);
+        }
+
+        if let (Ok(db_url), Ok(pg_ws)) = (
+            std::env::var("BRAINFS_AC4_TEST_DB_URL"),
+            std::env::var("BRAINFS_AC4_WS"),
+        ) && !db_url.is_empty()
+            && !pg_ws.is_empty()
+        {
+            let pg_store = crate::store::PostgresStore::connect(&db_url).expect("connect pg_store");
+            let mut pg_out: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (key, roots, expected) in &cases {
+                let scope = SearchScope::from_read_roots(Some(roots.as_slice()));
+                let mut paths: Vec<String> = pg_store
+                    .search_hybrid(&pg_ws, "invoice", Some(&q_emb), 50, &scope)
+                    .await
+                    .expect("pg search_hybrid")
+                    .into_iter()
+                    .map(|h| h.path)
+                    .collect();
+                paths.sort();
+                let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(paths, expected_vec, "PostgresStore mismatch on {key}");
+                pg_out.insert((*key).to_string(), paths);
+            }
+            println!(
+                "BRAINFS_AC4_DIRECT_JSON={}",
+                serde_json::json!({ "pg": pg_out, "mem": mem_out })
+            );
+        }
     }
 
     #[tokio::test]

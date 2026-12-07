@@ -20,9 +20,8 @@ impl SearchScope {
         };
         let mut raw_norm = Vec::with_capacity(list.len());
         for raw in list {
-            let rel = match normalize_rel_path_allow_root(raw, PathViolationContext::Read) {
-                Ok(norm) => norm,
-                Err(_) => raw.trim_matches('/').to_string(),
+            let Ok(rel) = normalize_rel_path_allow_root(raw, PathViolationContext::Read) else {
+                continue;
             };
             if rel.is_empty() || rel == "." {
                 return Self::All;
@@ -248,6 +247,15 @@ mod tests {
                 "/projects-2".to_string(),
             ])),
             SearchScope::Prefixes(vec!["projects".to_string(), "projects-2".to_string()])
+        );
+        assert_eq!(
+            SearchScope::from_read_roots(Some(&[
+                "/../secret".to_string(),
+                " /// ".to_string(),
+                "a\0b".to_string(),
+            ])),
+            SearchScope::Prefixes(vec![]),
+            "invalid roots must fail closed and never widen to All"
         );
     }
 }

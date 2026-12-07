@@ -4596,15 +4596,20 @@ impl BrainFsStore for MemoryStore {
             .filter(|t| !t.is_empty())
             .collect();
 
+        let symlink_paths: BTreeSet<&str> = st
+            .files
+            .range((workspace_id.to_string(), String::new())..)
+            .take_while(|((ws, _), _)| ws == workspace_id)
+            .filter(|(_, f)| f.symlink_target.is_some())
+            .map(|((_, p), _)| p.as_str())
+            .collect();
+
         let mut fts_scored: Vec<(usize, String, i32, String, String)> = Vec::new();
         for ((ws, path, idx), ch) in &st.chunks {
-            if ws != workspace_id || !scope.matches_rel_path(path) {
-                continue;
-            }
-            let Some(live_file) = st.files.get(&(ws.clone(), path.clone())) else {
-                continue;
-            };
-            if live_file.symlink_target.is_some() || live_file.sha256 != ch.sha256 {
+            if ws != workspace_id
+                || !scope.matches_rel_path(path)
+                || symlink_paths.contains(path.as_str())
+            {
                 continue;
             }
             let lower = ch.content.to_ascii_lowercase();
@@ -4629,13 +4634,10 @@ impl BrainFsStore for MemoryStore {
             let qvec = normalize_embedding_1536(raw)?;
             let mut vec_scored: Vec<(f64, String, i32, String, String)> = Vec::new();
             for ((ws, path, idx), ch) in &st.chunks {
-                if ws != workspace_id || !scope.matches_rel_path(path) {
-                    continue;
-                }
-                let Some(live_file) = st.files.get(&(ws.clone(), path.clone())) else {
-                    continue;
-                };
-                if live_file.symlink_target.is_some() || live_file.sha256 != ch.sha256 {
+                if ws != workspace_id
+                    || !scope.matches_rel_path(path)
+                    || symlink_paths.contains(path.as_str())
+                {
                     continue;
                 }
                 if let Some(emb) = &ch.embedding {

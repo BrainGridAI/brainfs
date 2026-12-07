@@ -1524,8 +1524,9 @@ impl BrainFsStore for JsDbAdapterStore {
                     .await?
                 }
                 SearchScope::Prefixes(roots) => {
-                    let roots_json =
-                        serde_json::to_string(roots).unwrap_or_else(|_| "[]".to_string());
+                    let roots_json = serde_json::to_string(roots).map_err(|e| {
+                        BrainFsError::Storage(format!("serialize search roots failed: {e}"))
+                    })?;
                     self.query_rows(
                         "SELECT c.path, c.chunk_index, c.sha256, c.content
                          FROM jsonb_array_elements_text($4::jsonb) AS r(root)
@@ -1591,8 +1592,9 @@ impl BrainFsStore for JsDbAdapterStore {
                     .await?
                 }
                 SearchScope::Prefixes(roots) => {
-                    let roots_json =
-                        serde_json::to_string(roots).unwrap_or_else(|_| "[]".to_string());
+                    let roots_json = serde_json::to_string(roots).map_err(|e| {
+                        BrainFsError::Storage(format!("serialize search roots failed: {e}"))
+                    })?;
                     self.query_rows(
                         "SELECT c.path, c.chunk_index, c.sha256, c.content
                          FROM jsonb_array_elements_text($4::jsonb) AS r(root)
@@ -1955,32 +1957,6 @@ impl NativeBrainFs {
         let hits = self
             .handle
             .search(&query, emb_f32.as_deref(), limit as usize)
-            .await
-            .map_err(to_napi_err)?;
-        serde_json::to_string(&hits).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
-    }
-
-    #[napi]
-    pub async fn search_store_direct(
-        &self,
-        query: String,
-        embedding: Option<Vec<f64>>,
-        limit: u32,
-        roots: Option<Vec<String>>,
-    ) -> Result<String> {
-        let emb_f32: Option<Vec<f32>> =
-            embedding.map(|v| v.into_iter().map(|x| x as f32).collect());
-        let scope = SearchScope::from_read_roots(roots.as_deref());
-        let hits = self
-            .handle
-            .store()
-            .search_hybrid(
-                self.handle.workspace_id(),
-                &query,
-                emb_f32.as_deref(),
-                limit as usize,
-                &scope,
-            )
             .await
             .map_err(to_napi_err)?;
         serde_json::to_string(&hits).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
