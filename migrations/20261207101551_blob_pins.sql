@@ -6,8 +6,11 @@
 -- ascending sha256 order (FOR NO KEY UPDATE), then fs_workspace_blobs rows in ascending order.
 -- Each write function returns {"ok": true, ...} or {"ok": false, "code", "message", "sha256s"}.
 
+-- A scope is blank when every character is Unicode White_Space, the set Rust's str::trim
+-- removes (pins.rs validate_scope). The class names those 25 code points, so the rule does not
+-- depend on the database locale.
 CREATE TABLE IF NOT EXISTS fs_blob_pins (
-  scope_id text NOT NULL CHECK (scope_id !~ '^[[:space:]]*$' AND char_length(scope_id) <= 512),
+  scope_id text NOT NULL CHECK (scope_id !~ E'^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$' AND char_length(scope_id) <= 512),
   sha256 text NOT NULL REFERENCES fs_blobs(sha256),
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (scope_id, sha256)
@@ -79,7 +82,7 @@ LANGUAGE sql
 STABLE
 AS $$
   SELECT CASE
-    WHEN p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512
+    WHEN p_scope_id IS NULL OR p_scope_id ~ E'^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$' OR char_length(p_scope_id) > 512
     THEN jsonb_build_object('ok', false, 'code', 'invalid_argument',
       'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space')
   END;

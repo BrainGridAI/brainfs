@@ -228,6 +228,41 @@ mod tests {
         // Postgres text cannot hold U+0000, so every store refuses it as invalid_argument.
         assert!(validate_scope("\0").is_err());
         assert!(validate_scope("braingit:a\0b").is_err());
+        assert!(validate_scope("\u{a0}\u{2003}\u{3000}").is_err());
+        assert!(validate_scope("braingit:\u{a0}x").is_ok());
+    }
+
+    /// The SQL blank-scope class (table CHECK and app_pin_scope_error) names exactly the code
+    /// points that `str::trim` removes, so Rust and SQL refuse the same scopes.
+    #[test]
+    fn sql_blank_scope_class_is_rust_white_space() {
+        let sql = include_str!("../../../migrations/20261207101551_blob_pins.sql");
+        let classes: Vec<&str> = sql
+            .split("E'^[")
+            .skip(1)
+            .map(|rest| rest.split("]*$'").next().unwrap_or(""))
+            .collect();
+        assert_eq!(classes.len(), 2, "the CHECK and app_pin_scope_error");
+        assert_eq!(classes[0], classes[1]);
+        let code = |hex: &str| u32::from_str_radix(hex, 16).unwrap();
+        let mut sql_set = std::collections::BTreeSet::new();
+        // "\\u0009-\\u000d\\u0020..." becomes "0009-000d0020...": 4 hex digits, or a range.
+        let flat = classes[0].replace("\\\\u", "");
+        let mut rest = flat.as_str();
+        while !rest.is_empty() {
+            let lo = code(&rest[..4]);
+            rest = &rest[4..];
+            if let Some(range) = rest.strip_prefix('-') {
+                sql_set.extend(lo..=code(&range[..4]));
+                rest = &range[4..];
+            } else {
+                sql_set.insert(lo);
+            }
+        }
+        let rust_set: std::collections::BTreeSet<u32> = (0..=0x10_FFFF_u32)
+            .filter(|c| char::from_u32(*c).is_some_and(char::is_whitespace))
+            .collect();
+        assert_eq!(sql_set, rust_set);
     }
 
     #[test]

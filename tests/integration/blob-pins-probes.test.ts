@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // BFS-15 R9 and R12: a pin authorizes each digest with EXISTS probes on fs_files and
 // fs_commit_changes for (workspace_id, sha256), as a commit does. Each probe must seek an index
 // on both columns, so a digest that many other workspaces hold costs one index lookup, not a
-// read of every row that names it.
+// read of every row that names it. The scope rule in SQL matches the Rust rule (K5).
 
 const DOCKER_ENV = {
   ...process.env,
@@ -197,4 +197,31 @@ describe("BFS-15 pin authorization probes", () => {
       ).toEqual([]);
     });
   }
+
+  // BFS-15 K5: a direct SQL caller gets the rule the stores apply in Rust (pins.rs
+  // validate_scope): a scope of only Unicode White_Space is blank, whatever the database locale.
+  for (const [label, scope] of [
+    ["U+00A0", "\u00a0"],
+    ["U+2003", "\u2003"],
+    ["U+3000 and U+0085", "\u3000\u0085"],
+  ] as const) {
+    it(`app_pin_blobs and the fs_blob_pins CHECK refuse a scope of only ${label}`, async () => {
+      const res = await pool.query("SELECT app_pin_blobs('kernos', $1, ARRAY[$2]) AS r", [
+        scope,
+        D,
+      ]);
+      expect((res.rows[0] as { r: { ok: boolean; code: string } }).r).toMatchObject({
+        ok: false,
+        code: "invalid_argument",
+      });
+      await expect(
+        pool.query("INSERT INTO fs_blob_pins (scope_id, sha256) VALUES ($1, $2)", [scope, D]),
+      ).rejects.toMatchObject({ code: "23514" });
+    });
+  }
+
+  it("app_pin_scope_error accepts a scope with one character that is not white space", async () => {
+    const res = await pool.query("SELECT app_pin_scope_error($1) AS r", ["braingit:\u00a0x"]);
+    expect((res.rows[0] as { r: unknown }).r).toBeNull();
+  });
 });

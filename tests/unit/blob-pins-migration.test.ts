@@ -55,8 +55,12 @@ describe("BFS-15 blob pins migration and review bar", () => {
       return Number((m?.[1] ?? "").replaceAll("_", ""));
     };
 
-    // The white-space rule: once in the table CHECK, once in app_pin_scope_error.
-    expect(sql.split("'^[[:space:]]*$'").length - 1).toBe(2);
+    // The white-space rule: once in the table CHECK, once in app_pin_scope_error, as an explicit
+    // class of Rust's White_Space code points (pins.rs checks the class against char::is_whitespace).
+    const blank =
+      "E'^[\\\\u0009-\\\\u000d\\\\u0020\\\\u0085\\\\u00a0\\\\u1680\\\\u2000-\\\\u200a\\\\u2028\\\\u2029\\\\u202f\\\\u205f\\\\u3000]*$'";
+    expect(sql.split(blank).length - 1).toBe(2);
+    expect(sql).not.toContain("[[:space:]]");
     // The digest rule of a batch: once, in app_pin_batch_error.
     expect(
       sql.split("unnest(p_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$'").length - 1,
