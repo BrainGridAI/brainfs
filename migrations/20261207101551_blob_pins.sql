@@ -145,8 +145,8 @@ BEGIN
   END IF;
 
   WITH ins AS (
-    INSERT INTO fs_blob_pins (scope_id, sha256)
-    SELECT p_scope_id, s FROM unnest(v_sorted) AS s ORDER BY s
+    INSERT INTO fs_blob_pins (scope_id, sha256, created_at)
+    SELECT p_scope_id, s, clock_timestamp() FROM unnest(v_sorted) AS s ORDER BY s
     ON CONFLICT (scope_id, sha256) DO NOTHING
     RETURNING 1
   )
@@ -196,10 +196,11 @@ END;
 $$;
 
 -- Remove up to p_batch pins of p_scope_id (the lowest digests) created at or before p_before.
--- The first call passes NULL and gets back `before` (its own transaction time); the store passes
--- that value on every later call until a call removes 0, one transaction per batch. So the
--- calls remove the pins the scope held when the first call started, and a pin added during the
--- loop stays and cannot keep the loop running (R5).
+-- The first call passes NULL and gets back `before`: the clock time once it holds the scope
+-- lock. The store passes that value on every later call until a call removes 0, one
+-- transaction per batch. app_pin_blobs sets created_at from the clock under the same lock, so
+-- a pin at or before the cutoff committed before the first call took the lock, and a pin added
+-- during the loop is after it, stays, and cannot keep the loop running (R5).
 DROP FUNCTION IF EXISTS app_unpin_scope(text, integer);
 CREATE OR REPLACE FUNCTION app_unpin_scope(p_scope_id text, p_batch integer, p_before text)
 RETURNS jsonb
@@ -218,9 +219,8 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
       'message', 'p_batch must be from 1 to 10000');
   END IF;
-  v_before := COALESCE(p_before::timestamptz, now());
-
   PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
+  v_before := COALESCE(p_before::timestamptz, clock_timestamp());
 
   SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_sorted
   FROM (

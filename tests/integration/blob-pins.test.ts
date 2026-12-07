@@ -948,6 +948,38 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         await expectRefFormula(late, 1);
       });
     }
+
+    it("keeps a pin whose transaction started before the cutoff but committed after it", async () => {
+      // The store's loop: a first app_unpin_scope call returns its cutoff, and every later
+      // call passes it back. A pin transaction that began before the first call and committed
+      // between the calls was not held when the call started, so the later call keeps it.
+      const id = uid();
+      const ws = `kernos-${id}`;
+      const scope = `braingit:cutoff-${id}`;
+      const [held, added] = await seedStagedInline(ws, 2);
+      await q("SELECT app_pin_blobs($1, $2, $3::text[])", [ws, scope, [held]]);
+      const pinner = await pool.connect();
+      try {
+        await pinner.query("BEGIN");
+        await pinner.query("SELECT 1");
+        await new Promise((r) => setTimeout(r, 20));
+        const [first] = await q<{ res: { unpinned: number; before: string } }>(
+          "SELECT app_unpin_scope($1, 10000, NULL) AS res",
+          [scope],
+        );
+        expect(first?.res.unpinned).toBe(1);
+        await pinner.query("SELECT app_pin_blobs($1, $2, $3::text[])", [ws, scope, [added]]);
+        await pinner.query("COMMIT");
+        const [second] = await q<{ res: { unpinned: number } }>(
+          "SELECT app_unpin_scope($1, 10000, $2) AS res",
+          [scope, first?.res.before],
+        );
+        expect(second?.res.unpinned).toBe(0);
+        expect(await scopePins(scope)).toEqual([added]);
+      } finally {
+        pinner.release();
+      }
+    });
   });
 
   describe("R7 A pin and a GC run never lose bytes between them", () => {
@@ -961,15 +993,15 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         const rival = await openFs(kind, `rival-${id}`);
         const gw = gatewayFor(kernos);
         const token = await tokenFor(gw, kernos.workspaceId);
-        const shas: string[] = [];
-        for (let i = 0; i < 200; i += 1) {
-          shas.push(await putBlob(gw, token, randomBytes(OBJECT_SIZE)));
-        }
         const scope = `braingit:race-${id}`;
         const outcomes: string[] = [];
         const batch = 8;
-        for (let i = 0; i < shas.length; i += batch) {
-          const round = shas.slice(i, i + batch);
+        const count = (o: string) => outcomes.filter((x) => x === o).length;
+        const raceRound = async (): Promise<void> => {
+          const round: string[] = [];
+          for (let i = 0; i < batch; i += 1) {
+            round.push(await putBlob(gw, token, randomBytes(OBJECT_SIZE)));
+          }
           // Only this round's blobs pass the staging window for GC. Their staging
           // authorization stays (with no window), so each pin is authorized and races a GC
           // claim on the same blob. Without this, the first GC run would take every blob.
@@ -991,12 +1023,23 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
               rival.gcBlobs({ retainCommits: 0 }),
             ]),
           );
+        };
+        for (let i = 0; i < 200; i += batch) {
+          await raceRound();
         }
-        expect(outcomes).toHaveLength(200);
         // The race must happen: some pins win and some lose to a GC claim. Observed runs gave
-        // 2 to 28 refusals of 200; 0 refusals means the GC claim never raced a pin.
-        expect(outcomes.filter((o) => o === "pinned").length).toBeGreaterThan(0);
-        expect(outcomes.filter((o) => o === "blob_not_found").length).toBeGreaterThan(0);
+        // 2 to 28 refusals of 200. A run where one outcome has not occurred yet races up to 400
+        // more blobs, so timing alone does not fail the test; 0 of 600 means no race happened.
+        for (
+          let extra = 0;
+          extra < 400 && (count("pinned") === 0 || count("blob_not_found") === 0);
+          extra += batch
+        ) {
+          await raceRound();
+        }
+        expect(outcomes.length).toBeGreaterThanOrEqual(200);
+        expect(count("pinned")).toBeGreaterThan(0);
+        expect(count("blob_not_found")).toBeGreaterThan(0);
         for (const o of outcomes) {
           expect(["pinned", "blob_not_found"]).toContain(o);
         }
