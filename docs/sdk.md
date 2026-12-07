@@ -130,14 +130,20 @@ const admin = await BrainFs.open({
 
 const seed = admin.beginTurn({ sessionId: "admin", turnId: "turn-search-seed" });
 await seed.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
+for (let i = 1; i <= 25; i++) {
+  await seed.writeFile(`/projects/b/inv-${i}.md`, "invoice invoice invoice ledger\n");
+}
 await seed.writeFile("/secret/audit.md", "invoice invoice invoice confidential audit\n");
 await seed.writeFile("/projects/a/audit-link.md", "", {
   symlinkTarget: "../../secret/audit.md",
 });
-await seed.commit("seed project doc and symlink");
+await seed.commit("seed project docs and symlink");
 
-// Indexing through a symlink stores chunks under the resolved target ("secret/audit.md").
+// Indexing through a symlink replaces chunks under the resolved target ("secret/audit.md").
 await admin.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
+for (let i = 1; i <= 25; i++) {
+  await admin.indexFile(`/projects/b/inv-${i}.md`, { embedding: docEmbedding1536 });
+}
 await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536 });
 
 const scoped = await BrainFs.open({
@@ -149,7 +155,7 @@ const scoped = await BrainFs.open({
 });
 
 // SearchHit.path is workspace-relative (no leading slash).
-// Even with limit: 1, "secret/audit.md" is excluded before ranking and limit truncation.
+// Even when 26 unreadable files outrank "/projects/a/q3.md", scoped search returns it at rank 1.
 const hits = await scoped.search("invoice", {
   embedding: queryEmbedding1536,
   limit: 1,
@@ -177,11 +183,10 @@ const fullWorkspace = await BrainFs.open({
   withSearch: true,
   readRoots: ["/"],
 });
-const allHits = await fullWorkspace.search("invoice", { limit: 10 });
-assert.deepEqual(
-  allHits.map((h) => h.path),
-  ["secret/audit.md", "projects/a/q3.md"],
-);
+const allHits = await fullWorkspace.search("invoice", { limit: 30 });
+assert.equal(allHits.length, 27);
+assert.ok(allHits.some((h) => h.path === "secret/audit.md"));
+assert.ok(allHits.every((h) => h.path !== "projects/a/audit-link.md"));
 
 const emptyScope = await BrainFs.open({
   workspaceId: "kernos",
@@ -198,7 +203,7 @@ When a handle is opened with `readRoots`, `fs.search` restricts candidate retrie
 - A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files.
 - `readRoots: []` returns `[]` immediately without querying the store, and `readRoots: ["/"]` searches all non-symlink files in the workspace.
 - `fs.indexFile` throws `BrainFsSdkError` with `code === "not_found"` when the path does not exist, and `code === "outside_read_roots"` when the path or a symlink's resolved target is outside `readRoots` (matching `fs.readFile`).
-- Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target. A `readRoots` entry that points to a symlinked directory matches nothing because chunks are stored under real target paths; pass the real target directory in `readRoots` instead.
+- Indexing a symlink stores (and replaces) chunks on the resolved target file's path, including its stored embedding: calling `indexFile` on a symlink without `embedding` clears the target's vector embedding just like calling `indexFile` on the target path directly. Search returns a linked file only to handles allowed to read that target. A `readRoots` entry that points to a symlinked directory matches nothing because chunks are stored under real target paths; pass the real target directory in `readRoots` instead.
 
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 

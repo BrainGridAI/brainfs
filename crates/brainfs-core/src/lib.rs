@@ -1247,6 +1247,30 @@ mod tests {
             vec!["secret/plan.md".to_string()]
         );
 
+        // Re-indexing via the symlink without an embedding replaces the target's chunks cleanly.
+        unscoped
+            .index_file("/projects/a/link.md", None)
+            .await
+            .expect("re-index via symlink without embedding");
+        assert!(
+            unscoped
+                .search("", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("vector-only search after clearing embedding")
+                .is_empty(),
+            "re-indexing symlink without embedding replaces target chunks with embedding = None"
+        );
+        assert_eq!(
+            unscoped
+                .search("invoice", None, 10)
+                .await
+                .expect("fts search after re-index")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+
         // Overwriting /secret/plan.md without re-indexing hides stale chunks from MemoryStore search.
         let overwrite_turn = unscoped.begin_turn("s1", "overwrite-secret");
         overwrite_turn
