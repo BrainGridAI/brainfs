@@ -62,6 +62,10 @@ function parseArgs(argv) {
     treeFiles: 5000,
     scaleList: [],
     scale: 1,
+    searchBench: false,
+    searchChunks: 20000,
+    searchRuns: 5,
+    expectScopedHits: false,
     skipBuild: false,
     quiet: false,
     help: false,
@@ -104,6 +108,15 @@ function parseArgs(argv) {
         .filter((n) => Number.isFinite(n) && n >= 250);
     } else if (arg === "--scale" && argv[i + 1]) {
       opts.scale = Math.max(0.25, Number(argv[++i]) || 1);
+    } else if (arg === "--search-bench") {
+      opts.searchBench = true;
+    } else if (arg === "--search-chunks" && argv[i + 1]) {
+      opts.searchBench = true;
+      opts.searchChunks = Math.max(100, Number(argv[++i]) || 20000);
+    } else if (arg === "--search-runs" && argv[i + 1]) {
+      opts.searchRuns = Math.max(1, Number(argv[++i]) || 5);
+    } else if (arg === "--expect-scoped-hits") {
+      opts.expectScopedHits = true;
     } else if (arg === "--skip-build") {
       opts.skipBuild = true;
     } else if (arg === "--quiet") {
@@ -128,6 +141,9 @@ function printHelp() {
       "  --db-url <postgres-url>   Existing local Postgres URL (auto-starts Docker pg17 if omitted)",
       "  --pg-container <name>     Container name for clean schema reset between runs",
       "  --scale <factor>          Iteration multiplier (default: 1.0)",
+      "  --search-bench            Run search-only speed gate on 20,000 indexed chunks",
+      "  --search-chunks <N>       Indexed chunk count for --search-bench (default: 20000)",
+      "  --search-runs <N>         Timed search runs per handle (default: 5)",
       "  --compare <file.json>     Compare against saved JSON benchmark artifact",
       "  --json-out <file.json>    Write structured benchmark results JSON",
       "  --md-out <file.md>        Write Markdown benchmark report",
@@ -137,9 +153,11 @@ function printHelp() {
   );
 }
 
-function buildReleaseAddon(repoRoot) {
+function buildReleaseAddon(repoRoot, customTargetDir) {
+  const targetDir = customTargetDir ? path.resolve(customTargetDir) : path.join(repoRoot, "target");
   const env = {
     ...process.env,
+    CARGO_TARGET_DIR: targetDir,
     PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
   };
   execFileSync("cargo", ["build", "--release", "--package", "brainfs-napi", "--locked"], {
@@ -154,7 +172,7 @@ function buildReleaseAddon(repoRoot) {
       : os === "win32"
         ? "brainfs_napi.dll"
         : "libbrainfs_napi.so";
-  const built = path.join(repoRoot, "target", "release", libName);
+  const built = path.join(targetDir, "release", libName);
   if (!existsSync(built)) {
     throw new Error(`Expected release addon at ${built}`);
   }
@@ -209,6 +227,8 @@ async function startEphemeralPostgres() {
       "-p",
       "127.0.0.1::5432",
       "pgvector/pgvector:pg17",
+      "-c",
+      "max_connections=500",
     ],
     { encoding: "utf8" },
   ).trim();
@@ -590,7 +610,10 @@ async function runAlternatingAb(opts) {
       !opts.skipBuild ||
       !existsSync(path.join(baselineRoot, "packages", "brainfs", "brainfs.node"))
     ) {
-      buildReleaseAddon(baselineRoot);
+      buildReleaseAddon(
+        baselineRoot,
+        path.join(opts.repoRoot, ".context", "bench", "target-baseline"),
+      );
     }
     if (
       !opts.skipBuild ||
@@ -617,39 +640,51 @@ async function runAlternatingAb(opts) {
       const baseJsonPath = path.join(tmpDir, `base-${r}.json`);
       const optJsonPath = path.join(tmpDir, `opt-${r}.json`);
 
-      const runChild = (targetRoot, outPath, lbl) => {
+      const runChild = (targetRoot, outPath, lbl, isOptimized) => {
         resetPostgresSchema(containerRef, dbUrl);
-        execFileSync(
-          process.execPath,
-          [
-            SELF_PATH,
-            "--skip-build",
-            "--quiet",
-            "--repo-root",
-            targetRoot,
-            "--db-url",
-            dbUrl,
-            "--tree-files",
-            String(opts.treeFiles),
-            "--scale",
-            String(opts.scale),
-            "--label",
-            lbl,
-            "--json-out",
-            outPath,
-          ],
-          { cwd: targetRoot, stdio: "inherit" },
-        );
+        const childArgs = [
+          SELF_PATH,
+          "--skip-build",
+          "--quiet",
+          "--repo-root",
+          targetRoot,
+          "--db-url",
+          dbUrl,
+          "--tree-files",
+          String(opts.treeFiles),
+          "--scale",
+          String(opts.scale),
+          "--label",
+          lbl,
+          "--json-out",
+          outPath,
+        ];
+        if (containerRef) {
+          childArgs.push("--pg-container", containerRef);
+        }
+        if (opts.searchBench) {
+          childArgs.push(
+            "--search-bench",
+            "--search-chunks",
+            String(opts.searchChunks),
+            "--search-runs",
+            String(opts.searchRuns),
+          );
+          if (isOptimized) {
+            childArgs.push("--expect-scoped-hits");
+          }
+        }
+        execFileSync(process.execPath, childArgs, { cwd: targetRoot, stdio: "inherit" });
         return JSON.parse(readFileSync(outPath, "utf8"));
       };
 
       // Alternate order across rounds (A->B then B->A) to cancel cache/thermal drift
       if (r % 2 === 0) {
-        baseRuns.push(runChild(baselineRoot, baseJsonPath, `baseline-r${r + 1}`));
-        optRuns.push(runChild(opts.repoRoot, optJsonPath, `optimized-r${r + 1}`));
+        baseRuns.push(runChild(baselineRoot, baseJsonPath, `baseline-r${r + 1}`, false));
+        optRuns.push(runChild(opts.repoRoot, optJsonPath, `optimized-r${r + 1}`, true));
       } else {
-        optRuns.push(runChild(opts.repoRoot, optJsonPath, `optimized-r${r + 1}`));
-        baseRuns.push(runChild(baselineRoot, baseJsonPath, `baseline-r${r + 1}`));
+        optRuns.push(runChild(opts.repoRoot, optJsonPath, `optimized-r${r + 1}`, true));
+        baseRuns.push(runChild(baselineRoot, baseJsonPath, `baseline-r${r + 1}`, false));
       }
     }
 
@@ -689,9 +724,33 @@ async function runAlternatingAb(opts) {
       50,
     );
 
+    const summaryTitle = opts.searchBench
+      ? `### Same-Window Search Speed Gate (${opts.searchChunks.toLocaleString()}-Chunk Workspace, ${opts.abRounds} Alternating Rounds x ${opts.searchRuns} Searches)`
+      : `### Same-Window Alternating A/B Benchmark (${opts.treeFiles.toLocaleString()}-File Monorepo, ${opts.abRounds} Alternating Rounds)`;
+    const seedLabel = opts.searchBench
+      ? `${opts.searchChunks.toLocaleString()} indexed chunks`
+      : `${opts.treeFiles.toLocaleString()} files`;
+
+    let searchGateLine = "";
+    if (opts.searchBench) {
+      const baseS1 = baseMap.get("S1");
+      const optS1 = optAgg.find((x) => x.id === "S1");
+      const optS2 = optAgg.find((x) => x.id === "S2");
+      const optS3 = optAgg.find((x) => x.id === "S3");
+      const unscopedDeltaPct =
+        baseS1 && optS1 && baseS1.p50Ms > 0
+          ? (((optS1.p50Ms - baseS1.p50Ms) / baseS1.p50Ms) * 100).toFixed(1)
+          : "0.0";
+      searchGateLine =
+        `- Search speed gate: unscoped delta **${Number(unscopedDeltaPct) >= 0 ? "+" : ""}${unscopedDeltaPct}%** (budget <= +10%), ` +
+        `1-root scoped median **${(optS2?.p50Ms ?? 0).toFixed(2)} ms**, ` +
+        `200-root scoped median **${(optS3?.p50Ms ?? 0).toFixed(2)} ms** (budget <= 250 ms)\n\n`;
+    }
+
     const summaryMd =
-      `### Same-Window Alternating A/B Benchmark (${opts.treeFiles.toLocaleString()}-File Monorepo, ${opts.abRounds} Alternating Rounds)\n\n` +
-      `- Seed ${opts.treeFiles.toLocaleString()} files: **${seedBaseMs.toFixed(1)} ms -> ${seedOptMs.toFixed(1)} ms (${(seedBaseMs / seedOptMs).toFixed(1)}x faster)**\n\n` +
+      `${summaryTitle}\n\n` +
+      `- Seed ${seedLabel}: **${seedBaseMs.toFixed(1)} ms -> ${seedOptMs.toFixed(1)} ms (${(seedBaseMs / seedOptMs).toFixed(1)}x)**\n` +
+      (searchGateLine ? searchGateLine : "\n") +
       `${table}\n`;
 
     process.stdout.write(`\n${summaryMd}\n`);
@@ -846,6 +905,245 @@ async function runMultiScale(opts) {
   }
 }
 
+function analyzeSearchTables(containerNameOrId, dbUrl) {
+  const sql = "ANALYZE fs_files, fs_chunks;";
+  if (containerNameOrId) {
+    const dbName = dbNameFromUrl(dbUrl);
+    execFileSync(
+      "docker",
+      ["exec", containerNameOrId, "psql", "-U", "postgres", "-d", dbName, "-c", sql],
+      {
+        stdio: "ignore",
+      },
+    );
+    return;
+  }
+  execFileSync("psql", [dbUrl, "-c", sql], { stdio: "ignore" });
+}
+
+function makeAngleEmbedding1536(theta) {
+  const out = new Array(1536).fill(0);
+  out[0] = Math.cos(theta);
+  out[1] = Math.sin(theta);
+  return out;
+}
+
+async function runSearchOnlyBench(opts) {
+  if (!opts.skipBuild) {
+    buildReleaseAddon(opts.repoRoot);
+  }
+
+  let cleanupEphemeral = null;
+  let rawDbUrl = opts.dbUrl;
+  let containerRef = opts.pgContainer;
+  if (!rawDbUrl) {
+    const ephemeral = await startEphemeralPostgres();
+    cleanupEphemeral = ephemeral.cleanup;
+    rawDbUrl = ephemeral.dbUrl;
+    containerRef = ephemeral.cid;
+  }
+
+  const parsedDb = new URL(rawDbUrl);
+  const proxy = await startPgWireCounterProxy(parsedDb.hostname, Number(parsedDb.port || 5432));
+  const proxiedUrlObj = new URL(rawDbUrl);
+  proxiedUrlObj.hostname = "127.0.0.1";
+  proxiedUrlObj.port = String(proxy.proxyPort);
+  proxiedUrlObj.searchParams.set("sslmode", "disable");
+  const benchDbUrl = proxiedUrlObj.toString();
+
+  const sdkUrl = pathToFileURL(
+    path.join(opts.repoRoot, "packages", "brainfs", "dist", "index.js"),
+  ).href;
+  const { BrainFs } = await import(sdkUrl);
+
+  const runId = randomUUID().slice(0, 8);
+  const totalChunks = opts.searchChunks;
+  const rootCount = 250;
+  const queryEmb = makeAngleEmbedding1536(0);
+
+  try {
+    const ws = `kernos-search-bench-${runId}`;
+    const writer = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl: benchDbUrl,
+      migrate: true,
+      withSearch: true,
+    });
+
+    const seedStart = performance.now();
+    const writeBatchSize = 2500;
+    for (let start = 0; start < totalChunks; start += writeBatchSize) {
+      const end = Math.min(totalChunks, start + writeBatchSize);
+      const turn = writer.beginTurn({
+        sessionId: "seed-search-bench",
+        turnId: `seed-batch-${start}`,
+      });
+      const items = [];
+      for (let idx = start; idx < end; idx += 1) {
+        const rIdx = idx % rootCount;
+        const rootPad = String(rIdx).padStart(3, "0");
+        const docPad = String(Math.floor(idx / rootCount)).padStart(3, "0");
+        const content =
+          rIdx < 50
+            ? `invoice invoice invoice invoice invoice priority chunk ${idx}\n`
+            : `invoice scoped chunk ${idx}\n`;
+        items.push({
+          path: `/projects/p${rootPad}/doc-${docPad}.md`,
+          content,
+        });
+      }
+      if (typeof turn.writeFiles === "function") {
+        await turn.writeFiles(items);
+      } else {
+        for (const item of items) {
+          await turn.writeFile(item.path, item.content);
+        }
+      }
+      await turn.commit(`seed search batch ${start}`);
+    }
+
+    const indexConcurrency = 12;
+    for (let start = 0; start < totalChunks; start += indexConcurrency) {
+      const end = Math.min(totalChunks, start + indexConcurrency);
+      const tasks = [];
+      for (let idx = start; idx < end; idx += 1) {
+        const rIdx = idx % rootCount;
+        const rootPad = String(rIdx).padStart(3, "0");
+        const docPad = String(Math.floor(idx / rootCount)).padStart(3, "0");
+        const theta = rIdx < 50 ? 0.01 + (idx % 500) * 0.00015 : 0.25 + (idx % 1000) * 0.0004;
+        tasks.push(
+          writer.indexFile(`/projects/p${rootPad}/doc-${docPad}.md`, {
+            embedding: makeAngleEmbedding1536(theta),
+          }),
+        );
+      }
+      await Promise.all(tasks);
+    }
+
+    analyzeSearchTables(containerRef, rawDbUrl);
+    const seedTreeMs = Number((performance.now() - seedStart).toFixed(2));
+
+    const fsUnscoped = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl: benchDbUrl,
+      withSearch: true,
+    });
+    const fsOneRoot = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl: benchDbUrl,
+      withSearch: true,
+      readRoots: ["/projects/p200"],
+    });
+    const roots200 = Array.from(
+      { length: 200 },
+      (_, i) => `/projects/p${String(i + 50).padStart(3, "0")}`,
+    );
+    const fs200Roots = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl: benchDbUrl,
+      withSearch: true,
+      readRoots: roots200,
+    });
+
+    const results = [];
+    results.push(
+      await runBenchWorkload({
+        id: "S1",
+        name: `Unscoped Hybrid Search (${totalChunks.toLocaleString()} chunks)`,
+        warmup: 2,
+        runs: opts.searchRuns,
+        unitCount: 1,
+        unitLabel: "searches",
+        proxy,
+        step: async () => {
+          const hits = await fsUnscoped.search("invoice", { embedding: queryEmb, limit: 10 });
+          if (hits.length !== 10) {
+            throw new Error(`S1 expected 10 unscoped hits, got ${hits.length}`);
+          }
+        },
+      }),
+    );
+
+    results.push(
+      await runBenchWorkload({
+        id: "S2",
+        name: `Scoped Hybrid Search 1 Root (${totalChunks.toLocaleString()} chunks)`,
+        warmup: 2,
+        runs: opts.searchRuns,
+        unitCount: 1,
+        unitLabel: "searches",
+        proxy,
+        step: async () => {
+          const hits = await fsOneRoot.search("invoice", { embedding: queryEmb, limit: 10 });
+          if (opts.expectScopedHits && hits.length !== 10) {
+            throw new Error(`S2 expected 10 scoped hits on /projects/p200, got ${hits.length}`);
+          }
+        },
+      }),
+    );
+
+    results.push(
+      await runBenchWorkload({
+        id: "S3",
+        name: `Scoped Hybrid Search 200 Roots (${totalChunks.toLocaleString()} chunks)`,
+        warmup: 2,
+        runs: opts.searchRuns,
+        unitCount: 1,
+        unitLabel: "searches",
+        proxy,
+        step: async () => {
+          const hits = await fs200Roots.search("invoice", { embedding: queryEmb, limit: 10 });
+          if (opts.expectScopedHits && hits.length !== 10) {
+            throw new Error(`S3 expected 10 scoped hits across 200 roots, got ${hits.length}`);
+          }
+        },
+      }),
+    );
+
+    let baselineMap = null;
+    if (opts.compareJson && existsSync(opts.compareJson)) {
+      const parsed = JSON.parse(readFileSync(opts.compareJson, "utf8"));
+      const baseList = parsed.results ?? parsed.baseline ?? [];
+      baselineMap = new Map(baseList.map((r) => [r.id, r]));
+    }
+
+    const tableMd = formatSingleTable(results, baselineMap);
+    const fullMd =
+      `### BrainFS Search-Only Benchmark: ${opts.label} (${totalChunks.toLocaleString()} Indexed Chunks)\n\n` +
+      `- Seed & ANALYZE ${totalChunks.toLocaleString()} chunks: **${seedTreeMs.toFixed(1)} ms**\n\n` +
+      `${tableMd}\n`;
+
+    if (!opts.quiet) {
+      process.stdout.write(`\n${fullMd}\n`);
+    }
+
+    const payload = {
+      mode: "search-bench",
+      label: opts.label,
+      repoRoot: opts.repoRoot,
+      treeFiles: totalChunks,
+      searchChunks: totalChunks,
+      seedTreeMs,
+      timestamp: new Date().toISOString(),
+      results,
+      batchResults: [],
+    };
+    if (opts.jsonOut) {
+      mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
+      writeFileSync(opts.jsonOut, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    }
+    if (opts.mdOut) {
+      mkdirSync(path.dirname(opts.mdOut), { recursive: true });
+      writeFileSync(opts.mdOut, fullMd, "utf8");
+    }
+  } finally {
+    await proxy.close();
+    if (cleanupEphemeral) {
+      cleanupEphemeral();
+    }
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   if (opts.help) {
@@ -854,6 +1152,10 @@ async function main() {
   }
   if (opts.abMode) {
     await runAlternatingAb(opts);
+    return;
+  }
+  if (opts.searchBench) {
+    await runSearchOnlyBench(opts);
     return;
   }
   if (opts.scaleList.length > 0) {

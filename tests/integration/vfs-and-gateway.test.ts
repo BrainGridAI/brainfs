@@ -57,6 +57,8 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
       "-p",
       "127.0.0.1::5432",
       "pgvector/pgvector:pg17",
+      "-c",
+      "max_connections=500",
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
@@ -2503,6 +2505,644 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           await srv.close();
         }
       });
+    });
+
+    describe("BFS-8 scoped search regressions", () => {
+      type DirectSearchNative = {
+        searchStoreDirect(
+          query: string,
+          embedding: number[] | null,
+          limit: number,
+          roots: string[] | null,
+        ): Promise<string>;
+      };
+
+      interface AdapterQueryRecord {
+        sql: string;
+        params: unknown[];
+        rows: Record<string, unknown>[];
+      }
+
+      function angleEmbedding(theta: number): number[] {
+        const v = new Array<number>(1536).fill(0);
+        v[0] = Math.cos(theta);
+        v[1] = Math.sin(theta);
+        return v;
+      }
+
+      const BFS8_QUERY_EMB = angleEmbedding(0);
+
+      const AC5_BASELINE_EXPECTED = [
+        {
+          path: "projects/b/inv-01.md",
+          chunkIndex: 0,
+          sha256: "27aa63c68751d818f8182c292c0b219a496cbb91b20ff104e3006605abb2703c",
+          content: "invoice invoice invoice invoice invoice record b-01\n",
+          score: 0.03278688524590164,
+          ftsRank: 1,
+          vectorRank: 1,
+        },
+        {
+          path: "projects/b/inv-02.md",
+          chunkIndex: 0,
+          sha256: "4b4be6babc8efb745ab46e27844b33ffb292e31ef3ee122c8199c1685487ce8d",
+          content: "invoice invoice invoice invoice invoice record b-02\n",
+          score: 0.03225806451612903,
+          ftsRank: 2,
+          vectorRank: 2,
+        },
+        {
+          path: "projects/b/inv-03.md",
+          chunkIndex: 0,
+          sha256: "521466fc2f12ec618cee80487007aefd76cf5cfdb7596fff4bb3d9e8491ea78b",
+          content: "invoice invoice invoice invoice invoice record b-03\n",
+          score: 0.031746031746031744,
+          ftsRank: 3,
+          vectorRank: 3,
+        },
+        {
+          path: "projects/b/inv-04.md",
+          chunkIndex: 0,
+          sha256: "51fa35c445815a5ad47c685430ef2fe57fe9af3ea4c16e9c12bf6e1f2b53112d",
+          content: "invoice invoice invoice invoice invoice record b-04\n",
+          score: 0.03125,
+          ftsRank: 4,
+          vectorRank: 4,
+        },
+        {
+          path: "projects/b/inv-05.md",
+          chunkIndex: 0,
+          sha256: "a989e0154e63ba31d2d006823fa7fa3eacd5e2ba69f2f567dc7c002610893c21",
+          content: "invoice invoice invoice invoice invoice record b-05\n",
+          score: 0.03076923076923077,
+          ftsRank: 5,
+          vectorRank: 5,
+        },
+        {
+          path: "projects/b/inv-06.md",
+          chunkIndex: 0,
+          sha256: "f4af14efd6f3517617cf69d598167bbe385a24edfaef1c8368c1701c8fde0d69",
+          content: "invoice invoice invoice invoice invoice record b-06\n",
+          score: 0.030303030303030304,
+          ftsRank: 6,
+          vectorRank: 6,
+        },
+        {
+          path: "projects/b/inv-07.md",
+          chunkIndex: 0,
+          sha256: "3ad66b55c5c2b3f51e77819610ffd3f67d96613fd29e67cb904b3c3530397355",
+          content: "invoice invoice invoice invoice invoice record b-07\n",
+          score: 0.029850746268656716,
+          ftsRank: 7,
+          vectorRank: 7,
+        },
+        {
+          path: "projects/b/inv-08.md",
+          chunkIndex: 0,
+          sha256: "0fa9440dc0a0e28c0e60f27a5544c1e80e1ba90ab86efb261ef4faf132f4d267",
+          content: "invoice invoice invoice invoice invoice record b-08\n",
+          score: 0.029411764705882353,
+          ftsRank: 8,
+          vectorRank: 8,
+        },
+        {
+          path: "projects/b/inv-09.md",
+          chunkIndex: 0,
+          sha256: "02336e61f330720cae873c8c45e89f3a3fd2de12a6bb3d1ad59b4abf5d3c642d",
+          content: "invoice invoice invoice invoice invoice record b-09\n",
+          score: 0.028985507246376812,
+          ftsRank: 9,
+          vectorRank: 9,
+        },
+        {
+          path: "projects/b/inv-10.md",
+          chunkIndex: 0,
+          sha256: "22d9e361d51b4fd4857354e05f9f723e33018b0e08bfad12cc35d96fca0cdef1",
+          content: "invoice invoice invoice invoice invoice record b-10\n",
+          score: 0.02857142857142857,
+          ftsRank: 10,
+          vectorRank: 10,
+        },
+      ];
+
+      function runPsql(sqlInput: string, extraArgs: string[] = []): string {
+        if (managedContainerId) {
+          return execFileSync(
+            "docker",
+            [
+              "exec",
+              "-i",
+              managedContainerId,
+              "psql",
+              "-v",
+              "ON_ERROR_STOP=1",
+              "-U",
+              "postgres",
+              "-d",
+              "brainfs_test",
+              ...extraArgs,
+            ],
+            {
+              input: sqlInput,
+              encoding: "utf8",
+              env: DOCKER_ENV,
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+        }
+        if (!databaseUrl) {
+          throw new Error("psql helper requires managedContainerId or TEST_DATABASE_URL");
+        }
+        return execFileSync("psql", [databaseUrl, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
+          input: sqlInput,
+          encoding: "utf8",
+          env: DOCKER_ENV,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      }
+
+      function formatSqlLiteral(p: unknown): string {
+        if (p === null || p === undefined) {
+          return "NULL";
+        }
+        if (Buffer.isBuffer(p) || p instanceof Uint8Array) {
+          return `decode('${Buffer.from(p).toString("base64")}', 'base64')`;
+        }
+        if (typeof p === "boolean") {
+          return p ? "TRUE" : "FALSE";
+        }
+        if (typeof p === "number") {
+          return Number.isFinite(p) ? String(p) : "NULL";
+        }
+        return `'${String(p).replace(/'/g, "''")}'`;
+      }
+
+      function createPsqlDbAdapter() {
+        const log: AdapterQueryRecord[] = [];
+        const query = async (
+          sql: string,
+          params?: unknown[],
+        ): Promise<{ rows: Record<string, unknown>[] }> => {
+          const boundSql =
+            params && params.length > 0
+              ? sql.replace(/\$(\d+)/g, (_, n: string) => formatSqlLiteral(params[Number(n) - 1]))
+              : sql;
+          const trimmed = boundSql.trim().replace(/;$/, "");
+          const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
+          if (!hasResultRows) {
+            runPsql(boundSql);
+            log.push({ sql, params: params ?? [], rows: [] });
+            return { rows: [] };
+          }
+          const wrapped = `WITH _q AS (${trimmed}) SELECT COALESCE(json_agg(row_to_json(_q)), '[]'::json)::text FROM _q;`;
+          const out = runPsql(wrapped, ["-tAq"]).trim();
+          const parsed = out
+            ? (JSON.parse(out.split("\n").pop() ?? "[]") as Record<string, unknown>[])
+            : [];
+          log.push({ sql, params: params ?? [], rows: parsed });
+          return { rows: parsed };
+        };
+        return { query, log };
+      }
+
+      async function indexInBatches(
+        fs: BrainFs,
+        entries: Array<{ path: string; embedding?: number[] }>,
+        batchSize = 8,
+      ) {
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const slice = entries.slice(offset, offset + batchSize);
+          await Promise.all(
+            slice.map((entry) =>
+              fs.indexFile(
+                entry.path,
+                entry.embedding ? { embedding: entry.embedding } : undefined,
+              ),
+            ),
+          );
+        }
+      }
+
+      let ac1FixturePromise: Promise<{
+        ws: string;
+        unscoped: BrainFs;
+        scopedPg: BrainFs;
+      }> | null = null;
+
+      function getAc1Fixture() {
+        if (!ac1FixturePromise) {
+          ac1FixturePromise = (async () => {
+            const ws = `kernos-${randomUUID()}`;
+            const unscoped = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+            });
+            const turn = unscoped.beginTurn({ sessionId: "seed", turnId: "seed-53" });
+            const items: { path: string; content: string }[] = [];
+            const indexEntries: { path: string; embedding: number[] }[] = [];
+            for (let i = 1; i <= 50; i++) {
+              const pad = String(i).padStart(2, "0");
+              const path = `/projects/b/inv-${pad}.md`;
+              items.push({
+                path,
+                content: `invoice invoice invoice invoice invoice record b-${pad}\n`,
+              });
+              indexEntries.push({ path, embedding: angleEmbedding(0.01 + i * 0.002) });
+            }
+            for (let j = 1; j <= 3; j++) {
+              const path = `/projects/a/q${j}.md`;
+              items.push({
+                path,
+                content: `invoice record a-0${j}\n`,
+              });
+              indexEntries.push({ path, embedding: angleEmbedding(0.5 + j * 0.02) });
+            }
+            await turn.writeFiles(items);
+            await turn.commit("seed 53 files");
+            await indexInBatches(unscoped, indexEntries);
+
+            const scopedPg = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+              readRoots: ["/projects/a"],
+            });
+            return { ws, unscoped, scopedPg };
+          })();
+        }
+        return ac1FixturePromise;
+      }
+
+      async function callStoreDirect(
+        fs: BrainFs,
+        query: string,
+        embedding: number[] | null,
+        limit: number,
+        roots: string[] | null,
+      ) {
+        const raw = await (fs._native as unknown as DirectSearchNative).searchStoreDirect(
+          query,
+          embedding,
+          limit,
+          roots,
+        );
+        return JSON.parse(raw) as Array<{ path: string }>;
+      }
+
+      it("BFS-8 AC1.1: databaseUrl full-text search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("invoice", { limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.2: databaseUrl vector search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.3: databaseUrl hybrid search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.4: dbAdapter full-text search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("invoice", { limit: 10 });
+        expect(adapter.log.length).toBe(1);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.5: dbAdapter vector search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adapter.log.length).toBe(1);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.6: dbAdapter hybrid search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adapter.log.length).toBe(2);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC3: Hidden chunks do not push ranks down", async () => {
+        const wsKernos = `kernos-${randomUUID()}`;
+        const wsSolo = `kernos-solo-${randomUUID()}`;
+        const q3Content = "invoice record q3\n";
+        const q3Emb = angleEmbedding(0.55);
+
+        const writer = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const t = writer.beginTurn({ sessionId: "seed", turnId: "seed-ac3" });
+        const items: { path: string; content: string }[] = [];
+        const indexEntries: { path: string; embedding: number[] }[] = [];
+        for (let i = 1; i <= 50; i++) {
+          const pad = String(i).padStart(2, "0");
+          const path = `/projects/b/inv-${pad}.md`;
+          items.push({
+            path,
+            content: `invoice invoice invoice invoice invoice record b-${pad}\n`,
+          });
+          indexEntries.push({ path, embedding: angleEmbedding(0.01 + i * 0.002) });
+        }
+        items.push({ path: "/projects/a/q3.md", content: q3Content });
+        indexEntries.push({ path: "/projects/a/q3.md", embedding: q3Emb });
+        await t.writeFiles(items);
+        await t.commit("seed ac3");
+        await indexInBatches(writer, indexEntries);
+
+        const solo = await BrainFs.open({
+          workspaceId: wsSolo,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tSolo = solo.beginTurn({ sessionId: "seed", turnId: "seed-solo" });
+        await tSolo.writeFile("/projects/a/q3.md", q3Content);
+        await tSolo.commit("seed solo");
+        await solo.indexFile("/projects/a/q3.md", { embedding: q3Emb });
+        const soloHits = await solo.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(soloHits).toHaveLength(1);
+
+        const scoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const hits = await scoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(1);
+        expect(hits[0]?.path).toBe("projects/a/q3.md");
+        expect(hits[0]?.ftsRank).toBe(1);
+        expect(hits[0]?.vectorRank).toBe(1);
+        expect(hits[0]?.score).toBe(soloHits[0]?.score);
+      });
+
+      let ac4FixturePromise: Promise<{
+        ws: string;
+        pgFs: BrainFs;
+        memFs: BrainFs;
+      }> | null = null;
+
+      function getAc4Fixture() {
+        if (!ac4FixturePromise) {
+          ac4FixturePromise = (async () => {
+            const ws = `kernos-${randomUUID()}`;
+            const ac4Paths = [
+              "/projects/a/x.md",
+              "/projects/ab/y.md",
+              "/p%_a/z.md",
+              "/pxxa/w.md",
+              "/org/n.md",
+            ];
+
+            const pgFs = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+            });
+            const pgTurn = pgFs.beginTurn({ sessionId: "seed", turnId: "seed-ac4-pg" });
+            await pgTurn.writeFiles(ac4Paths.map((path) => ({ path, content: "invoice\n" })));
+            await pgTurn.commit("seed ac4 pg");
+            for (const p of ac4Paths) {
+              await pgFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
+            }
+
+            const memFs = await BrainFs.open({
+              workspaceId: ws,
+              withSearch: true,
+            });
+            const memTurn = memFs.beginTurn({ sessionId: "seed", turnId: "seed-ac4-mem" });
+            await memTurn.writeFiles(ac4Paths.map((path) => ({ path, content: "invoice\n" })));
+            await memTurn.commit("seed ac4 mem");
+            for (const p of ac4Paths) {
+              await memFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
+            }
+
+            return { ws, pgFs, memFs };
+          })();
+        }
+        return ac4FixturePromise;
+      }
+
+      async function assertAc4StoreRow(roots: string[], expectedPaths: string[]) {
+        const { ws, pgFs, memFs } = await getAc4Fixture();
+        const adapter = createPsqlDbAdapter();
+        const adapterFs = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+        });
+        adapter.log.length = 0;
+
+        const pgHits = await callStoreDirect(pgFs, "invoice", BFS8_QUERY_EMB, 50, roots);
+        const memHits = await callStoreDirect(memFs, "invoice", BFS8_QUERY_EMB, 50, roots);
+        const adpHits = await callStoreDirect(adapterFs, "invoice", BFS8_QUERY_EMB, 50, roots);
+
+        const expectedSorted = [...expectedPaths].sort();
+        expect(pgHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        expect(memHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        expect(adpHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        expect(adapter.log).toHaveLength(2);
+        expect(adapter.log[0]?.rows.map((r) => String(r.path)).sort()).toEqual(expectedSorted);
+        expect(adapter.log[1]?.rows.map((r) => String(r.path)).sort()).toEqual(expectedSorted);
+      }
+
+      it('BFS-8 AC4.1: directory scope ["/projects/a"] matches only projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow(["/projects/a"], ["projects/a/x.md"]);
+      });
+
+      it('BFS-8 AC4.2: file scope ["/projects/a/x.md"] matches only projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow(["/projects/a/x.md"], ["projects/a/x.md"]);
+      });
+
+      it('BFS-8 AC4.3: root scope ["/"] matches all 5 paths across all three stores', async () => {
+        await assertAc4StoreRow(
+          ["/"],
+          ["org/n.md", "p%_a/z.md", "projects/a/x.md", "projects/ab/y.md", "pxxa/w.md"],
+        );
+      });
+
+      it("BFS-8 AC4.4: empty scope [] matches no paths across all three stores", async () => {
+        await assertAc4StoreRow([], []);
+      });
+
+      it('BFS-8 AC4.5: multi-root scope ["/projects/a", "/org"] matches org/n.md and projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow(["/projects/a", "/org"], ["org/n.md", "projects/a/x.md"]);
+      });
+
+      it('BFS-8 AC4.6: wildcard characters in ["/p%_a"] match literally across all three stores', async () => {
+        await assertAc4StoreRow(["/p%_a"], ["p%_a/z.md"]);
+      });
+
+      it("BFS-8 AC4.7: 200-root scope matches org/n.md across all three stores", async () => {
+        const roots = [...Array.from({ length: 199 }, (_, i) => `/none-${i + 1}`), "/org"];
+        await assertAc4StoreRow(roots, ["org/n.md"]);
+      });
+
+      it("BFS-8 AC5: An unscoped handle gets the same results as before", async () => {
+        const { unscoped } = await getAc1Fixture();
+        const hits = await unscoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(10);
+        expect(hits.every((h) => h.path.startsWith("projects/b/"))).toBe(true);
+        expect(hits).toEqual(AC5_BASELINE_EXPECTED);
+      });
+
+      async function seedAc6Workspaces() {
+        const wsRival = `rival-${randomUUID()}`;
+        const wsKernos = `kernos-${randomUUID()}`;
+
+        const rival = await BrainFs.open({
+          workspaceId: wsRival,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tRival = rival.beginTurn({ sessionId: "seed", turnId: "seed-rival" });
+        await tRival.writeFile("/projects/a/secret.md", `${"invoice ".repeat(9)}rival secret\n`);
+        await tRival.commit("seed rival");
+        await rival.indexFile("/projects/a/secret.md");
+
+        const kernos = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tKernos = kernos.beginTurn({ sessionId: "seed", turnId: "seed-kernos" });
+        await tKernos.writeFile("/projects/a/q3.md", "invoice kernos q3\n");
+        await tKernos.commit("seed kernos");
+        await kernos.indexFile("/projects/a/q3.md");
+
+        return { wsKernos };
+      }
+
+      it("BFS-8 AC6.1: Another tenant's chunks never reach a scoped search", async () => {
+        const { wsKernos } = await seedAc6Workspaces();
+        const scoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const hits = await scoped.search("invoice", { limit: 10 });
+        expect(hits.map((h) => h.path)).toEqual(["projects/a/q3.md"]);
+      });
+
+      it("BFS-8 AC6.2: Another tenant's chunks never reach an unscoped search", async () => {
+        const { wsKernos } = await seedAc6Workspaces();
+        const unscoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const hits = await unscoped.search("invoice", { limit: 10 });
+        expect(hits.map((h) => h.path)).toEqual(["projects/a/q3.md"]);
+      });
+
+      it("BFS-8 AC8: Vector search under a scope is exact when the database uses its vector index", async () => {
+        const ws = `kernos-${randomUUID()}`;
+        const writer = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+        });
+
+        const totalB = 5_000;
+        const turn = writer.beginTurn({ sessionId: "seed", turnId: "seed-ac8" });
+        const items: { path: string; content: string }[] = [];
+        for (let i = 1; i <= totalB; i++) {
+          const pad = String(i).padStart(4, "0");
+          items.push({
+            path: `/projects/b/vec-${pad}.md`,
+            content: `invoice b-${pad}\n`,
+          });
+        }
+        for (let j = 1; j <= 3; j++) {
+          items.push({
+            path: `/projects/a/q${j}.md`,
+            content: `invoice a-${j}\n`,
+          });
+        }
+        await turn.writeFiles(items);
+        await turn.commit("seed 5003 files for AC8");
+
+        const concurrency = 12;
+        for (let offset = 0; offset < totalB; offset += concurrency) {
+          const batch: Promise<void>[] = [];
+          for (let k = offset + 1; k <= Math.min(totalB, offset + concurrency); k++) {
+            const pad = String(k).padStart(4, "0");
+            batch.push(
+              writer.indexFile(`/projects/b/vec-${pad}.md`, {
+                embedding: angleEmbedding(0.005 + k * 0.00004),
+              }),
+            );
+          }
+          await Promise.all(batch);
+        }
+        for (let j = 1; j <= 3; j++) {
+          await writer.indexFile(`/projects/a/q${j}.md`, {
+            embedding: angleEmbedding(0.5 + j * 0.02),
+          });
+        }
+
+        runPsql("ANALYZE fs_files, fs_chunks;");
+
+        const scopedPg = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const pgHits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(pgHits).toHaveLength(3);
+        expect(pgHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+
+        const adapter = createPsqlDbAdapter();
+        const scopedAdp = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const adpHits = await scopedAdp.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adpHits).toHaveLength(3);
+        expect(adpHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      }, 60_000);
     });
   });
 });

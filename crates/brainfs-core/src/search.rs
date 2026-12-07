@@ -2,9 +2,62 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::vfs::{PathViolationContext, normalize_rel_path_allow_root};
 use crate::{BrainFsError, K3_RRF_CONSTANT};
 
 pub const EMBEDDING_DIM: usize = 1536;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchScope {
+    All,
+    Prefixes(Vec<String>),
+}
+
+impl SearchScope {
+    pub fn from_read_roots(roots: Option<&[String]>) -> Self {
+        let Some(list) = roots else {
+            return Self::All;
+        };
+        let mut raw_norm = Vec::with_capacity(list.len());
+        for raw in list {
+            let rel = match normalize_rel_path_allow_root(raw, PathViolationContext::Read) {
+                Ok(norm) => norm,
+                Err(_) => raw.trim_matches('/').to_string(),
+            };
+            if rel.is_empty() || rel == "." {
+                return Self::All;
+            }
+            if !raw_norm.contains(&rel) {
+                raw_norm.push(rel);
+            }
+        }
+        let root_set: std::collections::HashSet<&str> =
+            raw_norm.iter().map(String::as_str).collect();
+        let prefixes = raw_norm
+            .iter()
+            .filter(|r| {
+                !r.bytes()
+                    .enumerate()
+                    .any(|(idx, b)| b == b'/' && root_set.contains(&r[..idx]))
+            })
+            .cloned()
+            .collect();
+        Self::Prefixes(prefixes)
+    }
+
+    pub fn matches_rel_path(&self, rel_path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Prefixes(roots) => roots.iter().any(|root| {
+                !root.is_empty()
+                    && (rel_path == root
+                        || rel_path
+                            .strip_prefix(root.as_str())
+                            .is_some_and(|rest| rest.starts_with('/')))
+            }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,4 +206,48 @@ pub fn rrf_fuse(
     });
     hits.truncate(limit.max(1));
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchScope;
+
+    #[test]
+    fn search_scope_normalizes_roots_and_matches_segments() {
+        assert_eq!(SearchScope::from_read_roots(None), SearchScope::All);
+        assert_eq!(
+            SearchScope::from_read_roots(Some(&[])),
+            SearchScope::Prefixes(vec![])
+        );
+        for root in ["/", "", ".", "./", "/.", "//"] {
+            assert_eq!(
+                SearchScope::from_read_roots(Some(&[root.to_string()])),
+                SearchScope::All,
+                "root '{root}' should map to All"
+            );
+        }
+        assert_eq!(
+            SearchScope::from_read_roots(Some(&[
+                "//projects//a//".to_string(),
+                "/projects/b/../a".to_string(),
+                "/p%_a".to_string(),
+            ])),
+            SearchScope::Prefixes(vec!["projects/a".to_string(), "p%_a".to_string()])
+        );
+
+        let scope = SearchScope::from_read_roots(Some(&["/projects/a".to_string()]));
+        assert!(scope.matches_rel_path("projects/a"));
+        assert!(scope.matches_rel_path("projects/a/x.md"));
+        assert!(!scope.matches_rel_path("projects/ab/y.md"));
+
+        assert_eq!(
+            SearchScope::from_read_roots(Some(&[
+                "/projects/a/x.md".to_string(),
+                "/projects".to_string(),
+                "/projects/a".to_string(),
+                "/projects-2".to_string(),
+            ])),
+            SearchScope::Prefixes(vec!["projects".to_string(), "projects-2".to_string()])
+        );
+    }
 }

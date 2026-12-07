@@ -18,8 +18,8 @@ use crate::claims::{
 };
 use crate::history::{CommitChange, CommitEvent, CommitSummary, FileRevision};
 use crate::search::{
-    ChunkInput, SearchHit, cosine_similarity, format_pgvector_literal, normalize_embedding_1536,
-    rrf_fuse,
+    ChunkInput, SearchHit, SearchScope, cosine_similarity, format_pgvector_literal,
+    normalize_embedding_1536, rrf_fuse,
 };
 use crate::vfs::{MODE_FILE_DEFAULT, sha256_hex};
 use crate::{BrainFsError, K1_INLINE_BLOB_THRESHOLD};
@@ -410,6 +410,7 @@ pub trait BrainFsStore: Send + Sync {
         query: &str,
         embedding: Option<&[f32]>,
         limit: usize,
+        scope: &SearchScope,
     ) -> Result<Vec<SearchHit>, BrainFsError>;
 
     async fn stage_blobs_batch(
@@ -2874,6 +2875,7 @@ impl BrainFsStore for PostgresStore {
         query: &str,
         embedding: Option<&[f32]>,
         limit: usize,
+        scope: &SearchScope,
     ) -> Result<Vec<SearchHit>, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
@@ -2887,48 +2889,115 @@ impl BrainFsStore for PostgresStore {
             (true, Some(raw_emb)) => {
                 let norm = normalize_embedding_1536(raw_emb)?;
                 let lit = format_pgvector_literal(&norm);
-                let stmt = client
-                    .prepare_cached(
-                        "SELECT src, path, chunk_index, sha256, content FROM (
-                           (
-                             SELECT 1::int4 AS src,
-                                    row_number() OVER (ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC) AS ord,
-                                    c.path, c.chunk_index, c.sha256, c.content
-                             FROM fs_chunks c
-                             INNER JOIN fs_files f
-                               ON f.workspace_id = c.workspace_id
-                              AND f.path = c.path
-                              AND f.sha256 = c.sha256
-                             WHERE c.workspace_id = $1
-                               AND c.tsv @@ websearch_to_tsquery('english', $2)
-                             ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
-                             LIMIT $4
-                           )
-                           UNION ALL
-                           (
-                             SELECT 2::int4 AS src,
-                                    row_number() OVER (ORDER BY c.embedding <=> $3::text::vector ASC, c.path ASC, c.chunk_index ASC) AS ord,
-                                    c.path, c.chunk_index, c.sha256, c.content
-                             FROM fs_chunks c
-                             INNER JOIN fs_files f
-                               ON f.workspace_id = c.workspace_id
-                              AND f.path = c.path
-                              AND f.sha256 = c.sha256
-                             WHERE c.workspace_id = $1
-                               AND c.embedding IS NOT NULL
-                             ORDER BY c.embedding <=> $3::text::vector ASC, c.path ASC, c.chunk_index ASC
-                             LIMIT $4
-                           )
-                         ) combined
-                         ORDER BY src ASC, ord ASC",
-                    )
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("prepare hybrid search failed: {e}")))?;
-
-                let rows = client
-                    .query(&stmt, &[&workspace_id, &query, &lit, &candidate_cap])
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("hybrid search failed: {e}")))?;
+                let rows = match scope {
+                    SearchScope::All => {
+                        let stmt = client
+                            .prepare_cached(
+                                "SELECT src, path, chunk_index, sha256, content FROM (
+                                   (
+                                     SELECT 1::int4 AS src,
+                                            row_number() OVER (ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM fs_chunks c
+                                     INNER JOIN fs_files f
+                                       ON f.workspace_id = c.workspace_id
+                                      AND f.path = c.path
+                                      AND f.sha256 = c.sha256
+                                     WHERE c.workspace_id = $1
+                                       AND c.tsv @@ websearch_to_tsquery('english', $2)
+                                     ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                   UNION ALL
+                                   (
+                                     SELECT 2::int4 AS src,
+                                            row_number() OVER (ORDER BY c.embedding <=> $3::text::vector ASC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM fs_chunks c
+                                     INNER JOIN fs_files f
+                                       ON f.workspace_id = c.workspace_id
+                                      AND f.path = c.path
+                                      AND f.sha256 = c.sha256
+                                     WHERE c.workspace_id = $1
+                                       AND c.embedding IS NOT NULL
+                                     ORDER BY c.embedding <=> $3::text::vector ASC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                 ) combined
+                                 ORDER BY src ASC, ord ASC",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("prepare hybrid search failed: {e}"))
+                            })?;
+                        client
+                            .query(&stmt, &[&workspace_id, &query, &lit, &candidate_cap])
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("hybrid search failed: {e}"))
+                            })?
+                    }
+                    SearchScope::Prefixes(roots) => {
+                        let stmt = client
+                            .prepare_cached(
+                                "WITH scoped_files AS (
+                                   SELECT f.path, f.sha256
+                                   FROM unnest($5::text[]) AS r(root)
+                                   INNER JOIN fs_files f
+                                     ON f.workspace_id = $1
+                                    AND (
+                                      f.path = r.root
+                                      OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                                    )
+                                 )
+                                 SELECT src, path, chunk_index, sha256, content FROM (
+                                   (
+                                     SELECT 1::int4 AS src,
+                                            row_number() OVER (ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM scoped_files sf
+                                     INNER JOIN fs_chunks c
+                                       ON c.workspace_id = $1
+                                      AND c.path = sf.path
+                                      AND c.sha256 = sf.sha256
+                                     WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                                     ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                   UNION ALL
+                                   (
+                                     SELECT 2::int4 AS src,
+                                            row_number() OVER (ORDER BY (c.embedding <=> $3::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM scoped_files sf
+                                     INNER JOIN fs_chunks c
+                                       ON c.workspace_id = $1
+                                      AND c.path = sf.path
+                                      AND c.sha256 = sf.sha256
+                                     WHERE c.embedding IS NOT NULL
+                                     ORDER BY (c.embedding <=> $3::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                 ) combined
+                                 ORDER BY src ASC, ord ASC",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!(
+                                    "prepare scoped hybrid search failed: {e}"
+                                ))
+                            })?;
+                        client
+                            .query(
+                                &stmt,
+                                &[&workspace_id, &query, &lit, &candidate_cap, &roots],
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("scoped hybrid search failed: {e}"))
+                            })?
+                    }
+                };
 
                 let mut fts_candidates = Vec::new();
                 let mut vec_candidates = Vec::new();
@@ -2944,25 +3013,63 @@ impl BrainFsStore for PostgresStore {
                 Ok(rrf_fuse(fts_candidates, vec_candidates, limit))
             }
             (true, None) => {
-                let stmt = client
-                    .prepare_cached(
-                        "SELECT c.path, c.chunk_index, c.sha256, c.content
-                         FROM fs_chunks c
-                         INNER JOIN fs_files f
-                           ON f.workspace_id = c.workspace_id
-                          AND f.path = c.path
-                          AND f.sha256 = c.sha256
-                         WHERE c.workspace_id = $1
-                           AND c.tsv @@ websearch_to_tsquery('english', $2)
-                         ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
-                         LIMIT $3",
-                    )
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("prepare fts search failed: {e}")))?;
-                let rows = client
-                    .query(&stmt, &[&workspace_id, &query, &candidate_cap])
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("fts search failed: {e}")))?;
+                let rows = match scope {
+                    SearchScope::All => {
+                        let stmt = client
+                            .prepare_cached(
+                                "SELECT c.path, c.chunk_index, c.sha256, c.content
+                                 FROM fs_chunks c
+                                 INNER JOIN fs_files f
+                                   ON f.workspace_id = c.workspace_id
+                                  AND f.path = c.path
+                                  AND f.sha256 = c.sha256
+                                 WHERE c.workspace_id = $1
+                                   AND c.tsv @@ websearch_to_tsquery('english', $2)
+                                 ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                                 LIMIT $3",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("prepare fts search failed: {e}"))
+                            })?;
+                        client
+                            .query(&stmt, &[&workspace_id, &query, &candidate_cap])
+                            .await
+                            .map_err(|e| BrainFsError::Storage(format!("fts search failed: {e}")))?
+                    }
+                    SearchScope::Prefixes(roots) => {
+                        let stmt = client
+                            .prepare_cached(
+                                "SELECT c.path, c.chunk_index, c.sha256, c.content
+                                 FROM unnest($4::text[]) AS r(root)
+                                 INNER JOIN fs_files f
+                                   ON f.workspace_id = $1
+                                  AND (
+                                    f.path = r.root
+                                    OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                                  )
+                                 INNER JOIN fs_chunks c
+                                   ON c.workspace_id = f.workspace_id
+                                  AND c.path = f.path
+                                  AND c.sha256 = f.sha256
+                                 WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                                 ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                                 LIMIT $3",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!(
+                                    "prepare scoped fts search failed: {e}"
+                                ))
+                            })?;
+                        client
+                            .query(&stmt, &[&workspace_id, &query, &candidate_cap, &roots])
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("scoped fts search failed: {e}"))
+                            })?
+                    }
+                };
                 let fts_candidates = rows
                     .into_iter()
                     .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
@@ -2972,24 +3079,65 @@ impl BrainFsStore for PostgresStore {
             (false, Some(raw_emb)) => {
                 let norm = normalize_embedding_1536(raw_emb)?;
                 let lit = format_pgvector_literal(&norm);
-                let stmt = client
-                    .prepare_cached(
-                        "SELECT c.path, c.chunk_index, c.sha256, c.content
-                         FROM fs_chunks c
-                         INNER JOIN fs_files f
-                           ON f.workspace_id = c.workspace_id
-                          AND f.path = c.path
-                          AND f.sha256 = c.sha256
-                         WHERE c.workspace_id = $1 AND c.embedding IS NOT NULL
-                         ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
-                         LIMIT $3",
-                    )
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("prepare vector search failed: {e}")))?;
-                let rows = client
-                    .query(&stmt, &[&workspace_id, &lit, &candidate_cap])
-                    .await
-                    .map_err(|e| BrainFsError::Storage(format!("vector search failed: {e}")))?;
+                let rows = match scope {
+                    SearchScope::All => {
+                        let stmt = client
+                            .prepare_cached(
+                                "SELECT c.path, c.chunk_index, c.sha256, c.content
+                                 FROM fs_chunks c
+                                 INNER JOIN fs_files f
+                                   ON f.workspace_id = c.workspace_id
+                                  AND f.path = c.path
+                                  AND f.sha256 = c.sha256
+                                 WHERE c.workspace_id = $1
+                                   AND c.embedding IS NOT NULL
+                                 ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
+                                 LIMIT $3",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("prepare vector search failed: {e}"))
+                            })?;
+                        client
+                            .query(&stmt, &[&workspace_id, &lit, &candidate_cap])
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("vector search failed: {e}"))
+                            })?
+                    }
+                    SearchScope::Prefixes(roots) => {
+                        let stmt = client
+                            .prepare_cached(
+                                "SELECT c.path, c.chunk_index, c.sha256, c.content
+                                 FROM unnest($4::text[]) AS r(root)
+                                 INNER JOIN fs_files f
+                                   ON f.workspace_id = $1
+                                  AND (
+                                    f.path = r.root
+                                    OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                                  )
+                                 INNER JOIN fs_chunks c
+                                   ON c.workspace_id = f.workspace_id
+                                  AND c.path = f.path
+                                  AND c.sha256 = f.sha256
+                                 WHERE c.embedding IS NOT NULL
+                                 ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+                                 LIMIT $3",
+                            )
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!(
+                                    "prepare scoped vector search failed: {e}"
+                                ))
+                            })?;
+                        client
+                            .query(&stmt, &[&workspace_id, &lit, &candidate_cap, &roots])
+                            .await
+                            .map_err(|e| {
+                                BrainFsError::Storage(format!("scoped vector search failed: {e}"))
+                            })?
+                    }
+                };
                 let vec_candidates = rows
                     .into_iter()
                     .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
@@ -4432,6 +4580,7 @@ impl BrainFsStore for MemoryStore {
         query: &str,
         embedding: Option<&[f32]>,
         limit: usize,
+        scope: &SearchScope,
     ) -> Result<Vec<SearchHit>, BrainFsError> {
         let st = self.state.lock().await;
         let terms: Vec<String> = query
@@ -4442,7 +4591,7 @@ impl BrainFsStore for MemoryStore {
 
         let mut fts_scored: Vec<(usize, String, i32, String, String)> = Vec::new();
         for ((ws, path, idx), ch) in &st.chunks {
-            if ws != workspace_id {
+            if ws != workspace_id || !scope.matches_rel_path(path) {
                 continue;
             }
             let lower = ch.content.to_ascii_lowercase();
@@ -4467,7 +4616,7 @@ impl BrainFsStore for MemoryStore {
             let qvec = normalize_embedding_1536(raw)?;
             let mut vec_scored: Vec<(f64, String, i32, String, String)> = Vec::new();
             for ((ws, path, idx), ch) in &st.chunks {
-                if ws != workspace_id {
+                if ws != workspace_id || !scope.matches_rel_path(path) {
                     continue;
                 }
                 if let Some(emb) = &ch.embedding {

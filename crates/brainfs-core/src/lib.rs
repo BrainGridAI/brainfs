@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::claims::PathClaim;
 use crate::history::{FileRevision, HistoryVirtualQuery, parse_history_virtual_path};
 use crate::projection::{ProjectionInvokeOutcome, ProjectionProvider, ProjectionRegistry};
-use crate::search::{ChunkInput, SearchHit, chunk_text_default};
+use crate::search::{ChunkInput, SearchHit, SearchScope, chunk_text_default};
 use crate::store::{
     BlobInfo, BrainFsStore, CommitTurnOutcome, FileEntry, GcResult, MemoryObjectStore, MemoryStore,
     ObjectStoreBackend, PostgresStore, WorkspaceStat,
@@ -613,9 +613,17 @@ impl BrainFsHandle {
         embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, BrainFsError> {
+        let raw_roots = self
+            .policy()
+            .is_read_restricted()
+            .then(|| self.policy().read_roots());
+        let scope = SearchScope::from_read_roots(raw_roots);
+        if matches!(&scope, SearchScope::Prefixes(roots) if roots.is_empty()) {
+            return Ok(Vec::new());
+        }
         let hits = self
             .store()
-            .search_hybrid(self.workspace_id(), query, embedding, limit)
+            .search_hybrid(self.workspace_id(), query, embedding, limit, &scope)
             .await?;
         Ok(hits
             .into_iter()
@@ -682,5 +690,399 @@ mod tests {
 
         let db_files = fs.list_files(None).await.expect("list");
         assert!(db_files.is_empty());
+    }
+
+    fn write_kit_test_report(file_name: &str, test_name: &str) {
+        if let Ok(dir) = std::env::var("KIT_TEST_REPORT_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let _ = std::fs::create_dir_all(trimmed);
+                let payload = serde_json::json!({
+                    "tests": [
+                        {
+                            "name": test_name,
+                            "passed": true,
+                        }
+                    ]
+                });
+                let path = std::path::Path::new(trimmed).join(file_name);
+                let _ = std::fs::write(path, payload.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac2_memory_store_fills_limit_from_readable_files() {
+        let ws = format!("kernos-{}", Uuid::new_v4());
+        let store = Arc::new(MemoryStore::new());
+        let writer = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build writer");
+
+        let turn = writer.begin_turn("s1", "seed-ac2");
+        for i in 1..=50 {
+            let path = format!("/projects/b/inv-{i:02}.md");
+            turn.write_file(
+                &path,
+                format!("invoice record b-{i:02}\n").into_bytes(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write b");
+        }
+        for i in 1..=3 {
+            let path = format!("/projects/z/q{i}.md");
+            turn.write_file(
+                &path,
+                format!("invoice record z-{i:02}\n").into_bytes(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write z");
+        }
+        turn.commit("seed ac2").await.expect("commit ac2");
+
+        for i in 1..=50 {
+            writer
+                .index_file(&format!("/projects/b/inv-{i:02}.md"), None)
+                .await
+                .expect("index b");
+        }
+        for i in 1..=3 {
+            writer
+                .index_file(&format!("/projects/z/q{i}.md"), None)
+                .await
+                .expect("index z");
+        }
+
+        let scoped = BrainFsHandle::builder(&ws)
+            .store(store)
+            .read_roots(vec!["/projects/z".to_string()])
+            .build()
+            .await
+            .expect("build scoped");
+
+        let hits = scoped.search("invoice", None, 10).await.expect("search");
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.path.starts_with("projects/z/")));
+        assert_eq!(hits[0].fts_rank, Some(1));
+        assert_eq!(hits[1].fts_rank, Some(2));
+        assert_eq!(hits[2].fts_rank, Some(3));
+
+        write_kit_test_report(
+            "bfs-8-ac2.json",
+            "BFS-8 AC2: The memory store fills the limit from readable files",
+        );
+    }
+
+    struct ScopeIgnoringStore {
+        inner: Arc<MemoryStore>,
+        search_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BrainFsStore for ScopeIgnoringStore {
+        async fn migrate(&self, with_search: bool) -> Result<(), BrainFsError> {
+            self.inner.migrate(with_search).await
+        }
+
+        async fn ensure_workspace(
+            &self,
+            workspace_id: &str,
+            max_bytes: u64,
+        ) -> Result<WorkspaceStat, BrainFsError> {
+            self.inner.ensure_workspace(workspace_id, max_bytes).await
+        }
+
+        async fn get_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> Result<Option<WorkspaceStat>, BrainFsError> {
+            self.inner.get_workspace(workspace_id).await
+        }
+
+        async fn stage_blob(
+            &self,
+            workspace_id: &str,
+            bytes: &[u8],
+            object_store: Option<&dyn ObjectStoreBackend>,
+        ) -> Result<BlobInfo, BrainFsError> {
+            self.inner
+                .stage_blob(workspace_id, bytes, object_store)
+                .await
+        }
+
+        async fn inspect_blob(
+            &self,
+            workspace_id: &str,
+            sha256: &str,
+        ) -> Result<Option<BlobInfo>, BrainFsError> {
+            self.inner.inspect_blob(workspace_id, sha256).await
+        }
+
+        async fn max_checkpoint_seq(
+            &self,
+            workspace_id: &str,
+            session_id: &str,
+            turn_id: &str,
+        ) -> Result<i32, BrainFsError> {
+            self.inner
+                .max_checkpoint_seq(workspace_id, session_id, turn_id)
+                .await
+        }
+
+        async fn read_blob_authorized(
+            &self,
+            workspace_id: &str,
+            sha256: &str,
+            range: Option<(u64, u64)>,
+            object_store: Option<&dyn ObjectStoreBackend>,
+        ) -> Result<Vec<u8>, BrainFsError> {
+            self.inner
+                .read_blob_authorized(workspace_id, sha256, range, object_store)
+                .await
+        }
+
+        async fn get_file(
+            &self,
+            workspace_id: &str,
+            rel_path: &str,
+        ) -> Result<Option<FileEntry>, BrainFsError> {
+            self.inner.get_file(workspace_id, rel_path).await
+        }
+
+        async fn list_files(
+            &self,
+            workspace_id: &str,
+            rel_prefix: Option<&str>,
+        ) -> Result<Vec<FileEntry>, BrainFsError> {
+            self.inner.list_files(workspace_id, rel_prefix).await
+        }
+
+        async fn commit_turn(
+            &self,
+            input: crate::store::CommitTurnInput,
+        ) -> Result<CommitTurnOutcome, BrainFsError> {
+            self.inner.commit_turn(input).await
+        }
+
+        async fn gc_blobs(
+            &self,
+            workspace_id: &str,
+            retain_commits: usize,
+            object_store: Option<&dyn ObjectStoreBackend>,
+        ) -> Result<GcResult, BrainFsError> {
+            self.inner
+                .gc_blobs(workspace_id, retain_commits, object_store)
+                .await
+        }
+
+        async fn acquire_claims(
+            &self,
+            workspace_id: &str,
+            session_id: &str,
+            patterns: &[String],
+            ttl_secs: u64,
+        ) -> Result<Vec<PathClaim>, BrainFsError> {
+            self.inner
+                .acquire_claims(workspace_id, session_id, patterns, ttl_secs)
+                .await
+        }
+
+        async fn release_claim(
+            &self,
+            workspace_id: &str,
+            claim_id: Uuid,
+            session_id: Option<&str>,
+        ) -> Result<bool, BrainFsError> {
+            self.inner
+                .release_claim(workspace_id, claim_id, session_id)
+                .await
+        }
+
+        async fn list_active_claims(
+            &self,
+            workspace_id: &str,
+        ) -> Result<Vec<PathClaim>, BrainFsError> {
+            self.inner.list_active_claims(workspace_id).await
+        }
+
+        async fn list_commits(
+            &self,
+            workspace_id: &str,
+            limit: usize,
+        ) -> Result<Vec<crate::history::CommitSummary>, BrainFsError> {
+            self.inner.list_commits(workspace_id, limit).await
+        }
+
+        async fn file_history(
+            &self,
+            workspace_id: &str,
+            rel_path: &str,
+            limit: usize,
+        ) -> Result<Vec<FileRevision>, BrainFsError> {
+            self.inner.file_history(workspace_id, rel_path, limit).await
+        }
+
+        async fn commit_changes(
+            &self,
+            workspace_id: &str,
+            commit_id: i64,
+        ) -> Result<Vec<crate::history::CommitChange>, BrainFsError> {
+            self.inner.commit_changes(workspace_id, commit_id).await
+        }
+
+        async fn commits_since(
+            &self,
+            workspace_id: &str,
+            since_commit_id: i64,
+            limit: usize,
+        ) -> Result<Vec<crate::history::CommitEvent>, BrainFsError> {
+            self.inner
+                .commits_since(workspace_id, since_commit_id, limit)
+                .await
+        }
+
+        async fn upsert_gateway_session(
+            &self,
+            workspace_id: &str,
+            session_id: &str,
+            max_expires_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<crate::store::GatewaySessionRecord, BrainFsError> {
+            self.inner
+                .upsert_gateway_session(workspace_id, session_id, max_expires_at)
+                .await
+        }
+
+        async fn get_gateway_session(
+            &self,
+            workspace_id: &str,
+            session_id: &str,
+        ) -> Result<Option<crate::store::GatewaySessionRecord>, BrainFsError> {
+            self.inner
+                .get_gateway_session(workspace_id, session_id)
+                .await
+        }
+
+        async fn revoke_gateway_session(
+            &self,
+            workspace_id: &str,
+            session_id: &str,
+        ) -> Result<bool, BrainFsError> {
+            self.inner
+                .revoke_gateway_session(workspace_id, session_id)
+                .await
+        }
+
+        async fn index_file_chunks(
+            &self,
+            workspace_id: &str,
+            rel_path: &str,
+            sha256: &str,
+            chunks: &[ChunkInput],
+        ) -> Result<(), BrainFsError> {
+            self.inner
+                .index_file_chunks(workspace_id, rel_path, sha256, chunks)
+                .await
+        }
+
+        async fn search_hybrid(
+            &self,
+            workspace_id: &str,
+            query: &str,
+            embedding: Option<&[f32]>,
+            limit: usize,
+            _ignored_scope: &SearchScope,
+        ) -> Result<Vec<SearchHit>, BrainFsError> {
+            self.search_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .search_hybrid(workspace_id, query, embedding, limit, &SearchScope::All)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac7_store_ignoring_scope_still_leaks_nothing() {
+        let ws = format!("kernos-{}", Uuid::new_v4());
+        let mem = Arc::new(MemoryStore::new());
+        let wrapper = Arc::new(ScopeIgnoringStore {
+            inner: mem,
+            search_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let writer = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .build()
+            .await
+            .expect("build writer");
+
+        let turn = writer.begin_turn("s1", "seed-ac7");
+        turn.write_file(
+            "/projects/a/allowed.md",
+            b"invoice allowed\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write a");
+        turn.write_file(
+            "/projects/b/secret.md",
+            b"invoice invoice secret\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write b");
+        turn.commit("seed ac7").await.expect("commit ac7");
+
+        writer
+            .index_file("/projects/a/allowed.md", None)
+            .await
+            .expect("index a");
+        writer
+            .index_file("/projects/b/secret.md", None)
+            .await
+            .expect("index b");
+
+        let scoped = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("build scoped");
+
+        let hits = scoped.search("invoice", None, 10).await.expect("search");
+        assert_eq!(hits.len(), 1);
+        assert!(hits.iter().all(|h| h.path.starts_with("projects/a/")));
+        assert_eq!(
+            wrapper
+                .search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let empty_scoped = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .read_roots(vec![])
+            .build()
+            .await
+            .expect("build empty scoped");
+        let empty_hits = empty_scoped
+            .search("invoice", None, 10)
+            .await
+            .expect("empty search");
+        assert!(empty_hits.is_empty());
+        assert_eq!(
+            wrapper
+                .search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "empty readRoots must short-circuit with zero store calls"
+        );
+
+        write_kit_test_report(
+            "bfs-8-ac7.json",
+            "BFS-8 AC7: A store that ignores the scope still leaks nothing",
+        );
     }
 }
