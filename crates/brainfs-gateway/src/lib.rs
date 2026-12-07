@@ -1847,15 +1847,13 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
                 }
             }),
         ),
-        BrainFsError::BlobNotFound { sha256s } => json_response(
+        // Only the pin methods return BlobNotFound, and the gateway has no pin route (BFS-15
+        // R10). Should it ever surface here, it keeps the gateway's existing not_found body, so
+        // the gateway gains no new error shape.
+        BrainFsError::BlobNotFound { .. } => error_response(
             StatusCode::NOT_FOUND,
-            &json!({
-                "error": {
-                    "code": "blob_not_found",
-                    "sha256s": sha256s,
-                    "message": err.to_string(),
-                }
-            }),
+            "not_found",
+            &err.to_string(),
         ),
         BrainFsError::InvalidArgument(_) => error_response(
             StatusCode::BAD_REQUEST,
@@ -1867,5 +1865,24 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
             "storage_error",
             &err.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod error_body_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blob_not_found_keeps_the_gateway_not_found_body() {
+        let res = brainfs_error_response(BrainFsError::BlobNotFound {
+            sha256s: vec!["a".repeat(64)],
+        });
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"]["code"], "not_found");
+        assert!(body["error"].get("sha256s").is_none());
     }
 }
