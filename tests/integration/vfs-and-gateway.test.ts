@@ -2981,6 +2981,8 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
               ).map((h) => h.path),
             ).toEqual(["projects/a/x.md"]);
             expect(bndAdapter.log).toHaveLength(2);
+            expect(bndAdapter.log[0]?.rows.map((r) => String(r.path))).toEqual(["projects/a/x.md"]);
+            expect(bndAdapter.log[1]?.rows.map((r) => String(r.path))).toEqual(["projects/a/x.md"]);
             const sampleScopedFtsSql = bndAdapter.log[0]?.sql ?? "";
             const sampleScopedVecSql = bndAdapter.log[1]?.sql ?? "";
             const sampleVecLit = String(bndAdapter.log[1]?.params[1] ?? "");
@@ -3208,11 +3210,14 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
         runPsql("ANALYZE fs_files, fs_chunks;");
 
+        const scopedPgApp = `ac8_${ws.replace(/[^a-zA-Z0-9]/g, "").slice(-16)}`;
+        const scopedPgUrl = `${databaseUrl}${databaseUrl.includes("?") ? "&" : "?"}application_name=${scopedPgApp}`;
         const capturePostgresStoreSql = (needle: string): string =>
           runPsql(
             `SELECT regexp_replace(query, '[\\r\\n]+', ' ', 'g')
                FROM pg_stat_activity
                WHERE datname = current_database()
+                 AND application_name = '${scopedPgApp}'
                  AND pid <> pg_backend_pid()
                  AND query LIKE '%${needle}%'
                ORDER BY state_change DESC NULLS LAST
@@ -3309,7 +3314,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
         const scopedPg = await BrainFs.open({
           workspaceId: ws,
-          databaseUrl,
+          databaseUrl: scopedPgUrl,
           withSearch: true,
           readRoots: ["/projects/a"],
         });
@@ -3322,6 +3327,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
         const pgVecRawSql = capturePostgresStoreSql("unnest($4::text[])");
         expect(pgVecRawSql).toContain("unnest($4::text[])");
+        expect(pgVecRawSql.length).toBeLessThan(1024);
         const pgVecBoundSql = pgVecRawSql
           .replace(/\$4::text\[\]/g, "ARRAY['projects/a']::text[]")
           .replace(/\$(\d+)/g, (_, n: string) =>
@@ -3337,8 +3343,9 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
         expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
         expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
-        const pgHybridRawSql = capturePostgresStoreSql("WITH scoped_files AS");
-        expect(pgHybridRawSql).toContain("WITH scoped_files AS");
+        const pgHybridRawSql = capturePostgresStoreSql("WITH sf(p,s) AS");
+        expect(pgHybridRawSql).toContain("WITH sf(p,s) AS");
+        expect(pgHybridRawSql.length).toBeLessThan(1024);
         const pgHybridBoundSql = pgHybridRawSql
           .replace(/\$5::text\[\]/g, "ARRAY['projects/a']::text[]")
           .replace(/\$(\d+)/g, (_, n: string) =>

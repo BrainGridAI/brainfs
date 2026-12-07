@@ -159,16 +159,17 @@ assert.deepEqual(
   [{ path: "projects/a/q3.md", ftsRank: 1, vectorRank: 1 }],
 );
 
-for (const badPath of ["/projects/a/audit-link.md", "/projects/a/missing.md"]) {
-  try {
-    await scoped.indexFile(badPath);
-  } catch (err) {
-    if (err instanceof BrainFsSdkError) {
-      // err.code === "outside_read_roots" for audit-link.md, "not_found" for missing.md
-      assert.ok(err.code === "outside_read_roots" || err.code === "not_found");
-    }
-  }
-}
+// Indexing a symlink whose target lies outside readRoots rejects with "outside_read_roots".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/audit-link.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "outside_read_roots",
+);
+
+// Indexing a path that does not exist rejects with "not_found".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/missing.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "not_found",
+);
 
 const fullWorkspace = await BrainFs.open({
   workspaceId: "kernos",

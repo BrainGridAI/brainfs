@@ -4,7 +4,7 @@
 
 ### Fix
 
-- **Scoped search returns your full result count.** Search on a handle opened with `readRoots` now returns up to `limit` matches from the files that handle can read, and ranks count only those files. A file reached through a symlink is found under its real path, and only by handles that can read it. If you implement `BrainFsStore` in Rust, `search_hybrid` now takes a `scope` argument.
+- **Scoped search returns your full result count.** Search on a handle opened with `readRoots` now returns up to `limit` matches from the files that handle can read, and ranks count only those files across full-text, vector, and hybrid modes. Passing `readRoots: []` returns no hits without querying the database. Indexing a symlink stores chunks under its resolved target path when every hop is readable, and search ignores chunks recorded under symlink paths; re-index existing symlinks so their chunks move to the target path.
 
 ## 0.1.0 (2026-12-06)
 
