@@ -3143,6 +3143,100 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(adpHits).toHaveLength(3);
         expect(adpHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
       }, 60_000);
+
+      async function createSymlinkWorkspace(seedKind: "index_via_link" | "raw_link_chunk") {
+        const ws = `kernos-${randomUUID()}`;
+        const writer = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+        });
+        const turn = writer.beginTurn({ sessionId: "seed", turnId: `seed-${seedKind}` });
+        await turn.writeFile("/secret/plan.md", "invoice\n");
+        await turn.writeFile("/projects/a/link.md", "", {
+          symlinkTarget: "../../secret/plan.md",
+        });
+        await turn.commit("seed secret target and symlink");
+
+        if (seedKind === "index_via_link") {
+          await writer.indexFile("/projects/a/link.md", {
+            embedding: angleEmbedding(0.25),
+          });
+        } else {
+          const linkStat = await writer.statFile("/projects/a/link.md");
+          if (!linkStat) {
+            throw new Error("expected statFile('/projects/a/link.md') to exist");
+          }
+          const vecLit = `[${angleEmbedding(0.25).join(",")}]`;
+          runPsql(
+            `INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding)
+             VALUES ('${ws}', 'projects/a/link.md', 0, '${linkStat.sha256}', 'invoice', '${vecLit}'::vector);`,
+          );
+        }
+        return ws;
+      }
+
+      async function assertSymlinkSearchPaths(
+        ws: string,
+        readRoots: string[] | undefined,
+        expectedPaths: string[],
+      ) {
+        const pgFs = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+          ...(readRoots !== undefined ? { readRoots } : {}),
+        });
+        const adapter = createPsqlDbAdapter();
+        const adpFs = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          ...(readRoots !== undefined ? { readRoots } : {}),
+        });
+
+        for (const handle of [pgFs, adpFs]) {
+          const ftsHits = await handle.search("invoice", { limit: 10 });
+          expect(ftsHits.map((h) => h.path)).toEqual(expectedPaths);
+
+          const hybridHits = await handle.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(hybridHits.map((h) => h.path)).toEqual(expectedPaths);
+
+          const vecHits = await handle.search("", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(vecHits.map((h) => h.path)).toEqual(expectedPaths);
+        }
+      }
+
+      it("BFS-8 AC9.1: A symlink inside a root does not expose a file outside it (indexed link, roots /projects/a)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, ["/projects/a"], []);
+      });
+
+      it("BFS-8 AC9.2: A symlink inside a root does not expose a file outside it (indexed link, roots /secret)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, ["/secret"], ["secret/plan.md"]);
+      });
+
+      it("BFS-8 AC9.3: A symlink inside a root does not expose a file outside it (indexed link, roots none)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, undefined, ["secret/plan.md"]);
+      });
+
+      it("BFS-8 AC9.4: A symlink inside a root does not expose a file outside it (baseline link chunk in fs_chunks, roots /projects/a)", async () => {
+        const ws = await createSymlinkWorkspace("raw_link_chunk");
+        await assertSymlinkSearchPaths(ws, ["/projects/a"], []);
+      });
+
+      it("BFS-8 AC9.5: A symlink inside a root does not expose a file outside it (baseline link chunk in fs_chunks, roots none)", async () => {
+        const ws = await createSymlinkWorkspace("raw_link_chunk");
+        await assertSymlinkSearchPaths(ws, undefined, []);
+      });
     });
   });
 });

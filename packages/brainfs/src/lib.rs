@@ -1510,6 +1510,7 @@ impl BrainFsStore for JsDbAdapterStore {
                            ON f.workspace_id = c.workspace_id
                           AND f.path = c.path
                           AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
                          WHERE c.workspace_id = $1
                            AND c.tsv @@ websearch_to_tsquery('english', $2)
                          ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
@@ -1530,6 +1531,7 @@ impl BrainFsStore for JsDbAdapterStore {
                          FROM jsonb_array_elements_text($4::jsonb) AS r(root)
                          INNER JOIN fs_files f
                            ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
                           AND (
                             f.path = r.root
                             OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
@@ -1575,6 +1577,7 @@ impl BrainFsStore for JsDbAdapterStore {
                            ON f.workspace_id = c.workspace_id
                           AND f.path = c.path
                           AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
                          WHERE c.workspace_id = $1
                            AND c.embedding IS NOT NULL
                          ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
@@ -1595,6 +1598,7 @@ impl BrainFsStore for JsDbAdapterStore {
                          FROM jsonb_array_elements_text($4::jsonb) AS r(root)
                          INNER JOIN fs_files f
                            ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
                           AND (
                             f.path = r.root
                             OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))

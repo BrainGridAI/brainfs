@@ -349,7 +349,7 @@ impl BrainFsHandle {
                 .await?
                 .ok_or(BrainFsError::NotFound { path: abs });
         }
-        self.read_rel_follow_symlinks(&rel, 0).await
+        self.read_rel_follow_symlinks(&rel, 0).await.map(|(_, b)| b)
     }
 
     /// Batch-read multiple files in a single SQL round trip (`UNNEST` join against `fs_files` +
@@ -394,7 +394,7 @@ impl BrainFsHandle {
                     return Err(BrainFsError::NotFound { path: rel });
                 };
                 if entry.symlink_target.is_some() {
-                    results[idx] = Some(self.read_rel_follow_symlinks(&rel, 0).await?);
+                    results[idx] = Some(self.read_rel_follow_symlinks(&rel, 0).await?.1);
                 } else {
                     let bytes = bytes_opt
                         .clone()
@@ -414,7 +414,7 @@ impl BrainFsHandle {
         &self,
         rel_path: &str,
         depth: usize,
-    ) -> Result<Vec<u8>, BrainFsError> {
+    ) -> Result<(FileEntry, Vec<u8>), BrainFsError> {
         if depth > 16 {
             return Err(BrainFsError::InvalidArgument(format!(
                 "symlink recursion depth exceeded at '{rel_path}'"
@@ -437,9 +437,10 @@ impl BrainFsHandle {
             let resolved = resolve_symlink_rel(rel_path, target, PathViolationContext::Read)?;
             return Box::pin(self.read_rel_follow_symlinks(&resolved, depth + 1)).await;
         }
-        bytes_opt.ok_or_else(|| BrainFsError::NotFound {
+        let bytes = bytes_opt.ok_or_else(|| BrainFsError::NotFound {
             path: rel_path.to_string(),
-        })
+        })?;
+        Ok((entry, bytes))
     }
 
     pub async fn write_projection_or_turn(
@@ -580,17 +581,7 @@ impl BrainFsHandle {
         embedding: Option<Vec<f32>>,
     ) -> Result<(), BrainFsError> {
         let rel = self.policy().check_read(raw_path)?;
-        let Some((entry, bytes_opt)) = self
-            .store()
-            .read_file_fast(self.workspace_id(), &rel, self.object_store())
-            .await?
-        else {
-            return Err(BrainFsError::NotFound { path: rel });
-        };
-        let bytes = match bytes_opt {
-            Some(b) => b,
-            None => self.read_rel_follow_symlinks(&rel, 0).await?,
-        };
+        let (target_entry, bytes) = self.read_rel_follow_symlinks(&rel, 0).await?;
         let text = String::from_utf8_lossy(&bytes);
         let pieces = chunk_text_default(&text, 2_048);
         let chunks: Vec<ChunkInput> = pieces
@@ -603,7 +594,12 @@ impl BrainFsHandle {
             })
             .collect();
         self.store()
-            .index_file_chunks(self.workspace_id(), &rel, &entry.sha256, &chunks)
+            .index_file_chunks(
+                self.workspace_id(),
+                &target_entry.path,
+                &target_entry.sha256,
+                &chunks,
+            )
             .await
     }
 
@@ -1083,6 +1079,151 @@ mod tests {
         write_kit_test_report(
             "bfs-8-ac7.json",
             "BFS-8 AC7: A store that ignores the scope still leaks nothing",
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_store_symlink_indexing_and_link_chunk_filtering() {
+        let store: Arc<dyn BrainFsStore> = Arc::new(MemoryStore::new());
+        let ws = format!("kernos-sym-{}", uuid::Uuid::new_v4());
+        let unscoped = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build unscoped");
+
+        let turn = unscoped.begin_turn("s1", "seed-sym");
+        turn.write_file(
+            "/secret/plan.md",
+            b"invoice secret\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write secret");
+        turn.write_file(
+            "/projects/a/link.md",
+            Vec::new(),
+            WriteFileOptions {
+                symlink_target: Some("../../secret/plan.md".to_string()),
+                ..WriteFileOptions::default()
+            },
+        )
+        .await
+        .expect("write link");
+        turn.commit("seed symlink").await.expect("commit");
+
+        unscoped
+            .index_file("/projects/a/link.md", Some(vec![1.0_f32; 1536]))
+            .await
+            .expect("index via symlink");
+
+        let scoped_a = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("scoped a");
+        let scoped_secret = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .read_roots(vec!["/secret".to_string()])
+            .build()
+            .await
+            .expect("scoped secret");
+
+        assert!(
+            scoped_a
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search a")
+                .is_empty()
+        );
+        assert_eq!(
+            scoped_secret
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search secret")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+        assert_eq!(
+            unscoped
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search unscoped")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+
+        let ws_raw = format!("kernos-sym-raw-{}", uuid::Uuid::new_v4());
+        let unscoped_raw = BrainFsHandle::builder(&ws_raw)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build unscoped raw");
+        let turn_raw = unscoped_raw.begin_turn("s1", "seed-sym-raw");
+        turn_raw
+            .write_file(
+                "/secret/plan.md",
+                b"invoice secret\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write raw secret");
+        turn_raw
+            .write_file(
+                "/projects/a/link.md",
+                Vec::new(),
+                WriteFileOptions {
+                    symlink_target: Some("../../secret/plan.md".to_string()),
+                    ..WriteFileOptions::default()
+                },
+            )
+            .await
+            .expect("write raw link");
+        turn_raw.commit("seed raw").await.expect("commit raw");
+
+        let link_entry = unscoped_raw
+            .stat_file("/projects/a/link.md")
+            .await
+            .expect("stat link")
+            .expect("link exists");
+        store
+            .index_file_chunks(
+                &ws_raw,
+                "projects/a/link.md",
+                &link_entry.sha256,
+                &[ChunkInput {
+                    chunk_index: 0,
+                    content: "invoice".to_string(),
+                    embedding: Some(vec![1.0_f32; 1536]),
+                }],
+            )
+            .await
+            .expect("seed raw link chunk");
+
+        let scoped_raw_a = BrainFsHandle::builder(&ws_raw)
+            .store(store.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("scoped raw a");
+        assert!(
+            scoped_raw_a
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search raw a")
+                .is_empty()
+        );
+        assert!(
+            unscoped_raw
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search raw unscoped")
+                .is_empty()
         );
     }
 }

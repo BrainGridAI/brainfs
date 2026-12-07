@@ -2903,6 +2903,7 @@ impl BrainFsStore for PostgresStore {
                                        ON f.workspace_id = c.workspace_id
                                       AND f.path = c.path
                                       AND f.sha256 = c.sha256
+                                      AND f.symlink_target IS NULL
                                      WHERE c.workspace_id = $1
                                        AND c.tsv @@ websearch_to_tsquery('english', $2)
                                      ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
@@ -2918,6 +2919,7 @@ impl BrainFsStore for PostgresStore {
                                        ON f.workspace_id = c.workspace_id
                                       AND f.path = c.path
                                       AND f.sha256 = c.sha256
+                                      AND f.symlink_target IS NULL
                                      WHERE c.workspace_id = $1
                                        AND c.embedding IS NOT NULL
                                      ORDER BY c.embedding <=> $3::text::vector ASC, c.path ASC, c.chunk_index ASC
@@ -2945,6 +2947,7 @@ impl BrainFsStore for PostgresStore {
                                    FROM unnest($5::text[]) AS r(root)
                                    INNER JOIN fs_files f
                                      ON f.workspace_id = $1
+                                    AND f.symlink_target IS NULL
                                     AND (
                                       f.path = r.root
                                       OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
@@ -3023,6 +3026,7 @@ impl BrainFsStore for PostgresStore {
                                    ON f.workspace_id = c.workspace_id
                                   AND f.path = c.path
                                   AND f.sha256 = c.sha256
+                                  AND f.symlink_target IS NULL
                                  WHERE c.workspace_id = $1
                                    AND c.tsv @@ websearch_to_tsquery('english', $2)
                                  ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
@@ -3044,6 +3048,7 @@ impl BrainFsStore for PostgresStore {
                                  FROM unnest($4::text[]) AS r(root)
                                  INNER JOIN fs_files f
                                    ON f.workspace_id = $1
+                                  AND f.symlink_target IS NULL
                                   AND (
                                     f.path = r.root
                                     OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
@@ -3089,6 +3094,7 @@ impl BrainFsStore for PostgresStore {
                                    ON f.workspace_id = c.workspace_id
                                   AND f.path = c.path
                                   AND f.sha256 = c.sha256
+                                  AND f.symlink_target IS NULL
                                  WHERE c.workspace_id = $1
                                    AND c.embedding IS NOT NULL
                                  ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
@@ -3112,6 +3118,7 @@ impl BrainFsStore for PostgresStore {
                                  FROM unnest($4::text[]) AS r(root)
                                  INNER JOIN fs_files f
                                    ON f.workspace_id = $1
+                                  AND f.symlink_target IS NULL
                                   AND (
                                     f.path = r.root
                                     OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
@@ -4594,6 +4601,12 @@ impl BrainFsStore for MemoryStore {
             if ws != workspace_id || !scope.matches_rel_path(path) {
                 continue;
             }
+            let Some(live_file) = st.files.get(&(ws.clone(), path.clone())) else {
+                continue;
+            };
+            if live_file.symlink_target.is_some() || live_file.sha256 != ch.sha256 {
+                continue;
+            }
             let lower = ch.content.to_ascii_lowercase();
             let hits = terms.iter().filter(|t| lower.contains(t.as_str())).count();
             if hits > 0 {
@@ -4617,6 +4630,12 @@ impl BrainFsStore for MemoryStore {
             let mut vec_scored: Vec<(f64, String, i32, String, String)> = Vec::new();
             for ((ws, path, idx), ch) in &st.chunks {
                 if ws != workspace_id || !scope.matches_rel_path(path) {
+                    continue;
+                }
+                let Some(live_file) = st.files.get(&(ws.clone(), path.clone())) else {
+                    continue;
+                };
+                if live_file.symlink_target.is_some() || live_file.sha256 != ch.sha256 {
                     continue;
                 }
                 if let Some(emb) = &ch.embedding {

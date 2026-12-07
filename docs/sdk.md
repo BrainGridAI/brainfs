@@ -110,6 +110,28 @@ await turn.writeFile(
 await turn.commit("batch stage index and math modules");
 ```
 
+## Search
+
+Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  withSearch: true,
+  readRoots: ["/projects/a"],
+});
+
+await fs.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
+
+const hits = await fs.search("invoice", {
+  embedding: queryEmbedding1536,
+  limit: 10,
+});
+```
+
+When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation. A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files. Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target.
+
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 
 Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:
