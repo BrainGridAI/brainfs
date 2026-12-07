@@ -507,16 +507,20 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
     expect(perfSection).toContain("180,728.3 ms -> 3,295.1 ms");
     expect(perfSection).toContain("54.8x");
+    expect(perfSection).toContain("7,587 files/s");
     expect(perfSection).toContain("7,569 files/s");
     expect(perfSection).toContain("12,426.3 ms -> 1,007.5 ms");
     expect(perfSection).toContain("12.3x");
     expect(perfSection).toContain("7,379 -> 238");
     expect(perfSection).toContain("31.0x");
+    expect(perfSection).toContain("7,379 -> 240");
+    expect(perfSection).toContain("30.7x");
 
     const ab25k = extractH3Subsection(
       perfSection,
       "25,000-file workspace (same-window alternating A/B, 2 rounds)",
     );
+    expect(ab25k).toContain("7,587 files/s");
     const ab25kRows = parseMarkdownTableRows(ab25k);
     expect(ab25kRows[0]).toEqual([
       "ID",
@@ -574,7 +578,17 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     ]);
     expect(scaleRows.slice(1)).toEqual(EXPECTED_SCALE_ROWS);
     expect(scaleSub).toMatch(/skip-scan/i);
+    expect(scaleSub).toContain("list_dir_entries");
     expect(scaleSub).toContain("UNNEST");
+    expect(scaleSub).toContain("app_stage_and_commit_fs_turn");
+
+    const storeRs = readFileSync(resolve(REPO_ROOT, "crates/brainfs-core/src/store.rs"), "utf8");
+    expect(storeRs).toContain("fn list_dir_entries");
+    const perfSql = readFileSync(
+      resolve(REPO_ROOT, "migrations/20261206221023_perf_bulk_ops.sql"),
+      "utf8",
+    );
+    expect(perfSql).toContain("app_stage_and_commit_fs_turn");
   });
 
   it("BFS-14 AC1.3: testbed methodology and reproducible benchmark commands", () => {
@@ -588,13 +602,34 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     expect(perfSection).toContain("SHA-256");
 
     const reproSub = extractH3Subsection(perfSection, "Reproduce these numbers locally");
-    expect(reproSub).toContain("pnpm bench");
-    expect(reproSub).toContain("pnpm bench:scale");
-    expect(reproSub).toContain("pnpm bench:ab");
+    expect(reproSub).toMatch(/^pnpm bench$/m);
+    expect(reproSub).toMatch(/^pnpm bench:scale$/m);
+    expect(reproSub).toMatch(/^pnpm bench:ab$/m);
     expect(reproSub).toContain("BRAINFS_BENCH_DATABASE_URL");
+    expect(reproSub).toContain(
+      "node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 5000",
+    );
     expect(reproSub).toContain(
       "node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5",
     );
+    expect(reproSub).toContain("origin/dev");
+    expect(reproSub).toContain("~1.0x");
+
+    const rootPkg = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    expect(rootPkg.scripts?.bench).toBe("node scripts/bench-postgres.mjs");
+    expect(rootPkg.scripts?.["bench:scale"]).toBe(
+      "node scripts/bench-postgres.mjs --scale-list 1000,5000,25000",
+    );
+    expect(rootPkg.scripts?.["bench:ab"]).toBe(
+      "node scripts/bench-postgres.mjs --ab --ab-rounds 2",
+    );
+
+    const benchRunner = readFileSync(resolve(REPO_ROOT, "scripts/bench-postgres.mjs"), "utf8");
+    for (const flag of ["--ab", "--ab-ref", "--tree-files", "--scale", "--scale-list"]) {
+      expect(benchRunner).toContain(`"${flag}"`);
+    }
   });
 
   it("BFS-14 AC1.4: prose hygiene and relative markdown link integrity across README.md and docs/", () => {

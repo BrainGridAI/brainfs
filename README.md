@@ -137,18 +137,18 @@ Read [docs/architecture.md](docs/architecture.md#mount-vfs-cache-snapshot-and-bu
 
 ## Performance and scale benchmarks
 
-Every figure below comes from `scripts/bench-postgres.mjs` running against `pgvector/pgvector:pg17` in Docker over loopback TCP with the `--release` `napi-rs` native addon. An in-process PostgreSQL wire-protocol proxy sits between the client pool and Postgres to count exact frontend `'Q'` (`SimpleQuery`) + `'S'` (`Sync`) network round trips, `'P'` (`Parse`) messages, and wire KiB per operation. Every check stays on. Content `SHA-256` verification, workspace `max_bytes` quotas, path claims, and Compare-And-Set (`expected_sha256`) validation run on every read and commit.
+Every figure below comes from `scripts/bench-postgres.mjs` running against `pgvector/pgvector:pg17` in Docker over loopback TCP with the `--release` `napi-rs` native addon. An in-process PostgreSQL wire-protocol proxy sits between the client pool and Postgres to count exact frontend `'Q'` (`SimpleQuery`) + `'S'` (`Sync`) network round trips, `'P'` (`Parse`) messages, and wire KiB per operation. Content `SHA-256` verification, workspace `max_bytes` quotas, path claims, and Compare-And-Set (`expected_sha256`) validation stay active on every read and commit.
 
 The two A/B tables alternate rounds in the same window between the `v0.1.0` baseline (`7317cd4`) and the current engine (`0799dfc`):
 
-- Seeding a monorepo workspace drops from `180,728.3 ms -> 3,295.1 ms` on `25,000` files (`54.8x` faster, `7,569 files/s`), from `12,426.3 ms -> 1,007.5 ms` on `5,000` files (`12.3x` faster), and finishes in `250.8 ms` on `1,000` files.
+- Seeding a monorepo workspace drops from `180,728.3 ms -> 3,295.1 ms` on `25,000` files (`54.8x` faster, `7,587 files/s` in the A/B run; `3,303.0 ms` and `7,569 files/s` in standalone `pnpm bench:scale`), from `12,426.3 ms -> 1,007.5 ms` on `5,000` files (`12.3x` faster, `4,963 files/s`), and finishes in `250.8 ms` on `1,000` files (`3,987 files/s`).
 - Running a 10-command virtual Bash agent pipeline (`W5`) drops from `1,245.49 ms -> 10.89 ms` on `25,000` files (`114.4x` faster, `189 -> 17` SQL RTTs) and from `576.25 ms -> 10.04 ms` on `5,000` files (`57.4x` faster, `996.4 cmds/s`).
 - Reading `100` files in one batch with `fs.readFiles` (`B1` vs `W3`, documented alongside `turn.writeFiles` in [docs/sdk.md](docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles)) runs in `2.43 ms` on `5,000` files (`84.9x` faster, `41,152.3 reads/s`, `600 -> 1` SQL RTT) and `2.66 ms` on `25,000` files (`75.5x` faster, `37,594.0 reads/s`), while a `100`-file turn write + CAS commit (`W1`) takes `48.45 ms` on `25,000` files (`35.1x` faster, `1,503 -> 2` SQL RTTs) and a single-file read + edit + CAS commit (`W2`) takes `1.80 ms` on `5,000` files and `2.86 ms` on `25,000` files (`10.5x` faster, `27 -> 2` SQL RTTs).
-- Total PostgreSQL wire traffic across `W1` through `W9` falls from `7,379 -> 238` SQL round trips on the `5,000`-file suite (`7,379 -> 240` on `25,000` files, `31.0x` fewer network round trips), which matters even more over cross-AZ or serverless Postgres links where each round trip adds `0.5` to `3 ms`.
+- Total PostgreSQL wire traffic across `W1` through `W9` falls from `7,379 -> 238` SQL round trips on the `5,000`-file suite (`31.0x` fewer network round trips) and from `7,379 -> 240` on `25,000` files (`30.7x` fewer), which compounds over cross-AZ or serverless Postgres links where each round trip adds `0.5` to `3 ms`.
 
 ### 25,000-file workspace (same-window alternating A/B, 2 rounds)
 
-Seeding `25,000` workspace files drops from `180,728.3 ms -> 3,295.1 ms` (`54.8x` faster, `7,569 files/s`).
+Seeding `25,000` workspace files drops from `180,728.3 ms -> 3,295.1 ms` (`54.8x` faster, `7,587 files/s`).
 
 | ID | Workload | Base p50 (ms) | Now p50 (ms) | Speedup | Now p95 (ms) | Throughput | SQL RTTs (Base -> Now) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -165,7 +165,7 @@ Seeding `25,000` workspace files drops from `180,728.3 ms -> 3,295.1 ms` (`54.8x
 
 ### 5,000-file workspace (same-window alternating A/B, 2 rounds)
 
-Seeding `5,000` workspace files drops from `12,426.3 ms -> 1,007.5 ms` (`12.3x` faster).
+Seeding `5,000` workspace files drops from `12,426.3 ms -> 1,007.5 ms` (`12.3x` faster, `4,963 files/s`).
 
 | ID | Workload | Base p50 (ms) | Now p50 (ms) | Speedup | Now p95 (ms) | Throughput | SQL RTTs (Base -> Now) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -199,7 +199,7 @@ In a standalone multi-scale run (`pnpm bench:scale`), workspace seeding complete
 | B2 | 100-File Batch Write `turn.writeFiles` + Commit | 29.68 | 56.76 | 49.75 | 2 | 1.68x |
 | B3 | VirtualShell Root & Package Skip-Scan `ls` | 3.16 | 3.36 | 4.22 | 5 | 1.34x |
 
-`W1` through `W6` and `B1` through `B3` stay nearly flat across a `25x` larger workspace because directory traversal uses recursive `O(log N)` B-tree skip-scans (`list_direct_children`) instead of full-workspace scans, point and batch reads execute over connection-local prepared statements, and multi-file commits stage and lock digests in one `UNNEST` RPC (`app_stage_and_commit_fs_turn`). `W7` and `W8` grow modestly with the larger Mount Gateway delta tree and paginated SSE `Last-Event-ID` catch-up payloads.
+Across a `25x` larger workspace (`1,000 -> 25,000` files), non-gateway workloads (`W1` through `W6`, `W9`, and `B1` through `B3`) move by `0.87x` to `2.09x`: virtual Bash, hybrid search, and single-RPC or prepared reads stay within `0.87x` to `1.53x`, while `100`-file commits, `8`-agent bursts, and `25x` subtree listings move by `1.68x` to `2.09x`. Directory traversal uses recursive `O(log N)` B-tree skip-scans (`list_dir_entries`) instead of full-workspace scans, point and batch reads execute over connection-local prepared statements, and multi-file commits stage and lock digests in one `UNNEST` RPC (`app_stage_and_commit_fs_turn`). `W7` (`2.77x`) and `W8` (`4.39x`) grow with the larger Mount Gateway delta tree and paginated SSE `Last-Event-ID` catch-up payloads.
 
 ### Reproduce these numbers locally
 
@@ -209,17 +209,18 @@ When `BRAINFS_BENCH_DATABASE_URL` is unset, the benchmark runner starts and clea
 # 1. Run the standard 5,000-file suite (W1..W9 and B1..B3)
 pnpm bench
 
-# 2. Run the 1,000 -> 5,000 -> 25,000 multi-scale suite
+# 2. Reproduce the 1,000 -> 5,000 -> 25,000 multi-scale table
 pnpm bench:scale
 
-# 3. Run a 2-round alternating A/B check against origin/dev for branch changes
-pnpm bench:ab
-
-# 4. Reproduce the pre-optimization v0.1.0 baseline (7317cd4) vs HEAD on 25,000 files
+# 3. Reproduce the pre-optimization v0.1.0 baseline (7317cd4) vs HEAD A/B tables
+node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 5000
 node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5
+
+# 4. Compare a feature branch against origin/dev (reports ~1.0x on an unchanged dev checkout)
+pnpm bench:ab
 ```
 
-Because `origin/dev` already includes the `BFS-7` storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to measure the full speedup from `v0.1.0`.
+Because `origin/dev` already includes these storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to reproduce the full speedup over `v0.1.0`.
 
 ---
 
