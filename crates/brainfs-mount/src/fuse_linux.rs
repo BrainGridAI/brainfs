@@ -465,13 +465,16 @@ impl Filesystem for BrainFsLinuxFuse {
                     reply.error(io_to_errno(e));
                     return;
                 }
-                if let Some(sz) = size {
-                    if let Err(e) = f.set_len(sz) {
-                        reply.error(io_to_errno(e));
-                        return;
-                    }
-                    self.daemon.note_local_activity();
-                } else if mode.is_some() {
+                if let Some(sz) = size
+                    && let Err(e) = f.set_len(sz)
+                {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+                if size.is_some() || mode.is_some() {
+                    // A truncate or a chmod through the handle is a change: its close starts a
+                    // save, as after a write.
+                    entry.wrote.store(true, Ordering::SeqCst);
                     self.daemon.note_local_activity();
                 }
                 handled_via_fh = true;

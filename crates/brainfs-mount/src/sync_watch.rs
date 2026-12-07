@@ -164,6 +164,16 @@ impl SaveSchedule {
         }
     }
 
+    /// Records the result of one save of the `sync --watch` scan loop, which has no schedule:
+    /// it keeps `lastAutoSyncError` true for `brainfs status`.
+    fn record_scan_outcome(&mut self, outcome: &AutoSyncOutcome) {
+        match outcome {
+            AutoSyncOutcome::Failed(err) => self.last_error = Some(err.clone()),
+            AutoSyncOutcome::Busy => {}
+            _ => self.last_error = None,
+        }
+    }
+
     /// Records a successful save (background or `brainfs flush`) of every change up to `generation`.
     fn mark_saved(&mut self, generation: u64) {
         self.saved_gen = self.saved_gen.max(generation);
@@ -232,6 +242,9 @@ struct PathIoState {
     writer_handles: BTreeMap<u64, String>,
     applying_remote: BTreeSet<String>,
     deferred_remote_sync: BTreeSet<String>,
+    /// Paths that a save skipped because a process holds them open for writing. The close of
+    /// the last writer starts a new save, also when that writer wrote nothing.
+    waiting_on_close: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -245,20 +258,80 @@ struct PathIoCoord {
 enum LocalVersion {
     Missing,
     Symlink(String),
-    File(Vec<u8>, u32),
+    File {
+        bytes: Vec<u8>,
+        mode: u32,
+        stamp: LocalStamp,
+    },
+}
+
+/// What identifies the local content without its bytes: the inode, the size and the
+/// modification time of a file, or the target of a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalStamp {
+    Missing,
+    Symlink(String),
+    File(u64, u64, i64, u32),
+}
+
+impl LocalVersion {
+    fn stamp(&self) -> LocalStamp {
+        match self {
+            LocalVersion::Missing => LocalStamp::Missing,
+            LocalVersion::Symlink(target) => LocalStamp::Symlink(target.clone()),
+            LocalVersion::File { stamp, .. } => stamp.clone(),
+        }
+    }
+}
+
+fn file_stamp(st: &ConfinedStat) -> LocalStamp {
+    LocalStamp::File(st.ino, st.size, st.mtime_secs, st.mtime_nsec)
+}
+
+/// True only when `rel` does not exist. Any other lstat error (a permission error, a symlink
+/// in a parent directory) is not proof that the local content is gone.
+fn local_path_not_found(work_dir: &Path, rel: &str) -> bool {
+    std::fs::symlink_metadata(work_dir.join(rel))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn read_local_version(work_dir: &Path, rel: &str) -> Result<LocalVersion, String> {
     match lstat_confined(work_dir, rel) {
-        Err(_) => Ok(LocalVersion::Missing),
+        Err(_) if local_path_not_found(work_dir, rel) => Ok(LocalVersion::Missing),
+        Err(e) => Err(format!("read the local path failed: {e}")),
         Ok(st) if st.is_symlink => readlink_confined(work_dir, rel)
             .map(|(target, _)| LocalVersion::Symlink(target))
             .map_err(|e| format!("read the local link failed: {e}")),
         Ok(st) if st.is_reg => read_confined_regular_file(work_dir, rel)
-            .map(|(bytes, fstat, _)| LocalVersion::File(bytes, fstat.file_mode() as u32))
+            .map(|(bytes, fstat, _)| LocalVersion::File {
+                bytes,
+                mode: fstat.file_mode() as u32,
+                stamp: file_stamp(&fstat),
+            })
             .map_err(|e| format!("read the local file failed: {e}")),
         Ok(_) => Err("the local path is not a file or a link".to_string()),
     }
+}
+
+/// The stamp of the local content now, read with no file content.
+fn read_local_stamp(work_dir: &Path, rel: &str) -> Option<LocalStamp> {
+    match lstat_confined(work_dir, rel) {
+        Err(_) if local_path_not_found(work_dir, rel) => Some(LocalStamp::Missing),
+        Err(_) => None,
+        Ok(st) if st.is_symlink => readlink_confined(work_dir, rel)
+            .ok()
+            .map(|(target, _)| LocalStamp::Symlink(target)),
+        Ok(st) if st.is_reg => Some(file_stamp(&st)),
+        Ok(_) => None,
+    }
+}
+
+/// What the close of a writer must start.
+struct WriterRelease {
+    /// A remote update of the path waits for the last writer.
+    reconcile: bool,
+    /// A save skipped the path for an open writer.
+    wake_save: bool,
 }
 
 pub struct OpenWriteGuard<'a> {
@@ -594,16 +667,15 @@ impl WorkspaceStagingDaemon {
 
     /// Release a handle counted by `inc_open_write_handle`, at the path the file has now.
     pub fn dec_open_write_handle(&self, handle: u64) {
-        let reconcile = {
+        let (rel, release) = {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rel) = st.writer_handles.remove(&handle) else {
                 return;
             };
-            Self::release_writer_locked(&mut st, &rel).then_some(rel)
+            let release = Self::release_writer_locked(&mut st, &rel);
+            (rel, release)
         };
-        if let Some(rel) = reconcile {
-            self.spawn_deferred_reconcile(rel);
-        }
+        self.after_writer_release(rel, release);
     }
 
     pub fn dec_open_write(&self, rel_path: &str) {
@@ -611,18 +683,42 @@ impl WorkspaceStagingDaemon {
         if cleaned.is_empty() {
             return;
         }
-        let needs_reconcile = {
+        let release = {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::release_writer_locked(&mut st, cleaned)
         };
-        if needs_reconcile {
-            self.spawn_deferred_reconcile(cleaned.to_string());
+        self.after_writer_release(cleaned.to_string(), release);
+    }
+
+    fn after_writer_release(&self, rel: String, release: WriterRelease) {
+        if release.wake_save {
+            self.note_local_activity();
+        }
+        if release.reconcile {
+            self.spawn_deferred_reconcile(rel);
         }
     }
 
-    /// Drop one writer of `cleaned`. Returns true when that was the last writer and a remote
-    /// update of the path waits for it.
-    fn release_writer_locked(st: &mut PathIoState, cleaned: &str) -> bool {
+    /// Keeps `rel` dirty after a save skipped it for an open writer, and makes the close of
+    /// the last writer start a new save. When no writer holds `rel` now, the save starts at once.
+    fn defer_save_until_close(&self, rel: &str) {
+        self.keep_dirty();
+        let wake_now = {
+            let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.open_writers.get(rel).is_some_and(|&c| c > 0) {
+                st.waiting_on_close.insert(rel.to_string());
+                false
+            } else {
+                true
+            }
+        };
+        if wake_now {
+            self.note_local_activity();
+        }
+    }
+
+    /// Drop one writer of `cleaned`, and say what the close of the last writer must start.
+    fn release_writer_locked(st: &mut PathIoState, cleaned: &str) -> WriterRelease {
         let dropped_to_zero = if let Some(cnt) = st.open_writers.get_mut(cleaned) {
             if *cnt <= 1 {
                 st.open_writers.remove(cleaned);
@@ -634,7 +730,10 @@ impl WorkspaceStagingDaemon {
         } else {
             false
         };
-        dropped_to_zero && st.deferred_remote_sync.remove(cleaned)
+        WriterRelease {
+            reconcile: dropped_to_zero && st.deferred_remote_sync.remove(cleaned),
+            wake_save: dropped_to_zero && st.waiting_on_close.remove(cleaned),
+        }
     }
 
     fn spawn_deferred_reconcile(&self, path_owned: String) {
@@ -684,16 +783,14 @@ impl WorkspaceStagingDaemon {
                 *rel = new;
             }
         }
-        let deferred: Vec<String> = st
-            .deferred_remote_sync
-            .iter()
-            .filter(|k| remap(k).is_some())
-            .cloned()
-            .collect();
-        for old in deferred {
-            st.deferred_remote_sync.remove(&old);
-            if let Some(new) = remap(&old) {
-                st.deferred_remote_sync.insert(new);
+        let st = &mut *st;
+        for set in [&mut st.deferred_remote_sync, &mut st.waiting_on_close] {
+            let moving: Vec<String> = set.iter().filter(|k| remap(k).is_some()).cloned().collect();
+            for old in moving {
+                set.remove(&old);
+                if let Some(new) = remap(&old) {
+                    set.insert(new);
+                }
             }
         }
     }
@@ -2187,7 +2284,7 @@ impl WorkspaceStagingDaemon {
                 // open log is not read again on each save. Its close starts a new quiet period.
                 if self.has_open_write(rel) {
                     skipped_raced_file = true;
-                    self.keep_dirty();
+                    self.defer_save_until_close(rel);
                     continue;
                 }
 
@@ -2212,9 +2309,9 @@ impl WorkspaceStagingDaemon {
                                 != (fstat_before.mtime_secs, fstat_before.mtime_nsec)
                     });
                 if raced_during_read {
-                    // Never upload a torn/raced read; leave dirty for the next quiescent flush.
+                    // Never upload a torn/raced read; save again when the file is quiet.
                     skipped_raced_file = true;
-                    self.keep_dirty();
+                    self.defer_save_until_close(rel);
                     continue;
                 }
 
@@ -2515,7 +2612,7 @@ impl WorkspaceStagingDaemon {
     /// other files again.
     async fn resolve_save_conflict(&self, rel: &str) -> AutoSyncOutcome {
         if self.has_open_write(rel) {
-            self.keep_dirty();
+            self.defer_save_until_close(rel);
             return AutoSyncOutcome::ConflictDeferred;
         }
 
@@ -2557,15 +2654,15 @@ impl WorkspaceStagingDaemon {
             ));
         }
 
-        let mut base = self.baseline.lock().await;
         // No process can open the path or the backup for writing while these guards are held.
+        // A guard that is not free means a writer opened the path, or a remote apply or a
+        // rename holds it: wait for the close, else try again after the quiet period.
         let Some(path_guard) = self.try_begin_remote_apply(rel) else {
-            self.keep_dirty();
-            return AutoSyncOutcome::ConflictDeferred;
+            return self.conflict_path_busy(rel);
         };
         let Some(backup_guard) = self.try_begin_remote_apply(&backup_rel) else {
-            self.keep_dirty();
-            return AutoSyncOutcome::ConflictDeferred;
+            drop(path_guard);
+            return self.conflict_path_busy(rel);
         };
 
         let local = match read_local_version(&self.work_dir, rel) {
@@ -2575,14 +2672,17 @@ impl WorkspaceStagingDaemon {
                 return AutoSyncOutcome::Failed(format!("conflict on '{rel}': {e}"));
             }
         };
+        let local_stamp = local.stamp();
         let backup_saved = match &local {
             LocalVersion::Missing => true,
             LocalVersion::Symlink(target) => safe_relative_symlink_target(&backup_rel, target)
                 .is_ok_and(|safe_t| symlink_confined(&self.work_dir, &backup_rel, &safe_t).is_ok()),
-            LocalVersion::File(bytes, mode) => {
+            LocalVersion::File { bytes, mode, .. } => {
                 write_confined_file_with_mode(&self.work_dir, &backup_rel, bytes, *mode).is_ok()
             }
         };
+        // The backup holds the local bytes now: free them before the remote bytes are written.
+        drop(local);
         if !backup_saved {
             // Never overwrite or unlink a conflicted local file unless its backup succeeded.
             self.keep_dirty();
@@ -2592,14 +2692,15 @@ impl WorkspaceStagingDaemon {
         }
         // The local content must still be the content in the backup, else the replacement
         // would lose an edit: keep the local file and try again at the next save.
-        if read_local_version(&self.work_dir, rel).ok().as_ref() != Some(&local) {
-            if !matches!(local, LocalVersion::Missing) {
+        if read_local_stamp(&self.work_dir, rel).as_ref() != Some(&local_stamp) {
+            if local_stamp != LocalStamp::Missing {
                 unlink_confined(&self.work_dir, &backup_rel);
             }
             self.keep_dirty();
             return AutoSyncOutcome::Busy;
         }
 
+        let mut base = self.baseline.lock().await;
         match (&remote_entry, remote_bytes) {
             (Some(entry), _) if entry.symlink_target.is_some() => {
                 let target = entry.symlink_target.as_deref().unwrap_or_default();
@@ -2624,16 +2725,14 @@ impl WorkspaceStagingDaemon {
                 if let Ok((ms, mn)) =
                     write_confined_file_with_mode(&self.work_dir, rel, &bytes, entry.mode as u32)
                 {
-                    let _ = self
-                        .core
-                        .cache()
-                        .put_clean_blob(&entry.sha256, bytes.clone());
+                    let byte_size = bytes.len() as u64;
+                    let _ = self.core.cache().put_clean_blob(&entry.sha256, bytes);
                     self.clear_unhydrated(rel);
                     base.insert(
                         rel.to_string(),
                         BaselineEntry {
                             sha256: entry.sha256.clone(),
-                            byte_size: bytes.len() as u64,
+                            byte_size,
                             mode: entry.mode,
                             symlink_target: None,
                             mtime_secs: ms,
@@ -2661,6 +2760,15 @@ impl WorkspaceStagingDaemon {
             Err(retry_err) if retry_err.contains(FLUSH_BUSY_ERROR) => AutoSyncOutcome::Busy,
             Err(retry_err) => AutoSyncOutcome::Failed(retry_err),
         }
+    }
+
+    fn conflict_path_busy(&self, rel: &str) -> AutoSyncOutcome {
+        if self.has_open_write(rel) {
+            self.defer_save_until_close(rel);
+            return AutoSyncOutcome::ConflictDeferred;
+        }
+        self.keep_dirty();
+        AutoSyncOutcome::Busy
     }
 
     pub fn spawn_background_loops(
@@ -2771,7 +2879,8 @@ impl WorkspaceStagingDaemon {
                             _ = tokio::time::sleep(interval) => {
                                 let _inflight = daemon_watch.save_inflight.lock().await;
                                 if !daemon_watch.background_saves_stopped() {
-                                    let _ = daemon_watch.auto_sync_tick().await;
+                                    let outcome = daemon_watch.auto_sync_tick().await;
+                                    daemon_watch.lock_changes().sched.record_scan_outcome(&outcome);
                                 }
                             }
                         }
@@ -4481,5 +4590,72 @@ mod tests {
             1000
         );
         assert_eq!(AutoSync::Scan(Duration::from_millis(300)).period_ms(), 300);
+    }
+
+    #[test]
+    fn bfs_17_conflict_never_reads_an_unreadable_path_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let work_dir =
+            std::env::temp_dir().join(format!("brainfs-bfs17-missing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(work_dir.join("locked")).expect("mkdir locked");
+        std::fs::write(work_dir.join("locked/x.txt"), b"local edit").expect("write x.txt");
+
+        assert_eq!(
+            read_local_version(&work_dir, "gone.txt"),
+            Ok(LocalVersion::Missing)
+        );
+        assert_eq!(
+            read_local_stamp(&work_dir, "gone.txt"),
+            Some(LocalStamp::Missing)
+        );
+
+        std::fs::set_permissions(work_dir.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        // A root process reads through mode 000, so the check means nothing there.
+        let blocked = std::fs::read_dir(work_dir.join("locked")).is_err();
+        let version = read_local_version(&work_dir, "locked/x.txt");
+        let stamp = read_local_stamp(&work_dir, "locked/x.txt");
+        std::fs::set_permissions(
+            work_dir.join("locked"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod 700");
+        let _ = std::fs::remove_dir_all(&work_dir);
+        if blocked {
+            assert!(version.is_err(), "an unreadable file is not missing: {version:?}");
+            assert_eq!(stamp, None);
+        }
+    }
+
+    #[test]
+    fn bfs_17_the_scan_loop_reports_the_last_error() {
+        let mut sched = SaveSchedule::default();
+        sched.record_scan_outcome(&AutoSyncOutcome::Failed("gateway down".to_string()));
+        assert_eq!(sched.last_error.as_deref(), Some("gateway down"));
+        sched.record_scan_outcome(&AutoSyncOutcome::Busy);
+        assert_eq!(sched.last_error.as_deref(), Some("gateway down"));
+        sched.record_scan_outcome(&AutoSyncOutcome::Committed);
+        assert_eq!(sched.last_error, None);
+        sched.record_scan_outcome(&AutoSyncOutcome::Failed("again".to_string()));
+        sched.record_scan_outcome(&AutoSyncOutcome::Nothing);
+        assert_eq!(sched.last_error, None);
+    }
+
+    #[test]
+    fn bfs_17_the_last_close_wakes_a_save_that_waits_for_it() {
+        let mut st = PathIoState::default();
+        st.open_writers.insert("logs/run.log".to_string(), 2);
+        st.waiting_on_close.insert("logs/run.log".to_string());
+
+        let first = WorkspaceStagingDaemon::release_writer_locked(&mut st, "logs/run.log");
+        assert!(!first.wake_save, "a writer still holds the file");
+        let last = WorkspaceStagingDaemon::release_writer_locked(&mut st, "logs/run.log");
+        assert!(last.wake_save, "the last close starts the save");
+        assert!(!last.reconcile);
+        assert!(st.waiting_on_close.is_empty());
+
+        st.open_writers.insert("logs/run.log".to_string(), 1);
+        let unwatched = WorkspaceStagingDaemon::release_writer_locked(&mut st, "logs/run.log");
+        assert!(!unwatched.wake_save, "no save waits for this close");
     }
 }

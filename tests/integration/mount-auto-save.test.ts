@@ -682,6 +682,24 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
+  it.runIf(h.linux)(
+    "BFS-17 AC15.2: The file saves after a holder that wrote nothing closes",
+    async () => {
+      await withMount(h, "ac15-2", { seed: { "logs/run.log": "seeded\n" } }, async (m) => {
+        // The holder opens the file for writing and writes nothing; another process rewrites it.
+        const holder = await holdOpen(m, "logs/run.log", "");
+        await m.write("logs/run.log", "rewritten\n");
+        await sleep(2500);
+        expect(await m.workspaceText("logs/run.log")).toBe("seeded\n");
+        await holder.release();
+        await waitUntil(
+          async () => (await m.workspaceText("logs/run.log")) === "rewritten\n",
+          2500,
+        );
+      });
+    },
+  );
+
   describe("BFS-17 AC17: A rename does not expose a file that is still open", () => {
     const rows = [
       {
@@ -768,6 +786,26 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       expect(await m.workspaceText("other/x.txt")).toBe("remote\n");
     });
   });
+
+  it.runIf(h.linux)(
+    "BFS-17 AC18.2: A conflict resolves after a holder that wrote nothing closes",
+    async () => {
+      await withMount(h, "ac18-2", { seed: { "other/x.txt": "base\n" } }, async (m) => {
+        const holder = await holdOpen(m, "other/x.txt", "");
+        await m.write("other/x.txt", "local\n");
+        const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac18-2" });
+        await remote.writeFile("other/x.txt", "remote\n");
+        await remote.commit("remote agent writes other/x.txt");
+        await sleep(1500);
+        expect(await m.read("other/x.txt")).toBe("local\n");
+        await holder.release();
+        await sleep(3000);
+        expect(await m.read("other/x.txt.brainfs-conflict"), await m.daemonLog()).toBe("local\n");
+        expect(await m.read("other/x.txt")).toBe("remote\n");
+        expect(await m.workspaceText("other/x.txt")).toBe("remote\n");
+      });
+    },
+  );
 
   it("BFS-17 AC10: Flush right after a write saves at once and only once", async () => {
     await withMount(h, "ac10", {}, async (m) => {
