@@ -1830,6 +1830,16 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
                 }
             }),
         ),
+        BrainFsError::BlobNotFound { sha256s } => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({
+                "error": {
+                    "code": "blob_not_found",
+                    "sha256s": sha256s,
+                    "message": err.to_string(),
+                }
+            }),
+        ),
         BrainFsError::InvalidArgument(_) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_argument",
