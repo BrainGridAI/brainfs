@@ -130,11 +130,11 @@ const page = await fs.listPinnedBlobs(repo, { limit: 500 });
 await fs.unpinScope(repo); // the next gcBlobs reclaims what nothing else uses
 ```
 
-Every batch holds at most 10,000 digests, counted before duplicates are removed. A digest is 64 lowercase hexadecimal characters. A scope id holds 1 to 512 characters and at least one that is not white space. A call that breaks these rules fails with `invalid_argument`.
+Every batch holds at most 10,000 digests, counted before duplicates are removed. A digest is 64 lowercase hexadecimal characters. A scope id holds 1 to 512 characters, at least one that is not white space, and no NUL character. A call that breaks these rules fails with `invalid_argument`.
 
 ### Who may pin
 
-- A handle may pin a digest that its workspace can read: a file, a change in history, or a blob staged in the last 15 minutes. It may also pin a digest that the scope already pins.
+- A handle may pin a digest that its workspace can read: a file, a change in history, or a blob staged in the last 15 minutes that no commit has used yet. It may also pin a digest that the scope already pins.
 - Any other digest refuses the whole batch with `blob_not_found`. `err.sha256s` lists each refused digest, sorted:
 
 ```ts

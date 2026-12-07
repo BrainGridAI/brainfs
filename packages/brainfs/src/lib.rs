@@ -375,6 +375,23 @@ fn row_i64(row: &Value, col: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// A non-negative integer column; any other value is a storage error, never a default.
+fn row_u64_checked(row: &Value, col: &str) -> std::result::Result<u64, BrainFsError> {
+    let value = row.get(col);
+    value
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse::<u64>().ok(),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            BrainFsError::Storage(format!(
+                "column '{col}' holds {} where a non-negative integer was expected",
+                value.map_or_else(|| "nothing".to_string(), Value::to_string)
+            ))
+        })
+}
+
 fn row_u64(row: &Value, col: &str) -> u64 {
     row.get(col)
         .and_then(|v| match v {
@@ -959,10 +976,12 @@ impl BrainFsStore for JsDbAdapterStore {
                 )
                 .await?;
             let removed = envelope_count(&res, "unpinned")?;
-            if removed == 0 {
+            total += removed;
+            // A call removes every pin of its page under the scope lock, so a short page means
+            // no pin at or before the cutoff is left.
+            if removed < UNPIN_SCOPE_BATCH as u64 {
                 return Ok(total);
             }
-            total += removed;
             before = Some(envelope_before(&res)?);
         }
     }
@@ -1026,7 +1045,7 @@ impl BrainFsStore for JsDbAdapterStore {
         };
         read_pinned_bytes(
             sha256,
-            row_u64(r, "byte_size"),
+            row_u64_checked(r, "byte_size")?,
             row_opt_bytes(r, "content")?,
             row_opt_str(r, "storage_key"),
             object_store,

@@ -34,11 +34,15 @@ pub struct PinnedBlob {
     pub created_at: DateTime<Utc>,
 }
 
-/// K5: 1 to 512 code points, at least one of them not white space.
+/// K5: 1 to 512 code points, at least one of them not white space, and no U+0000 (Postgres
+/// text cannot hold it, so the in-memory store refuses it too).
 pub fn validate_scope(scope_id: &str) -> Result<(), BrainFsError> {
-    if scope_id.trim().is_empty() || scope_id.chars().count() > MAX_SCOPE_CHARS {
+    if scope_id.trim().is_empty()
+        || scope_id.contains('\0')
+        || scope_id.chars().count() > MAX_SCOPE_CHARS
+    {
         return Err(BrainFsError::InvalidArgument(format!(
-            "scope_id must hold 1 to {MAX_SCOPE_CHARS} characters and at least one that is not white space"
+            "scope_id must hold 1 to {MAX_SCOPE_CHARS} characters, at least one that is not white space, and no NUL character"
         )));
     }
     Ok(())
@@ -221,6 +225,9 @@ mod tests {
         assert!(validate_scope("\t\n").is_err());
         assert!(validate_scope(&"é".repeat(512)).is_ok());
         assert!(validate_scope(&"a".repeat(513)).is_err());
+        // Postgres text cannot hold U+0000, so every store refuses it as invalid_argument.
+        assert!(validate_scope("\0").is_err());
+        assert!(validate_scope("braingit:a\0b").is_err());
     }
 
     #[test]

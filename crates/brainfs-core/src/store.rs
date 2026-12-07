@@ -2274,10 +2274,12 @@ impl BrainFsStore for PostgresStore {
                 )
                 .await?;
             let removed = envelope_count(&res, "unpinned")?;
-            if removed == 0 {
+            total += removed;
+            // A call removes every pin of its page under the scope lock, so a short page means
+            // no pin at or before the cutoff is left.
+            if removed < UNPIN_SCOPE_BATCH as u64 {
                 return Ok(total);
             }
-            total += removed;
             before = Some(envelope_before(&res)?);
         }
     }
@@ -3366,15 +3368,16 @@ struct MemoryState {
 }
 
 impl MemoryState {
-    /// The workspace may read `sha256`: a file, a change, or an unexpired staging
-    /// authorization of the workspace names it.
+    /// The workspace may read `sha256`: a file, a change, or a live staging authorization of
+    /// the workspace names it. A commit clears the window, so a cleared row authorizes nothing
+    /// (R9), as GC treats it.
     fn workspace_may_read(&self, workspace_id: &str, sha256: &str, now: DateTime<Utc>) -> bool {
         let key = (workspace_id.to_string(), sha256.to_string());
         let staged = self.workspace_blobs.contains(&key)
             && self
                 .workspace_blob_pending
                 .get(&key)
-                .is_none_or(|exp| *exp > now);
+                .is_some_and(|exp| *exp > now);
         staged
             || self
                 .files
@@ -5252,8 +5255,9 @@ mod pin_tests {
             .unwrap()
             .sha256;
         {
-            // "Nothing names X": no file, change, pin or live staging window. The staging
-            // authorization row stays (its window cleared), so only the GC claim refuses the pin.
+            // "Nothing names X": no file, change, pin or live staging window. The staging row
+            // stays with its window cleared, which authorizes nothing (R9), while the GC claim
+            // holds X. The pin is refused and GC deletes X.
             let mut st = store.state.lock().await;
             st.workspace_blob_pending.clear();
             st.blobs.get_mut(&x).unwrap().pending_until = Some(Utc::now() - Duration::minutes(16));
@@ -5279,6 +5283,34 @@ mod pin_tests {
         let result = gc.await.unwrap().unwrap();
         assert!(result.deleted_blobs.contains(&x));
         assert!(!store.state.lock().await.is_pinned(&x));
+    }
+
+    #[tokio::test]
+    async fn bfs15_r9_a_cleared_staging_row_does_not_authorize_a_pin() {
+        // The workspace staged X, committed it (the commit clears the staging window), pinned
+        // it, then lost the file and its history. Only the cleared staging row still names X.
+        let f = Fixture::new();
+        let bytes = bytes_of(OBJECT, 21);
+        let x = f.stage("kernos", &bytes).await;
+        f.commit_file("kernos", "/src/secret.bin", bytes).await;
+        f.store
+            .pin_blobs("kernos", "braingit:archive", std::slice::from_ref(&x))
+            .await
+            .expect("pin while the file exists");
+        f.delete_file("kernos", "/src/secret.bin").await;
+        f.gc("kernos").await;
+        {
+            let st = f.store.state.lock().await;
+            let key = ("kernos".to_string(), x.clone());
+            assert!(st.workspace_blobs.contains(&key));
+            assert!(!st.workspace_blob_pending.contains_key(&key));
+        }
+        let err = f
+            .store
+            .pin_blobs("kernos", "braingit:exfil", std::slice::from_ref(&x))
+            .await
+            .unwrap_err();
+        assert_eq!(not_found_shas(err), vec![x]);
     }
 
     #[tokio::test]

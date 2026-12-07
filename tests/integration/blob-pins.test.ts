@@ -949,6 +949,22 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
       });
     }
 
+    it("dbAdapter unpinScope of a scope smaller than one batch makes one call", async () => {
+      const id = uid();
+      const calls: string[] = [];
+      const kernos = await BrainFs.open({
+        workspaceId: `kernos-${id}`,
+        objectStore,
+        dbAdapter: poolAdapter(pool, (sql) => {
+          if (sql.includes("app_unpin_scope")) calls.push(sql);
+        }),
+      });
+      const scope = `braingit:one-call-${id}`;
+      await kernos.pinBlobs(scope, await seedStagedInline(kernos.workspaceId, 3));
+      expect(await kernos.unpinScope(scope)).toEqual({ unpinned: 3 });
+      expect(calls).toHaveLength(1);
+    });
+
     it("keeps a pin whose transaction started before the cutoff but committed after it", async () => {
       // The store's loop: a first app_unpin_scope call returns its cutoff, and every later
       // call passes it back. A pin transaction that began before the first call and committed
@@ -1002,15 +1018,20 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
           for (let i = 0; i < batch; i += 1) {
             round.push(await putBlob(gw, token, randomBytes(OBJECT_SIZE)));
           }
-          // Only this round's blobs pass the staging window for GC. Their staging
-          // authorization stays (with no window), so each pin is authorized and races a GC
-          // claim on the same blob. Without this, the first GC run would take every blob.
+          // A pin needs a live staging authorization and a GC claim needs none, so a blob is
+          // both pinnable and claimable only at the instant its window ends. Each blob of the
+          // round gets a window that ends 0 to 175 ms from now, so the pins and GC claims race
+          // across those instants. The blob's own window has passed, and the staging row is
+          // old, so only the live authorization keeps a blob from the GC claim.
           await q(
             "UPDATE fs_blobs SET pending_until = now() - interval '16 minutes' WHERE sha256 = ANY($1)",
             [round],
           );
           await q(
-            "UPDATE fs_workspace_blobs SET staged_at = now() - interval '16 minutes', pending_until = NULL WHERE workspace_id = $1 AND sha256 = ANY($2)",
+            `UPDATE fs_workspace_blobs wb
+             SET staged_at = now() - interval '16 minutes',
+                 pending_until = now() + make_interval(secs => 0.025 * (array_position($2::text[], wb.sha256) - 1))
+             WHERE wb.workspace_id = $1 AND wb.sha256 = ANY($2)`,
             [kernos.workspaceId, round],
           );
           await Promise.all(
@@ -1027,9 +1048,9 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         for (let i = 0; i < 200; i += batch) {
           await raceRound();
         }
-        // The race must happen: some pins win and some lose to a GC claim. Observed runs gave
-        // 2 to 28 refusals of 200. A run where one outcome has not occurred yet races up to 400
-        // more blobs, so timing alone does not fail the test; 0 of 600 means no race happened.
+        // The race must happen: some pins win and some lose to a GC claim. A run where one
+        // outcome has not occurred yet races up to 400 more blobs, so timing alone does not
+        // fail the test; 0 of 600 means no race happened.
         for (
           let extra = 0;
           extra < 400 && (count("pinned") === 0 || count("blob_not_found") === 0);
@@ -1151,6 +1172,47 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         "outside_read_roots",
       );
     });
+  });
+
+  describe("R9 A pin needs a live staging authorization, not a cleared one", () => {
+    for (const kind of ["databaseUrl", "dbAdapter"] as const) {
+      it(`${kind} refuses a pin through a staging row a commit cleared`, async () => {
+        // The workspace staged X, committed it (pending_until set to NULL), pinned it, then
+        // lost the file and its history. Only the cleared staging row still names X, so the
+        // workspace may not read X and may not pin it into another scope (R9).
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const gw = gatewayFor(kernos);
+        const token = await tokenFor(gw, kernos.workspaceId);
+        const bytes = randomBytes(1_000);
+        const x = await putBlob(gw, token, bytes);
+        const res = await commitByDigest(gw, token, [
+          { path: "src/secret.bin", sha256: x, byteSize: bytes.length },
+        ]);
+        expect(res.status, await res.clone().text()).toBe(200);
+        await kernos.pinBlobs(`braingit:archive-${id}`, [x]);
+        await deleteFiles(kernos, ["/src/secret.bin"]);
+        await kernos.gcBlobs({ retainCommits: 0 });
+        expect(
+          await q(
+            "SELECT pending_until FROM fs_workspace_blobs WHERE workspace_id = $1 AND sha256 = $2",
+            [kernos.workspaceId, x],
+          ),
+        ).toEqual([{ pending_until: null }]);
+        await expectSdkError(kernos.pinBlobs(`braingit:exfil-${id}`, [x]), "blob_not_found", [x]);
+        expect(await scopePins(`braingit:exfil-${id}`)).toEqual([]);
+      });
+
+      it(`${kind} refuses a scope id that holds a NUL character with invalid_argument`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const [sha] = await seedStagedInline(kernos.workspaceId, 1);
+        await expectSdkError(
+          kernos.pinBlobs(`braingit:${id}\u0000x`, [sha as string]),
+          "invalid_argument",
+        );
+      });
+    }
   });
 
   describe("R11 The schema change applies once on every migrate path", () => {

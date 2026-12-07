@@ -135,7 +135,7 @@ BEGIN
       OR EXISTS (
         SELECT 1 FROM fs_workspace_blobs wb
         WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
-          AND (wb.pending_until IS NULL OR wb.pending_until > now())
+          AND wb.pending_until > now()
       )
     );
   IF cardinality(v_missing) > 0 THEN
