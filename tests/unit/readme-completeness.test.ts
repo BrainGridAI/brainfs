@@ -758,7 +758,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "`brainfs` Host SDK (Postgres CAS)",
       "Vercel Sandbox SDK (`sandbox.fs` / `writeFiles`)",
       "Modal Sandbox SDK (`sb.filesystem` on `/mnt/vol`)",
-      "`brainfs` Speedup",
+      "Observed Ratio (local PG vs WAN API)",
     ]);
 
     const expectedHostMetrics = [
@@ -821,7 +821,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     ];
 
     expect(hostRows.slice(1)).toHaveLength(expectedHostMetrics.length);
-    expect(hostRows[1]?.[1]).toContain("warm pool");
+    expect(hostRows[1]?.[1]).toContain("BrainFs.open");
     for (const [i, exp] of expectedHostMetrics.entries()) {
       const row = hostRows[i + 1] ?? [];
       expect(row[0]).toBe(exp.op);
@@ -947,7 +947,8 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     expect(modalRows[5]?.[3]).toContain("staged write");
     expect(modalRows[6]?.[3]).toContain("staged write");
     expect(modalRows[7]?.[3]).toContain("staged write");
-    expect(modalRows[8]?.[2]).toContain("allowBackgroundCommits");
+    expect(modalRows[8]?.[2]).toContain("no JS `commit()`/`reload()`");
+    expect(modalSub).toContain("allowBackgroundCommits");
   });
 
   it("BFS-14 AC2.3: testbed RTT disclosures, trade-offs, and script wiring", () => {

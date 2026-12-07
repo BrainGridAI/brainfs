@@ -11,7 +11,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -218,11 +218,18 @@ function resolveBinary(envVar, relPaths, hint) {
   throw new Error(`Missing binary (checked ${candidates.join(", ")}); ${hint}`);
 }
 
+function mountRuntimeDirFor(canonicalMountpoint) {
+  const hash16 = createHash("sha256").update(canonicalMountpoint).digest("hex").slice(0, 16);
+  return join(tmpdir(), `brainfs-mnt-${hash16}`);
+}
+
 function createCleanupTracker() {
   const active = new Map();
   const inFlight = new Set();
+  const triedInDrain = new Set();
   let nextId = 1;
   let shuttingDown = false;
+  let drained = false;
   let drainPromise = null;
   const stats = {
     pending: 0,
@@ -278,6 +285,9 @@ function createCleanupTracker() {
     const id = nextId++;
     active.set(id, { label, fn, counterKey, promise: null });
     stats.pending = active.size;
+    if (drained) {
+      void runEntry(id);
+    }
     return () => runEntry(id);
   }
 
@@ -288,9 +298,15 @@ function createCleanupTracker() {
       if (inFlight.size > 0) {
         await Promise.race([Promise.allSettled([...inFlight]), sleep(15_000)]);
       }
-      for (const id of [...active.keys()].reverse()) {
-        await runEntry(id);
+      while (true) {
+        const nextBatch = [...active.keys()].reverse().filter((id) => !triedInDrain.has(id));
+        if (nextBatch.length === 0) break;
+        for (const id of nextBatch) {
+          triedInDrain.add(id);
+          await runEntry(id);
+        }
       }
+      drained = true;
     })();
     return drainPromise;
   }
@@ -351,6 +367,7 @@ async function resolveVercelCredentials() {
 
   const cliDirs = [
     join(homedir(), "Library/Application Support/com.vercel.cli"),
+    join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "com.vercel.cli"),
     join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "com.vercel.cli"),
   ];
   let token = process.env.VERCEL_TOKEN || process.env.VERCEL_OIDC_TOKEN || "";
@@ -406,11 +423,21 @@ function resolveModalClient(ModalClient) {
     const raw = readFileSync(modalTomlPath, "utf8");
     const blocks = raw.split(/\n(?=\[)/g);
     const wantedProfile = process.env.MODAL_PROFILE ? `[${process.env.MODAL_PROFILE}]` : "";
-    const chosen =
-      (wantedProfile && blocks.find((b) => b.trimStart().startsWith(wantedProfile))) ||
-      blocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ||
-      blocks[0] ||
-      "";
+    if (wantedProfile) {
+      const explicitBlock = blocks.find((b) => b.trimStart().startsWith(wantedProfile));
+      if (!explicitBlock) {
+        throw new Error(`MODAL_PROFILE '${process.env.MODAL_PROFILE}' not found in ~/.modal.toml`);
+      }
+      const idMatch = explicitBlock.match(/token_id\s*=\s*"([^"]+)"/);
+      const secretMatch = explicitBlock.match(/token_secret\s*=\s*"([^"]+)"/);
+      if (!idMatch?.[1] || !secretMatch?.[1]) {
+        throw new Error(
+          `MODAL_PROFILE '${process.env.MODAL_PROFILE}' is missing token_id/token_secret`,
+        );
+      }
+      return new ModalClient({ tokenId: idMatch[1], tokenSecret: secretMatch[1] });
+    }
+    const chosen = blocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) || blocks[0] || "";
     const idMatch = chosen.match(/token_id\s*=\s*"([^"]+)"/);
     const secretMatch = chosen.match(/token_secret\s*=\s*"([^"]+)"/);
     if (idMatch?.[1] && secretMatch?.[1]) {
@@ -866,9 +893,14 @@ async function main() {
 
   const cleanup = createCleanupTracker();
   activeCleanup = cleanup;
+  let signalCount = 0;
   for (const sig of SIGNAL_HANDLERS) {
     const exitCode = sig === "SIGINT" ? 130 : 143;
     process.on(sig, () => {
+      signalCount += 1;
+      if (signalCount >= 2) {
+        process.exit(exitCode);
+      }
       void cleanup.drainAll().finally(() => {
         if (cleanup.stats.errors.length > 0) {
           console.error(`Cleanup errors during ${sig}: ${cleanup.stats.errors.join("; ")}`);
@@ -1042,6 +1074,9 @@ async function main() {
 
       const parentDir = mkdtempSync(join(tmpdir(), "brainfs-coloc-"));
       const mntDir = join(parentDir, "ws");
+      mkdirSync(mntDir, { recursive: true });
+      const canonicalMntDir = realpathSync(mntDir);
+      const runtimeDir = mountRuntimeDirFor(canonicalMntDir);
       const mountEnv = {
         PATH: `/usr/bin:/bin:/usr/sbin:/sbin`,
         HOME: parentDir,
@@ -1051,27 +1086,27 @@ async function main() {
         BRAINFS_REFRESH_TOKEN: localTok.refreshToken,
       };
 
-      let mounted = false;
       const releaseMount = cleanup.register(
         "local-mount",
         async () => {
-          if (existsSync(mntDir)) {
-            try {
-              execFileSync(localBin, ["unmount", "--force", mntDir], {
-                env: mountEnv,
-                stdio: "ignore",
-              });
-            } catch (unmountErr) {
-              if (mounted) throw unmountErr;
-            }
-            const realMnt = existsSync(mntDir) ? realpathSync(mntDir) : mntDir;
-            const mountTable = execFileSync("mount", [], { encoding: "utf8" });
-            if (mountTable.includes(` on ${mntDir} `) || mountTable.includes(` on ${realMnt} `)) {
-              throw new Error(`Mountpoint ${mntDir} remained active in kernel mount table`);
-            }
-            mounted = false;
+          try {
+            execFileSync(localBin, ["unmount", "--force", mntDir], {
+              env: mountEnv,
+              stdio: "ignore",
+            });
+          } catch {
+            // Daemon may not have mounted yet or may have unmounted itself on terminal SIGINT;
+            // the kernel mount-table check below is authoritative.
+          }
+          const mountTable = execFileSync("mount", [], { encoding: "utf8" });
+          if (
+            mountTable.includes(` on ${mntDir} `) ||
+            mountTable.includes(` on ${canonicalMntDir} `)
+          ) {
+            throw new Error(`Mountpoint ${mntDir} remained active in kernel mount table`);
           }
           rmSync(parentDir, { recursive: true, force: true });
+          rmSync(runtimeDir, { recursive: true, force: true });
         },
         "localMountsUnmounted",
       );
@@ -1079,7 +1114,6 @@ async function main() {
       try {
         const mt0 = performance.now();
         execFileSync(localBin, ["mount", "--daemon", mntDir], { env: mountEnv });
-        mounted = true;
         results.coLocatedMount.mountAttachMs = Number((performance.now() - mt0).toFixed(2));
 
         const c0 = performance.now();
@@ -1203,15 +1237,12 @@ async function main() {
       results.vercel.coldCreateMs = Number((performance.now() - vBootT0).toFixed(2));
 
       let vsbStoppedBySnapshot = false;
-      const releaseVsb = cleanup.register(
-        "vercel-sandbox-a",
-        async () => {
-          if (!vsbStoppedBySnapshot) {
-            await vsb.stop({ blocking: true });
-          }
-        },
-        "vercelSandboxesStopped",
-      );
+      const releaseVsb = cleanup.register("vercel-sandbox-a", async () => {
+        if (!vsbStoppedBySnapshot) {
+          await vsb.stop({ blocking: true });
+          cleanup.stats.vercelSandboxesStopped += 1;
+        }
+      });
 
       let releaseSnapshot = async () => {};
       let releaseVsbFromSnap = async () => {};

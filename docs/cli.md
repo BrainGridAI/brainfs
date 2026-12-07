@@ -54,14 +54,14 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 | `--max-ram-mb <MB>` | `256` | Maximum pinned RAM snapshot bytes before returning `ENOSPC`. |
 | `--max-cache-mb <MB>` | `2048` | Local on-disk content-addressed blob cache ceiling with cold LRU eviction. |
 | `--max-inflight-fetches <N>` | `64` | Maximum concurrent gateway blob downloads. |
-| `-- <SUBCOMMAND>...` | none | On Linux when `geteuid() != 0`, enters an unprivileged user and mount namespace (`CLONE_NEWUSER \| CLONE_NEWNS`), mounts FUSE3, runs `<SUBCOMMAND>...`, flushes dirty writes, and unmounts on exit. |
+| `-- <SUBCOMMAND>...` | none | Runs `<SUBCOMMAND>...`, flushes dirty writes, and unmounts on exit. On Linux when `geteuid() != 0`, attempts an unprivileged user and mount namespace (`CLONE_NEWUSER \| CLONE_NEWNS`) FUSE3 mount first, falling back automatically to `sync --watch` if the container sentry denies FUSE `mount(2)`. |
 
 Companion lifecycle commands:
 
 - `brainfs sync <DIR> [--watch] [--daemon]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
 - `brainfs flush [MOUNTPOINT] [--json]`: forces an immediate atomic commit of all dirty local writes and prints `{ ok, headCommitId, dirtyFiles }`.
 - `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes }` over the local Unix control socket.
-- `brainfs unmount [--force] <MOUNTPOINT>`: flushes pending writes (`--force` skips the flush failure check when the gateway is unreachable), unmounts `<MOUNTPOINT>`, and stops the background daemon.
+- `brainfs unmount [--force] <MOUNTPOINT>`: flushes pending writes (unless `--force` is passed, which skips the flush and preserves uncommitted staging data plus `dirty_marker` on disk), unmounts `<MOUNTPOINT>`, and stops the background daemon.
 
 ## `.brainfsignore` rules
 

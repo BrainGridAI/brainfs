@@ -180,6 +180,8 @@ Comparing `Base` (`v0.1.0` at `7317cd4`) against `Now` (`0799dfc`), seeding `5,0
 | W9 | 8-Agent Concurrent Burst 8x25 (5,000 files) | 783.29 | 75.34 | **10.4x** | 86.83 | 2654.6 files/s | 3024 -> 16 |
 | B1 | 100-File Batch Read `fs.readFiles` (vs W3 Base) | 206.39 | 2.43 | **84.9x** | 2.71 | 41152.3 reads/s | 600 -> 1 |
 
+`W1` through `W9` execute in alternating same-window A/B order (`--ab --ab-ref 7317cd4`); `B1` pairs `7317cd4`'s `W3` `100`-file point-read baseline with `HEAD`'s `fs.readFiles` from `pnpm bench:scale` (`p95 2.91 ms` at `25,000` files, `2.71 ms` at `5,000` files) because `7317cd4` predates `fs.readFiles`.
+
 ### Scaling from 1,000 to 25,000 files
 
 In a standalone multi-scale run (`pnpm bench:scale`), workspace seeding completes in `250.8 ms` on `1,000` files (`3,987 files/s`), `981.6 ms` on `5,000` files (`5,094 files/s`), and `3,303.0 ms` on `25,000` files (`7,569 files/s`).
@@ -203,7 +205,7 @@ Across a `25x` larger workspace (`1,000 -> 25,000` files), non-gateway workloads
 
 ### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox
 
-Agent workflows run file I/O in two places: on the host orchestrator (AI SDK tool turns reading files, editing code, and committing workspace changes without booting a VM) and inside a live cloud sandbox (compilers, test runners, and POSIX tools reading and writing `/workspace`). Each figure below reports the `p50` (`p95`) across `5` timed runs after `1` warmup (`3` timed runs on `100`-file remote SDK batches):
+Agent workflows run file I/O in two places: on the host orchestrator (AI SDK tool turns reading files, editing code, and committing workspace changes without booting a VM) and inside a live cloud sandbox (compilers, test runners, and POSIX tools reading and writing `/workspace`). Repeated read/write cells report `p50` (`p95`) across `5` timed runs after `1` warmup (`3` timed runs on `100`-file batch calls); sandbox boot, mount attach, cold first-open read, SSE delivery, and `snapshot()` cells report single-run end-to-end wall time (including `runCommand`/`exec` control-plane round trips):
 
 - Host store (`us-west`): Apple Silicon macOS + Docker `pgvector/pgvector:pg17` over loopback TCP + `--release` `napi-rs` native addon (`SHA-256` verification, workspace quotas, path claims, and `expected_sha256` CAS checks active).
 - Co-located Mount Gateway baseline: Apple Silicon macOS `NFSv3` mount (`brainfs mount --daemon`) against a local loopback HTTP gateway (`< 0.2 ms` HTTP RTT), modeling a Mount Gateway deployed in the same region as your sandboxes.
@@ -212,11 +214,11 @@ Agent workflows run file I/O in two places: on the host orchestrator (AI SDK too
 
 #### 1. Host orchestrator / AI turn read and write
 
-When your AI agent reads context, searches code, or writes a multi-file patch from your Node.js backend, `brainfs` executes over loopback TCP to Postgres (`0 ms` VM boot), whereas `sandbox.fs` and `sb.filesystem` cross the WAN into a booted cloud sandbox VM:
+When your AI agent reads context, searches code, or writes a multi-file patch from your Node.js backend, `brainfs` executes over loopback TCP (or same-VPC TCP in production) to Postgres (`< 0.2 ms` loopback RTT, `0 ms` VM boot), whereas `sandbox.fs` and `sb.filesystem` cross the WAN (`~76 ms` to `~147 ms` RTT here) into a booted cloud sandbox VM on every SDK call. The observed ratio below reflects eliminating per-call WAN control-plane round trips and VM boot:
 
-| Operation | `brainfs` Host SDK (Postgres CAS) | Vercel Sandbox SDK (`sandbox.fs` / `writeFiles`) | Modal Sandbox SDK (`sb.filesystem` on `/mnt/vol`) | `brainfs` Speedup |
+| Operation | `brainfs` Host SDK (Postgres CAS) | Vercel Sandbox SDK (`sandbox.fs` / `writeFiles`) | Modal Sandbox SDK (`sb.filesystem` on `/mnt/vol`) | Observed Ratio (local PG vs WAN API) |
 | --- | ---: | ---: | ---: | --- |
-| Workspace attach + `beginTurn` | **4.64 ms** (`p95 6.23 ms`, warm pool, `0 ms` VM boot) | `361.06 ms` (`Sandbox.create`) | `647.88 ms` (`sandboxes.create` + Volume) | **77.8x** vs Vercel · **139.6x** vs Modal |
+| Workspace attach + `beginTurn` | **4.64 ms** (`p95 6.23 ms`, `BrainFs.open` + `beginTurn`, `0 ms` VM boot) | `361.06 ms` (`Sandbox.create`) | `647.88 ms` (`sandboxes.create` + Volume) | **77.8x** vs Vercel · **139.6x** vs Modal |
 | Read 1 file (`4 KiB`) | **0.44 ms** (`p95 0.50 ms`) | `143.12 ms` (`p95 183.45 ms`) | `112.00 ms` (`p95 113.81 ms`) | **325.3x** vs Vercel · **254.5x** vs Modal |
 | Read 1 file (`256 KiB`) | **2.40 ms** (`p95 2.48 ms`) | `157.34 ms` (`p95 173.44 ms`) | `118.40 ms` (`p95 119.92 ms`) | **65.6x** vs Vercel · **49.3x** vs Modal |
 | Read 100 files (`100 x 4 KiB`) | **3.86 ms** (`25,907 files/s`, `p95 6.27 ms`) | `966.75 ms` (`103.4 files/s`, 16-way conc.) | `913.33 ms` (`109.5 files/s`, 16-way conc.) | **250.5x** vs Vercel · **236.6x** vs Modal |
@@ -244,7 +246,7 @@ Inside Vercel's Firecracker microVM, `brainfs mount --daemon /workspace` attache
 
 #### 3. Inside live Modal Sandbox (gVisor + Modal Volume)
 
-In Modal (`4.19.0-gvisor`), non-root single-command builds (`geteuid() != 0`, `brainfs mount /workspace -- <cmd>`) enter a `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 namespace (see [docs/cli.md](docs/cli.md)), while default root containers (`geteuid() == 0`) and multi-exec `brainfs mount --auto --daemon /workspace` run `sync --watch`, batch-hydrating the workspace onto Modal's in-RAM container overlayfs in `1,333.98 ms` over the `146.92 ms` WAN tunnel. Once hydrated, warm reads hit native overlayfs directly (`3.7x` to `6.5x` faster than Modal Volume FUSE), while local `--auto` writes stage onto overlayfs before `brainfs flush` commits them to Postgres:
+In Modal (`4.19.0-gvisor`), `brainfs mount /workspace -- <cmd>` attempts an unprivileged `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 mount when `geteuid() != 0` and falls back automatically to `sync --watch` when gVisor's sentry denies FUSE `mount(2)` (`EPERM`, see [docs/cli.md](docs/cli.md)); both single-command and multi-exec `brainfs mount --auto --daemon /workspace` batch-hydrate the workspace onto Modal's in-RAM container overlayfs (`1,333.98 ms` over the `146.92 ms` WAN tunnel). Once hydrated, warm reads hit native overlayfs directly (`3.7x` to `6.5x` faster than Modal Volume FUSE), while local `--auto` writes stage onto overlayfs before `brainfs flush` commits them to Postgres:
 
 | In-Sandbox Operation (`python3`) | Modal `/tmp` OverlayFS (ephemeral) | Modal `Volume` (`/mnt/vol`, persistent) | `brainfs mount --auto` (`sync --watch`) |
 | --- | ---: | ---: | ---: |
@@ -255,15 +257,15 @@ In Modal (`4.19.0-gvisor`), non-root single-command builds (`geteuid() != 0`, `b
 | Local write 1 file (`4 KiB`) | `0.02 ms` (`p95 0.05 ms`, `fsync`) | `0.33 ms` (`p95 0.34 ms`, `fsync`) | `0.02 ms` (`p95 0.02 ms`, staged write) |
 | Local write 1 file (`256 KiB`) | `0.09 ms` (`p95 0.10 ms`, `fsync`) | `0.55 ms` (`p95 0.71 ms`, `fsync`) | `0.15 ms` (`p95 0.16 ms`, staged write) |
 | Local write 100 files (`100 x 4 KiB`) | `3.13 ms` (`p95 7.32 ms`, `fsync`) | `25.84 ms` (`p95 27.08 ms`, `sync -f`) | `4.39 ms` (`p95 4.46 ms`, staged write) |
-| Durable commit 1 file (`4 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | **179.84 ms** (`flush` over `146.92 ms` WAN · `22.42 ms` co-located) |
-| Durable commit 1 file (`256 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | **216.50 ms** (`flush` over `146.92 ms` WAN · `29.57 ms` co-located) |
-| Durable commit 100 files (`100 x 4 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | **262.31 ms** (`flush` over `146.92 ms` WAN · `336.11 ms` co-located) |
+| Durable commit 1 file (`4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **179.84 ms** (`flush` over `146.92 ms` WAN · `22.42 ms` co-located) |
+| Durable commit 1 file (`256 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **216.50 ms** (`flush` over `146.92 ms` WAN · `29.57 ms` co-located) |
+| Durable commit 100 files (`100 x 4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **262.31 ms** (`flush` over `146.92 ms` WAN · `336.11 ms` co-located) |
 
-Vercel `sandbox.snapshot()` takes `2,273.25 ms` (`2,820.86 ms` end-to-end with restore) and stops the source VM. In `modal@0.9.0`, `ModalClient` mounts volumes with `allowBackgroundCommits: true` and exposes zero JavaScript `commit()` or `reload()` RPCs, so a file written and `fsync`ed in Sandbox A remained invisible to a second running Sandbox B after `6,044.67 ms`. `brainfs flush` commits atomically to Postgres in `22.42 ms` (`4 KiB` co-located) or `160.04 ms` to `179.84 ms` (cross-country WAN) with immediate `expected_sha256` CAS visibility across every host turn and mounted sandbox.
+Vercel `sandbox.snapshot()` takes `2,273.25 ms` (`2,820.86 ms` end-to-end with restore) and stops the source VM. In `modal@0.9.0`, `ModalClient` mounts volumes with `allowBackgroundCommits: true` and exposes zero JavaScript `commit()` or `reload()` RPCs, so a file written and `fsync`ed in Sandbox A remained unpropagated to an already-running Sandbox B after `6,044.67 ms`. `brainfs flush` commits atomically to Postgres in `22.42 ms` (`4 KiB` co-located) or `160.04 ms` to `179.84 ms` (cross-country WAN) with immediate `expected_sha256` CAS visibility across every host turn and mounted sandbox.
 
 On `100 x 4 KiB` commits, Linux FUSE3 inside Vercel (`239.82 ms` over `75.81 ms` WAN) finishes faster than the co-located macOS `NFSv3` mount (`336.11 ms` over `< 0.2 ms` loopback); both OS and mount protocol differ here, as Linux FUSE3 tracks dirty inodes in memory while the macOS `NFSv3` path reconciles staged directory state.
 
-Built-in ignore defaults (`node_modules`, `.next`, `target`, `.git/objects/pack/tmp_*`, `.brainfs.tmp.*`, `*.brainfs-conflict`, and macOS `._*` sidecars) and custom `.brainfsignore` rules (such as `dist` or `.cache`) stay unsaved and unshared on local scratch disk, running at raw ephemeral disk speed (`0.02 ms` to `22.00 ms` on Vercel ext4 and `0.02 ms` to `3.13 ms` on Modal overlayfs) while `brainfs` versions `.git` refs, source files, and configs in Postgres.
+Built-in ignore defaults (`node_modules`, `.next`, `target`, `.git/objects/pack/tmp_*`, `.brainfs.tmp.*`, `*.brainfs-conflict`, and macOS `._*` sidecars) and custom `.brainfsignore` rules (such as `dist` or `.cache`) bypass gateway uploads, Postgres storage, and remote hydration, staying purely local inside the mount or sync directory while `brainfs` versions `.git` refs, source files, and configs in Postgres.
 
 ### Reproduce these numbers locally
 
@@ -521,12 +523,12 @@ brainfs serve \
 Cloud sandbox runtimes differ sharply in how their hypervisor or container sentry exposes `/dev/fuse` and `mount(2)`. `brainfs` handles all three Linux regimes from a single static `musl` binary with zero OS package installs (`apt`/`dnf` `fuse3` is never required):
 
 1. Kernel FUSE3 (`brainfs mount --daemon /workspace`): when `geteuid() == 0` with `CAP_SYS_ADMIN` (Firecracker microVMs), `brainfs` opens `/dev/fuse` and invokes `mount(2)` directly.
-2. Unprivileged namespace FUSE3 (`brainfs mount /workspace -- <cmd...>`): when `geteuid() != 0` and `/dev/fuse` + user namespaces are enabled without init-namespace `CAP_SYS_ADMIN` (gVisor sandboxes run as a non-root user), `brainfs` calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)`, maps your UID/GID, mounts FUSE3 for the child process tree, and flushes on exit.
+2. Unprivileged namespace FUSE3 (`brainfs mount /workspace -- <cmd...>`): when `geteuid() != 0` and `/dev/fuse` + user namespaces are enabled without init-namespace `CAP_SYS_ADMIN`, `brainfs` calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)` and attempts FUSE3 for the child process tree, falling back automatically to `sync --watch` if the container sentry denies FUSE `mount(2)`, and flushes on exit.
 3. Automatic watch-sync fallback (`brainfs mount --auto --daemon /workspace`): when a container drops `/dev/fuse` (`ENOENT`), blocks `mount(2)` across independent `exec` sessions (`EPERM`), or omits FUSE (`ENOSYS`), `--auto` transitions transparently to `brainfs sync --watch` (`notify` + CAS commits + SSE `Last-Event-ID`).
 
 ### 1. Modal Sandboxes
 
-Modal Sandboxes run on gVisor (`4.19.0-gvisor`). In the initial namespace, `/dev/fuse` is present while `CAP_SYS_ADMIN` is dropped (`mount(2)` returns `EPERM`), and `unshare(CLONE_NEWUSER | CLONE_NEWNS)` is permitted per process tree when `geteuid() != 0`. Run `brainfs mount /mnt/ws -- <cmd>` as a non-root user (`su -s /bin/sh nobody` or a non-root `USER` image) for a self-contained FUSE3 build inside one `sb.exec` call, or run `brainfs mount --auto --daemon /workspace` when sharing `/workspace` across multiple sequential `sb.exec` calls.
+Modal Sandboxes run on gVisor (`4.19.0-gvisor`). In the initial namespace, `/dev/fuse` is present while `CAP_SYS_ADMIN` is dropped (`mount(2)` returns `EPERM`). Use `brainfs mount /mnt/ws -- <cmd>` for a self-contained single-command build (attempts `unshare(CLONE_NEWUSER | CLONE_NEWNS)` + FUSE3 when `geteuid() != 0` and falls back automatically to `sync --watch` when gVisor's sentry denies FUSE `mount(2)`, flushing on exit), or run `brainfs mount --auto --daemon /workspace` when sharing `/workspace` across multiple sequential `sb.exec` calls.
 
 ```ts
 import { mintGatewayToken } from "brainfs/gateway";
@@ -556,7 +558,7 @@ try {
   await sb.filesystem.copyFromLocal("./brainfs-linux-x86_64-musl", "/usr/local/bin/brainfs");
   await (await sb.exec(["sh", "-lc", "chmod 0755 /usr/local/bin/brainfs && mkdir -p -m 0777 /mnt/ws"])).wait();
 
-  // Option A: Non-root single-command userns FUSE3 mount (geteuid() != 0 -> CLONE_NEWUSER | CLONE_NEWNS)
+  // Option A: Single-command subshell mount (tries userns FUSE3 when geteuid() != 0, falls back to sync --watch on gVisor EPERM, flushes on exit)
   const oneShot = await sb.exec([
     "su",
     "-s",

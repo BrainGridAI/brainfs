@@ -146,6 +146,7 @@ async function resolveVercelCredentials(): Promise<{
   }
   const cliDirs = [
     join(homedir(), "Library/Application Support/com.vercel.cli"),
+    join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "com.vercel.cli"),
     join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "com.vercel.cli"),
   ];
   let token = process.env.VERCEL_TOKEN || process.env.VERCEL_OIDC_TOKEN || "";
@@ -208,13 +209,22 @@ function resolveModalClient(): ModalClient {
     const raw = readFileSync(modalTomlPath, "utf8");
     const sectionBlocks = raw.split(/\n(?=\[)/g);
     const wantedProfile = process.env.MODAL_PROFILE ? `[${process.env.MODAL_PROFILE}]` : "";
+    if (wantedProfile) {
+      const explicitBlock = sectionBlocks.find((b) => b.trimStart().startsWith(wantedProfile));
+      if (!explicitBlock) {
+        throw new Error(`MODAL_PROFILE '${process.env.MODAL_PROFILE}' not found in ~/.modal.toml`);
+      }
+      const idMatch = explicitBlock.match(/token_id\s*=\s*"([^"]+)"/);
+      const secretMatch = explicitBlock.match(/token_secret\s*=\s*"([^"]+)"/);
+      if (!idMatch?.[1] || !secretMatch?.[1]) {
+        throw new Error(
+          `MODAL_PROFILE '${process.env.MODAL_PROFILE}' is missing token_id/token_secret`,
+        );
+      }
+      return new ModalClient({ tokenId: idMatch[1], tokenSecret: secretMatch[1] });
+    }
     const chosen =
-      (wantedProfile
-        ? sectionBlocks.find((b) => b.trimStart().startsWith(wantedProfile))
-        : undefined) ??
-      sectionBlocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ??
-      sectionBlocks[0] ??
-      "";
+      sectionBlocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ?? sectionBlocks[0] ?? "";
     const idMatch = chosen.match(/token_id\s*=\s*"([^"]+)"/);
     const secretMatch = chosen.match(/token_secret\s*=\s*"([^"]+)"/);
     if (idMatch?.[1] && secretMatch?.[1]) {
@@ -1669,6 +1679,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
             failed: number;
             errors: string[];
             containersRemoved: number;
+            tunnelsStopped: number;
+            gatewaysClosed: number;
+            localMountsUnmounted: number;
             snapshotsDeleted: number;
             vercelSandboxesStopped: number;
             modalSandboxesTerminated: number;
@@ -1709,8 +1722,11 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(report.cleanup.failed).toBe(0);
         expect(report.cleanup.errors).toEqual([]);
         expect(report.cleanup.containersRemoved).toBe(1);
+        expect(report.cleanup.tunnelsStopped).toBe(1);
+        expect(report.cleanup.gatewaysClosed).toBe(1);
+        expect(report.cleanup.localMountsUnmounted).toBe(1);
         expect(report.cleanup.snapshotsDeleted).toBe(1);
-        expect(report.cleanup.vercelSandboxesStopped).toBeGreaterThanOrEqual(2);
+        expect(report.cleanup.vercelSandboxesStopped).toBe(1);
         expect(report.cleanup.modalSandboxesTerminated).toBeGreaterThanOrEqual(2);
         expect(report.cleanup.modalVolumesClosed).toBe(1);
         expect(report.cleanup.modalClientsClosed).toBe(1);
