@@ -347,6 +347,21 @@ impl LoopbackNfsFs {
 }
 
 fn map_io_err(err: std::io::Error) -> nfsstat3 {
+    // NFSv3 has its own code for these errors. With NFS3ERR_IO the client reports EIO, and a
+    // recursive delete that waits for ENOTEMPTY from rmdir of a full directory stops.
+    match err.raw_os_error() {
+        Some(libc::ENOTEMPTY) => return nfsstat3::NFS3ERR_NOTEMPTY,
+        Some(libc::ENOTDIR) => return nfsstat3::NFS3ERR_NOTDIR,
+        Some(libc::EISDIR) => return nfsstat3::NFS3ERR_ISDIR,
+        Some(libc::ENAMETOOLONG) => return nfsstat3::NFS3ERR_NAMETOOLONG,
+        Some(libc::EXDEV) => return nfsstat3::NFS3ERR_XDEV,
+        Some(libc::ENOSPC) => return nfsstat3::NFS3ERR_NOSPC,
+        Some(libc::EDQUOT) => return nfsstat3::NFS3ERR_DQUOT,
+        Some(libc::EROFS) => return nfsstat3::NFS3ERR_ROFS,
+        Some(libc::EFBIG) => return nfsstat3::NFS3ERR_FBIG,
+        Some(libc::EMLINK) => return nfsstat3::NFS3ERR_MLINK,
+        _ => {}
+    }
     match err.kind() {
         std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
         std::io::ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
@@ -1270,6 +1285,16 @@ pub async fn mount_nfs_macos(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmdir_of_a_full_directory_answers_notempty_not_io() {
+        let code = |errno: i32| map_io_err(std::io::Error::from_raw_os_error(errno)) as u32;
+        assert_eq!(code(libc::ENOTEMPTY), nfsstat3::NFS3ERR_NOTEMPTY as u32);
+        assert_eq!(code(libc::ENOTDIR), nfsstat3::NFS3ERR_NOTDIR as u32);
+        assert_eq!(code(libc::ENOENT), nfsstat3::NFS3ERR_NOENT as u32);
+        assert_eq!(code(libc::EACCES), nfsstat3::NFS3ERR_ACCES as u32);
+        assert_eq!(code(libc::EIO), nfsstat3::NFS3ERR_IO as u32);
+    }
 
     fn build_auth_unix_call(xid: u32, prog: u32, vers: u32, proc_num: u32, uid: u32) -> Vec<u8> {
         // AUTH_UNIX body: stamp=1, machinename="mac" (len 3 -> padded 4), uid, gid=20, gids_len=0
