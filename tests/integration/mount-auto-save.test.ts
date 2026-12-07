@@ -769,6 +769,27 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
         });
       },
     );
+
+    it.runIf(h.linux)(
+      "BFS-17 AC17.3: rename notes/a.txt to notes/b.txt while a tracked notes/a.txt is open",
+      async () => {
+        await withMount(h, "ac17-3", { seed: { "notes/a.txt": "hello\n" } }, async (m) => {
+          const writer = await holdOpen(m, "notes/a.txt", "", "more\n");
+          const mv = await m.h.sh('mv "$1/notes/a.txt" "$1/notes/b.txt"', m.env, [m.dir]);
+          expect(mv.code, mv.stderr).toBe(0);
+          await sleep(2500);
+          // The workspace keeps the old path until the whole rename commits.
+          expect(await m.workspaceText("notes/a.txt"), await m.daemonLog()).toBe("hello\n");
+          expect(await m.workspaceText("notes/b.txt")).toBeNull();
+          await writer.release();
+          await waitUntil(
+            async () => (await m.workspaceText("notes/b.txt")) === "hello\nmore\n",
+            2500,
+          );
+          expect(await m.workspaceText("notes/a.txt")).toBeNull();
+        });
+      },
+    );
   });
 
   describe("BFS-17 AC7: A conflicting remote commit keeps the local edit", () => {
