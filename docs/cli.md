@@ -64,6 +64,8 @@ Companion lifecycle commands:
 - `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes, autoSyncMs, lastAutoSyncError }` over the local Unix control socket. `autoSyncMs` is the quiet period in use (`0` when background saves are off). `lastAutoSyncError` is `null` after a successful save, else the message of the last failed background save. A failed save keeps the files dirty and tries again after 1, 2, 4, 8 and 16 s, then every 30 s.
 - `brainfs unmount <MOUNTPOINT>`: flushes pending writes, unmounts `<MOUNTPOINT>`, and stops the background daemon.
 
+When a background save meets a newer remote version of the same path, the mount shows the remote content at `<path>` and keeps your local content at `<path>.brainfs-conflict`, or at `<path>.<8 hex>.brainfs-conflict` when that name exists. The backup stays on the mount and is never uploaded. A local delete that meets a remote change keeps no backup. While a process holds `<path>` open for writing, the mount waits for the close before it replaces the file.
+
 ## `.brainfsignore` rules
 
 When `.brainfsignore` is present at the workspace root, matching paths stay writable on local scratch disk (`mmap` and `rename` work at native filesystem speed for `git`, `cargo`, and package managers) without uploading ephemeral build or index files to Postgres. Built-in defaults always ignore `.git`, `node_modules`, `target`, `.git/objects/pack/tmp_*`, and macOS `._*` AppleDouble sidecars.

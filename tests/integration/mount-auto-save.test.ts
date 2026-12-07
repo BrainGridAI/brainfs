@@ -442,15 +442,16 @@ async function withMount(
 }
 
 /**
- * A process in the harness that opens `rel` for appending, writes `first`, and keeps the file
- * open until `release()`. Then it writes `last` (when given) to the same descriptor and closes
- * it. Linux FUSE3 only.
+ * A process in the harness that opens `rel` for appending (or truncates it), writes `first`, and
+ * keeps the file open until `release()`. Then it writes `last` (when given) to the same
+ * descriptor and closes it. Linux FUSE3 only.
  */
 async function holdOpen(
   m: MountedWorkspace,
   rel: string,
   first: string,
   last = "",
+  truncate = false,
 ): Promise<{ release: () => Promise<void>; closed: () => Promise<boolean> }> {
   const id = randomUUID().slice(0, 8);
   const gate = `/tmp/gate-${id}`;
@@ -458,7 +459,7 @@ async function holdOpen(
   await m.h.shDetached(
     [
       'mkdir -p "$(dirname "$1/$2")"',
-      'exec 3>>"$1/$2"',
+      truncate ? 'exec 3>"$1/$2"' : 'exec 3>>"$1/$2"',
       'printf "%s" "$3" >&3',
       'while [ ! -e "$5" ]; do sleep 0.05; done',
       'printf "%s" "$4" >&3',
@@ -709,6 +710,58 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
         });
       },
     );
+  });
+
+  describe("BFS-17 AC7: A conflicting remote commit keeps the local edit", () => {
+    const rows: Array<{
+      n: number;
+      local: "change" | "create" | "delete";
+      backup: string | null;
+    }> = [
+      { n: 1, local: "change", backup: "local" },
+      { n: 2, local: "create", backup: "local" },
+      { n: 3, local: "delete", backup: null },
+    ];
+    it.each(rows)("BFS-17 AC7.$n: the operator's $local meets a remote commit", async (row) => {
+      const seed: Record<string, string> =
+        row.local === "create" ? { "README.md": "# kernos\n" } : { "other/x.txt": "base" };
+      await withMount(h, `ac7-${row.n}`, { seed }, async (m) => {
+        if (row.local === "delete") {
+          const rm = await m.h.sh('rm "$1/other/x.txt"', m.env, [m.dir]);
+          expect(rm.code, rm.stderr).toBe(0);
+        } else {
+          await m.write("other/x.txt", "local");
+        }
+        const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: `ac7-${row.n}` });
+        await remote.writeFile("other/x.txt", "remote");
+        await remote.commit("remote agent writes other/x.txt");
+        await sleep(3000);
+
+        expect(await m.read("other/x.txt"), await m.daemonLog()).toBe("remote");
+        expect(await m.read("other/x.txt.brainfs-conflict")).toBe(row.backup);
+        expect(await m.workspaceText("other/x.txt.brainfs-conflict")).toBeNull();
+        expect(await m.workspaceText("other/x.txt")).toBe("remote");
+      });
+    });
+  });
+
+  it.runIf(h.linux)("BFS-17 AC18: A conflict waits for the open writer", async () => {
+    await withMount(h, "ac18", { seed: { "other/x.txt": "base\n" } }, async (m) => {
+      const writer = await holdOpen(m, "other/x.txt", "local-1\n", "local-2\n", true);
+      const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac18" });
+      await remote.writeFile("other/x.txt", "remote\n");
+      await remote.commit("remote agent writes other/x.txt");
+      await sleep(1500);
+      // The open file is never replaced while its writer holds it.
+      expect(await m.read("other/x.txt")).toBe("local-1\n");
+      await writer.release();
+      await sleep(3000);
+      expect(await m.read("other/x.txt.brainfs-conflict"), await m.daemonLog()).toBe(
+        "local-1\nlocal-2\n",
+      );
+      expect(await m.read("other/x.txt")).toBe("remote\n");
+      expect(await m.workspaceText("other/x.txt")).toBe("remote\n");
+    });
   });
 
   it("BFS-17 AC10: Flush right after a write saves at once and only once", async () => {

@@ -82,6 +82,8 @@ pub enum AutoSyncOutcome {
     /// A rename or a lazy download changed the tree during the scan: try again soon.
     Busy,
     ConflictResolved,
+    /// A conflicting path has an open writer: its close starts the next save.
+    ConflictDeferred,
     Failed(String),
 }
 
@@ -145,7 +147,8 @@ impl SaveSchedule {
         match outcome {
             AutoSyncOutcome::Committed
             | AutoSyncOutcome::Nothing
-            | AutoSyncOutcome::ConflictResolved => self.mark_saved(started_gen),
+            | AutoSyncOutcome::ConflictResolved
+            | AutoSyncOutcome::ConflictDeferred => self.mark_saved(started_gen),
             AutoSyncOutcome::Busy => {
                 self.retry_at = Some(now + quiet);
             }
@@ -235,6 +238,27 @@ struct PathIoState {
 struct PathIoCoord {
     state: Mutex<PathIoState>,
     cvar: Condvar,
+}
+
+/// The local content of a path at the time of a conflict.
+#[derive(Debug, PartialEq, Eq)]
+enum LocalVersion {
+    Missing,
+    Symlink(String),
+    File(Vec<u8>, u32),
+}
+
+fn read_local_version(work_dir: &Path, rel: &str) -> Result<LocalVersion, String> {
+    match lstat_confined(work_dir, rel) {
+        Err(_) => Ok(LocalVersion::Missing),
+        Ok(st) if st.is_symlink => readlink_confined(work_dir, rel)
+            .map(|(target, _)| LocalVersion::Symlink(target))
+            .map_err(|e| format!("read the local link failed: {e}")),
+        Ok(st) if st.is_reg => read_confined_regular_file(work_dir, rel)
+            .map(|(bytes, fstat, _)| LocalVersion::File(bytes, fstat.file_mode() as u32))
+            .map_err(|e| format!("read the local file failed: {e}")),
+        Ok(_) => Err("the local path is not a file or a link".to_string()),
+    }
 }
 
 pub struct OpenWriteGuard<'a> {
@@ -2473,124 +2497,170 @@ impl WorkspaceStagingDaemon {
         if err.contains(FLUSH_BUSY_ERROR) {
             return AutoSyncOutcome::Busy;
         }
-        // If one file hit a CAS conflict during background auto-sync, preserve the local edit
-        // at `<path>.brainfs-conflict` via confined `*at` descriptors and adopt the remote entry.
+        // If one file hit a CAS conflict during background auto-sync, keep the local edit in a
+        // local backup and show the remote version at the path.
         if let Some(conflict_rel) = extract_cas_conflict_path(&err) {
             let clean_rel = conflict_rel.trim_matches('/').to_string();
             if validate_rel_segments(&clean_rel).is_err() {
                 return AutoSyncOutcome::Failed(err);
             }
-            let default_backup = format!("{clean_rel}.brainfs-conflict");
-            let backup_rel = if lstat_confined(&self.work_dir, &default_backup).is_ok() {
-                format!(
-                    "{clean_rel}.brainfs-conflict.{}",
-                    &Uuid::new_v4().simple().to_string()[..8]
-                )
-            } else {
-                default_backup
-            };
-            let mut backup_saved = false;
-            if validate_rel_segments(&backup_rel).is_ok() {
-                match lstat_confined(&self.work_dir, &clean_rel) {
-                    Ok(lstat) if lstat.is_symlink => {
-                        if let Ok((target, _)) = readlink_confined(&self.work_dir, &clean_rel)
-                            && let Ok(safe_t) = safe_relative_symlink_target(&backup_rel, &target)
-                            && symlink_confined(&self.work_dir, &backup_rel, &safe_t).is_ok()
-                        {
-                            backup_saved = true;
-                        }
-                    }
-                    Ok(lstat) if lstat.is_reg => {
-                        if let Ok((bytes, fstat, _)) =
-                            read_confined_regular_file(&self.work_dir, &clean_rel)
-                            && write_confined_file_with_mode(
-                                &self.work_dir,
-                                &backup_rel,
-                                &bytes,
-                                fstat.file_mode() as u32,
-                            )
-                            .is_ok()
-                        {
-                            backup_saved = true;
-                        }
-                    }
-                    Err(_) => {
-                        // Local file was deleted (delete-vs-modify conflict): nothing to back up on disk
-                        backup_saved = true;
-                    }
-                    _ => {}
-                }
-            }
-            if !backup_saved {
-                // Never overwrite or unlink a conflicted local file unless its backup succeeded!
-                self.keep_dirty();
-                return AutoSyncOutcome::Failed(format!(
-                    "conflict on '{clean_rel}': saving the local backup failed"
-                ));
-            }
-            if let Ok(snap) = self.client.fetch_tree(None).await {
-                let mut base = self.baseline.lock().await;
-                if let Some(remote_entry) = snap.entries.iter().find(|e| e.path == clean_rel) {
-                    if let Some(ref sym_target) = remote_entry.symlink_target {
-                        if let Ok(safe_target) =
-                            safe_relative_symlink_target(&clean_rel, sym_target)
-                            && let Ok((ms, mn)) =
-                                symlink_confined(&self.work_dir, &clean_rel, &safe_target)
-                        {
-                            self.clear_unhydrated(&clean_rel);
-                            base.insert(
-                                clean_rel,
-                                BaselineEntry {
-                                    sha256: remote_entry.sha256.clone(),
-                                    byte_size: remote_entry.byte_size,
-                                    mode: MODE_SYMLINK,
-                                    symlink_target: Some(safe_target),
-                                    mtime_secs: ms,
-                                    mtime_nsec: mn,
-                                },
-                            );
-                        }
-                    } else if let Ok(bytes) = self
-                        .client
-                        .fetch_blob_bytes(&remote_entry.sha256, None)
-                        .await
-                        && let Ok((ms, mn)) = write_confined_file_with_mode(
-                            &self.work_dir,
-                            &clean_rel,
-                            &bytes,
-                            remote_entry.mode as u32,
-                        )
-                    {
-                        let _ = self
-                            .core
-                            .cache()
-                            .put_clean_blob(&remote_entry.sha256, bytes.clone());
-                        self.clear_unhydrated(&clean_rel);
-                        base.insert(
-                            clean_rel,
-                            BaselineEntry {
-                                sha256: remote_entry.sha256.clone(),
-                                byte_size: bytes.len() as u64,
-                                mode: remote_entry.mode,
-                                symlink_target: None,
-                                mtime_secs: ms,
-                                mtime_nsec: mn,
-                            },
-                        );
-                    }
-                } else {
-                    unlink_confined(&self.work_dir, &clean_rel);
-                    self.clear_unhydrated(&clean_rel);
-                    base.remove(&clean_rel);
-                }
-                self.save_persisted_sync_baseline(&base);
-            }
-            return match self.flush_dirty("auto-sync-retry").await {
-                Ok(_) => AutoSyncOutcome::ConflictResolved,
-                Err(retry_err) => AutoSyncOutcome::Failed(retry_err),
-            };
+            return self.resolve_save_conflict(&clean_rel).await;
         }
         AutoSyncOutcome::Failed(err)
+    }
+
+    /// A background save met a newer remote version of `rel`. Keep the local content at
+    /// `<rel>.brainfs-conflict` (or `<rel>.<8 hex>.brainfs-conflict` when that name exists),
+    /// which the ignore rules keep on the mount, put the remote version at `rel`, and save the
+    /// other files again.
+    async fn resolve_save_conflict(&self, rel: &str) -> AutoSyncOutcome {
+        if self.has_open_write(rel) {
+            self.keep_dirty();
+            return AutoSyncOutcome::ConflictDeferred;
+        }
+
+        // Fetch the remote version first, so no network wait happens under the path guards.
+        let snap = match self.client.fetch_tree(None).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                self.keep_dirty();
+                return AutoSyncOutcome::Failed(format!("conflict on '{rel}': {e}"));
+            }
+        };
+        let remote_entry = snap.entries.iter().find(|e| e.path == rel).cloned();
+        let remote_bytes = match remote_entry.as_ref() {
+            Some(entry) if entry.symlink_target.is_none() => {
+                match self.client.fetch_blob_bytes(&entry.sha256, None).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        self.keep_dirty();
+                        return AutoSyncOutcome::Failed(format!("conflict on '{rel}': {e}"));
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let default_backup = format!("{rel}.brainfs-conflict");
+        let backup_rel = if lstat_confined(&self.work_dir, &default_backup).is_ok() {
+            format!(
+                "{rel}.{}.brainfs-conflict",
+                &Uuid::new_v4().simple().to_string()[..8]
+            )
+        } else {
+            default_backup
+        };
+        if validate_rel_segments(&backup_rel).is_err() {
+            self.keep_dirty();
+            return AutoSyncOutcome::Failed(format!(
+                "conflict on '{rel}': the backup name is not valid"
+            ));
+        }
+
+        let mut base = self.baseline.lock().await;
+        // No process can open the path or the backup for writing while these guards are held.
+        let Some(path_guard) = self.try_begin_remote_apply(rel) else {
+            self.keep_dirty();
+            return AutoSyncOutcome::ConflictDeferred;
+        };
+        let Some(backup_guard) = self.try_begin_remote_apply(&backup_rel) else {
+            self.keep_dirty();
+            return AutoSyncOutcome::ConflictDeferred;
+        };
+
+        let local = match read_local_version(&self.work_dir, rel) {
+            Ok(local) => local,
+            Err(e) => {
+                self.keep_dirty();
+                return AutoSyncOutcome::Failed(format!("conflict on '{rel}': {e}"));
+            }
+        };
+        let backup_saved = match &local {
+            LocalVersion::Missing => true,
+            LocalVersion::Symlink(target) => safe_relative_symlink_target(&backup_rel, target)
+                .is_ok_and(|safe_t| symlink_confined(&self.work_dir, &backup_rel, &safe_t).is_ok()),
+            LocalVersion::File(bytes, mode) => {
+                write_confined_file_with_mode(&self.work_dir, &backup_rel, bytes, *mode).is_ok()
+            }
+        };
+        if !backup_saved {
+            // Never overwrite or unlink a conflicted local file unless its backup succeeded.
+            self.keep_dirty();
+            return AutoSyncOutcome::Failed(format!(
+                "conflict on '{rel}': saving the local backup failed"
+            ));
+        }
+        // The local content must still be the content in the backup, else the replacement
+        // would lose an edit: keep the local file and try again at the next save.
+        if read_local_version(&self.work_dir, rel).ok().as_ref() != Some(&local) {
+            if !matches!(local, LocalVersion::Missing) {
+                unlink_confined(&self.work_dir, &backup_rel);
+            }
+            self.keep_dirty();
+            return AutoSyncOutcome::Busy;
+        }
+
+        match (&remote_entry, remote_bytes) {
+            (Some(entry), _) if entry.symlink_target.is_some() => {
+                let target = entry.symlink_target.as_deref().unwrap_or_default();
+                if let Ok(safe_target) = safe_relative_symlink_target(rel, target)
+                    && let Ok((ms, mn)) = symlink_confined(&self.work_dir, rel, &safe_target)
+                {
+                    self.clear_unhydrated(rel);
+                    base.insert(
+                        rel.to_string(),
+                        BaselineEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: entry.byte_size,
+                            mode: MODE_SYMLINK,
+                            symlink_target: Some(safe_target),
+                            mtime_secs: ms,
+                            mtime_nsec: mn,
+                        },
+                    );
+                }
+            }
+            (Some(entry), Some(bytes)) => {
+                if let Ok((ms, mn)) =
+                    write_confined_file_with_mode(&self.work_dir, rel, &bytes, entry.mode as u32)
+                {
+                    let _ = self
+                        .core
+                        .cache()
+                        .put_clean_blob(&entry.sha256, bytes.clone());
+                    self.clear_unhydrated(rel);
+                    base.insert(
+                        rel.to_string(),
+                        BaselineEntry {
+                            sha256: entry.sha256.clone(),
+                            byte_size: bytes.len() as u64,
+                            mode: entry.mode,
+                            symlink_target: None,
+                            mtime_secs: ms,
+                            mtime_nsec: mn,
+                        },
+                    );
+                }
+            }
+            _ => {
+                unlink_confined(&self.work_dir, rel);
+                self.clear_unhydrated(rel);
+                base.remove(rel);
+            }
+        }
+        self.save_persisted_sync_baseline(&base);
+        drop(backup_guard);
+        drop(path_guard);
+        drop(base);
+        // The kernel caches of the path and of the new backup are stale now.
+        self.notify_remote_path_updated(rel);
+        self.notify_remote_path_updated(&backup_rel);
+
+        match self.flush_dirty("auto-sync-retry").await {
+            Ok(_) => AutoSyncOutcome::ConflictResolved,
+            Err(retry_err) if retry_err.contains(FLUSH_BUSY_ERROR) => AutoSyncOutcome::Busy,
+            Err(retry_err) => AutoSyncOutcome::Failed(retry_err),
+        }
     }
 
     pub fn spawn_background_loops(
