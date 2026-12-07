@@ -336,8 +336,9 @@ fn read_local_stamp(work_dir: &Path, rel: &str) -> Option<LocalStamp> {
 
 /// What the close of a writer must start.
 struct WriterRelease {
-    /// A remote update of the path waits for the last writer.
-    reconcile: bool,
+    /// The paths whose remote update waited for this writer: the path, and the paths under it
+    /// that no writer holds.
+    reconcile: Vec<String>,
     /// A save skipped the path for an open writer.
     wake_save: bool,
 }
@@ -692,7 +693,7 @@ impl WorkspaceStagingDaemon {
             return;
         }
         let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        while st.applying_remote.contains(&cleaned) {
+        while Self::applying_at_or_under(&st, &cleaned) {
             st = self
                 .path_io
                 .cvar
@@ -719,7 +720,7 @@ impl WorkspaceStagingDaemon {
             return;
         }
         let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        while st.applying_remote.contains(&cleaned) {
+        while Self::applying_at_or_under(&st, &cleaned) {
             st = self
                 .path_io
                 .cvar
@@ -732,15 +733,14 @@ impl WorkspaceStagingDaemon {
 
     /// Release a handle counted by `inc_open_write_handle`, at the path the file has now.
     pub fn dec_open_write_handle(&self, handle: u64) {
-        let (rel, release) = {
+        let release = {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rel) = st.writer_handles.remove(&handle) else {
                 return;
             };
-            let release = Self::release_writer_locked(&mut st, &rel);
-            (rel, release)
+            Self::release_writer_locked(&mut st, &rel)
         };
-        self.after_writer_release(rel, release);
+        self.after_writer_release(release);
     }
 
     pub fn dec_open_write(&self, rel_path: &str) {
@@ -752,15 +752,15 @@ impl WorkspaceStagingDaemon {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::release_writer_locked(&mut st, cleaned)
         };
-        self.after_writer_release(cleaned.to_string(), release);
+        self.after_writer_release(release);
     }
 
-    fn after_writer_release(&self, rel: String, release: WriterRelease) {
+    fn after_writer_release(&self, release: WriterRelease) {
         if release.wake_save {
             self.note_local_activity();
         }
-        if release.reconcile {
-            self.spawn_deferred_reconcile(rel);
+        for path in release.reconcile {
+            self.spawn_deferred_reconcile(path);
         }
     }
 
@@ -795,10 +795,58 @@ impl WorkspaceStagingDaemon {
         } else {
             false
         };
+        let mut reconcile = Vec::new();
+        if dropped_to_zero {
+            if st.deferred_remote_sync.remove(cleaned) {
+                reconcile.push(cleaned.to_string());
+            }
+            // A remote apply under a directory waits while a rename holds the directory.
+            let prefix = format!("{cleaned}/");
+            let under: Vec<String> = st
+                .deferred_remote_sync
+                .range(prefix.clone()..)
+                .take_while(|k| k.starts_with(&prefix))
+                .filter(|k| !st.open_writers.get(k.as_str()).is_some_and(|&c| c > 0))
+                .cloned()
+                .collect();
+            for k in under {
+                st.deferred_remote_sync.remove(&k);
+                reconcile.push(k);
+            }
+        }
         WriterRelease {
-            reconcile: dropped_to_zero && st.deferred_remote_sync.remove(cleaned),
+            reconcile,
             wake_save: dropped_to_zero && st.waiting_on_close.remove(cleaned),
         }
+    }
+
+    /// True when a remote apply holds `rel` or a path under it. A rename of a directory waits
+    /// for it, so an apply never writes into a directory that a rename moved.
+    fn applying_at_or_under(st: &PathIoState, rel: &str) -> bool {
+        if st.applying_remote.contains(rel) {
+            return true;
+        }
+        let prefix = format!("{rel}/");
+        st.applying_remote
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|k| k.starts_with(&prefix))
+    }
+
+    /// True when a writer holds `rel` or a directory above it, for example a rename.
+    fn written_at_or_above(st: &PathIoState, rel: &str) -> bool {
+        let held = |p: &str| st.open_writers.get(p).is_some_and(|&c| c > 0);
+        if held(rel) {
+            return true;
+        }
+        let mut cur = rel;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if held(parent) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     /// Ends a remote apply of `rel`. Returns true when a remote version waits on `rel` and no
@@ -930,9 +978,7 @@ impl WorkspaceStagingDaemon {
             return None;
         }
         let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.open_writers.get(&cleaned).copied().unwrap_or(0) > 0
-            || st.applying_remote.contains(&cleaned)
-        {
+        if Self::written_at_or_above(&st, &cleaned) || st.applying_remote.contains(&cleaned) {
             st.deferred_remote_sync.insert(cleaned);
             return None;
         }
@@ -4905,7 +4951,7 @@ mod tests {
         assert!(!first.wake_save, "a writer still holds the file");
         let last = WorkspaceStagingDaemon::release_writer_locked(&mut st, "logs/run.log");
         assert!(last.wake_save, "the last close starts the save");
-        assert!(!last.reconcile);
+        assert!(last.reconcile.is_empty());
         assert!(st.waiting_on_close.is_empty());
 
         st.open_writers.insert("logs/run.log".to_string(), 1);
@@ -4946,5 +4992,32 @@ mod tests {
         assert!(!WorkspaceStagingDaemon::finish_reconcile_locked(&mut st, "other/z.txt"));
         assert!(st.reconcile_running.is_empty());
         assert!(WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+    }
+
+    #[test]
+    fn bfs_17_a_rename_and_a_remote_apply_under_it_wait_for_each_other() {
+        let mut st = PathIoState::default();
+        // An apply of a file under notes holds notes: a rename of notes waits.
+        st.applying_remote.insert("notes/a.txt".to_string());
+        assert!(WorkspaceStagingDaemon::applying_at_or_under(&st, "notes"));
+        assert!(WorkspaceStagingDaemon::applying_at_or_under(&st, "notes/a.txt"));
+        assert!(!WorkspaceStagingDaemon::applying_at_or_under(&st, "notes2"));
+        assert!(!WorkspaceStagingDaemon::applying_at_or_under(&st, "note"));
+        st.applying_remote.clear();
+
+        // A rename holds notes2: an apply under it defers, and the release reconciles it.
+        st.open_writers.insert("notes2".to_string(), 1);
+        assert!(WorkspaceStagingDaemon::written_at_or_above(&st, "notes2/a.txt"));
+        assert!(WorkspaceStagingDaemon::written_at_or_above(&st, "notes2/sub/b.txt"));
+        assert!(!WorkspaceStagingDaemon::written_at_or_above(&st, "notes2x/a.txt"));
+        st.deferred_remote_sync.insert("notes2/a.txt".to_string());
+        st.deferred_remote_sync.insert("notes2/open.txt".to_string());
+        st.open_writers.insert("notes2/open.txt".to_string(), 1);
+        st.deferred_remote_sync.insert("notes2x/c.txt".to_string());
+        let rel = WorkspaceStagingDaemon::release_writer_locked(&mut st, "notes2");
+        assert_eq!(rel.reconcile, vec!["notes2/a.txt".to_string()]);
+        // An open file under it waits for its own close; another directory is not touched.
+        assert!(st.deferred_remote_sync.contains("notes2/open.txt"));
+        assert!(st.deferred_remote_sync.contains("notes2x/c.txt"));
     }
 }
