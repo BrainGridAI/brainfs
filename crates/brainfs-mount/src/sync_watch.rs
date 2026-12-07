@@ -37,6 +37,165 @@ pub struct DaemonStatus {
     pub open_files: usize,
     pub pinned_ram_bytes: u64,
     pub cached_bytes: u64,
+    /// The quiet period (kernel mounts) or the scan interval (`sync --watch`) in use; 0 when
+    /// background saves are off.
+    pub auto_sync_ms: u64,
+    /// The error of the last background save, or `None` after a successful save.
+    pub last_auto_sync_error: Option<String>,
+}
+
+/// How a daemon saves local changes in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoSync {
+    /// No background save: changes save only on flush, unmount or subcommand exit.
+    Off,
+    /// `sync --watch`: scan the directory at this interval, because outside writers do not go
+    /// through the daemon.
+    Scan(Duration),
+    /// Kernel mounts: save after this quiet period with no local change.
+    Quiet(Duration),
+}
+
+impl AutoSync {
+    pub fn period_ms(&self) -> u64 {
+        match self {
+            AutoSync::Off => 0,
+            AutoSync::Scan(d) | AutoSync::Quiet(d) => d.as_millis() as u64,
+        }
+    }
+}
+
+/// While local changes keep arriving, a kernel mount still saves at least this often.
+pub const AUTO_SYNC_MAX_DEFER: Duration = Duration::from_secs(30);
+/// How long a shutdown waits for a background save in progress before the final flush.
+pub const AUTO_SYNC_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// The waits after 1, 2, 3, 4, 5 and more failed background saves in a row.
+const AUTO_SYNC_RETRY_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+const FLUSH_BUSY_ERROR: &str =
+    "concurrent rename or hydration modified workspace during flush; retry flush";
+
+/// The result of one background save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoSyncOutcome {
+    Committed,
+    Nothing,
+    /// A rename or a lazy download changed the tree during the scan: try again soon.
+    Busy,
+    ConflictResolved,
+    Failed(String),
+}
+
+/// When the next background save of a kernel mount is due.
+#[derive(Debug, Default)]
+pub(crate) struct SaveSchedule {
+    activity_gen: u64,
+    saved_gen: u64,
+    last_activity: Option<tokio::time::Instant>,
+    first_unsaved_at: Option<tokio::time::Instant>,
+    retry_at: Option<tokio::time::Instant>,
+    failures: usize,
+    last_error: Option<String>,
+}
+
+impl SaveSchedule {
+    fn note_activity(&mut self, now: tokio::time::Instant) {
+        self.activity_gen = self.activity_gen.saturating_add(1);
+        self.last_activity = Some(now);
+        if self.first_unsaved_at.is_none() {
+            self.first_unsaved_at = Some(now);
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.activity_gen != self.saved_gen
+    }
+
+    /// The time the next save starts, or `None` when no local change waits.
+    fn due_at(&self, quiet: Duration) -> Option<tokio::time::Instant> {
+        if !self.pending() {
+            return None;
+        }
+        let mut due = self.last_activity? + quiet;
+        if let Some(first) = self.first_unsaved_at {
+            due = due.min(first + AUTO_SYNC_MAX_DEFER);
+        }
+        if let Some(retry) = self.retry_at {
+            due = due.max(retry);
+        }
+        Some(due)
+    }
+
+    /// Starts a save and returns the activity generation it covers.
+    fn begin_save(&mut self, now: tokio::time::Instant, quiet: Duration) -> u64 {
+        // A save that the 30 s limit started while changes still arrive opens the next window
+        // now, so saves keep a 30 s rhythm during long activity.
+        let still_active = self.last_activity.is_some_and(|last| last + quiet > now);
+        self.first_unsaved_at = if still_active { Some(now) } else { None };
+        self.retry_at = None;
+        self.activity_gen
+    }
+
+    fn finish_save(
+        &mut self,
+        started_gen: u64,
+        outcome: &AutoSyncOutcome,
+        now: tokio::time::Instant,
+        quiet: Duration,
+    ) {
+        match outcome {
+            AutoSyncOutcome::Committed
+            | AutoSyncOutcome::Nothing
+            | AutoSyncOutcome::ConflictResolved => self.mark_saved(started_gen),
+            AutoSyncOutcome::Busy => {
+                self.retry_at = Some(now + quiet);
+            }
+            AutoSyncOutcome::Failed(err) => {
+                let wait = AUTO_SYNC_RETRY_SECS[self.failures.min(AUTO_SYNC_RETRY_SECS.len() - 1)];
+                self.failures = self.failures.saturating_add(1);
+                self.retry_at = Some(now + Duration::from_secs(wait));
+                self.last_error = Some(err.clone());
+                if self.first_unsaved_at.is_none() {
+                    self.first_unsaved_at = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Records a successful save (background or `brainfs flush`) of every change up to `generation`.
+    fn mark_saved(&mut self, generation: u64) {
+        self.saved_gen = self.saved_gen.max(generation);
+        self.failures = 0;
+        self.retry_at = None;
+        self.last_error = None;
+        if !self.pending() {
+            self.first_unsaved_at = None;
+        }
+    }
+}
+
+/// The dirty marker state and the save schedule, under one lock.
+#[derive(Debug, Default)]
+pub(crate) struct LocalChanges {
+    dirty_gen: u64,
+    marker_set: bool,
+    sched: SaveSchedule,
+}
+
+impl LocalChanges {
+    /// A real local change. Returns true when the dirty marker file must be written.
+    fn note_activity(&mut self, now: tokio::time::Instant) -> bool {
+        self.sched.note_activity(now);
+        self.keep_dirty()
+    }
+
+    /// Keeps the workspace dirty with no effect on the save schedule. Returns true when the
+    /// dirty marker file must be written.
+    fn keep_dirty(&mut self) -> bool {
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
+        let write_marker = !self.marker_set;
+        self.marker_set = true;
+        write_marker
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +276,12 @@ pub struct WorkspaceStagingDaemon {
     unhydrated_epoch: std::sync::atomic::AtomicU64,
     namespace_lock: RwLock<()>,
     path_io: PathIoCoord,
-    dirty_state: Mutex<(u64, bool)>,
+    changes: Mutex<LocalChanges>,
+    save_notify: tokio::sync::Notify,
+    save_inflight: AsyncMutex<()>,
+    saves_stopping: std::sync::atomic::AtomicBool,
+    auto_sync_mode: Mutex<AutoSync>,
+    projection_hashes: Mutex<BTreeMap<String, String>>,
     authorized_peer_uid: Option<u32>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
     remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
@@ -198,7 +362,12 @@ impl WorkspaceStagingDaemon {
             unhydrated_epoch: std::sync::atomic::AtomicU64::new(1),
             namespace_lock: RwLock::new(()),
             path_io: PathIoCoord::default(),
-            dirty_state: Mutex::new((0, false)),
+            changes: Mutex::new(LocalChanges::default()),
+            save_notify: tokio::sync::Notify::new(),
+            save_inflight: AsyncMutex::new(()),
+            saves_stopping: std::sync::atomic::AtomicBool::new(false),
+            auto_sync_mode: Mutex::new(AutoSync::Off),
+            projection_hashes: Mutex::new(BTreeMap::new()),
             authorized_peer_uid,
             projected_tools: Mutex::new(BTreeMap::new()),
             remote_update_hook: Mutex::new(None),
@@ -302,17 +471,35 @@ impl WorkspaceStagingDaemon {
             .map(|u| u.byte_size)
     }
 
-    pub fn mark_local_dirty(&self) {
-        let mut st = self.dirty_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.0 = st.0.saturating_add(1);
-        if !st.1 {
+    fn lock_changes(&self) -> std::sync::MutexGuard<'_, LocalChanges> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a real local change from a kernel handler (a write, a create, a rename, a delete,
+    /// or the close of a handle that wrote). It keeps the workspace dirty, moves the quiet
+    /// deadline of the background save, and wakes the save scheduler.
+    pub fn note_local_activity(&self) {
+        {
+            let mut st = self.lock_changes();
+            if st.note_activity(tokio::time::Instant::now()) {
+                let _ =
+                    write_private_runtime_file(&self.runtime_dir.join("dirty_marker"), b"dirty");
+            }
+        }
+        self.save_notify.notify_one();
+    }
+
+    /// Keeps the workspace dirty without counting as local activity. The save path, the remote
+    /// apply and the final flush use it, so they never start or delay a background save.
+    pub fn keep_dirty(&self) {
+        let mut st = self.lock_changes();
+        if st.keep_dirty() {
             let _ = write_private_runtime_file(&self.runtime_dir.join("dirty_marker"), b"dirty");
-            st.1 = true;
         }
     }
 
     fn snapshot_dirty_gen(&self) -> u64 {
-        self.dirty_state.lock().unwrap_or_else(|e| e.into_inner()).0
+        self.lock_changes().dirty_gen
     }
 
     fn clear_local_dirty_marker_if_unchanged(&self, expected_gen: u64) {
@@ -326,10 +513,10 @@ impl WorkspaceStagingDaemon {
         if has_open_writers {
             return;
         }
-        let mut st = self.dirty_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.0 == expected_gen {
+        let mut st = self.lock_changes();
+        if st.dirty_gen == expected_gen {
             let _ = std::fs::remove_file(self.runtime_dir.join("dirty_marker"));
-            st.1 = false;
+            st.marker_set = false;
         }
     }
 
@@ -536,7 +723,7 @@ impl WorkspaceStagingDaemon {
         self.unhydrated_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(guard);
-        self.mark_local_dirty();
+        self.note_local_activity();
         Ok(())
     }
 
@@ -741,7 +928,7 @@ impl WorkspaceStagingDaemon {
                     if !is_locally_modified_confined(&self.work_dir, old_rel, prev_b) {
                         unlink_confined(&self.work_dir, old_rel);
                     } else {
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                     }
                 }
             }
@@ -879,7 +1066,7 @@ impl WorkspaceStagingDaemon {
                                 mtime_nsec: 0,
                             },
                         );
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                         continue;
                     }
                     Some(prev_b) => {
@@ -892,12 +1079,12 @@ impl WorkspaceStagingDaemon {
                                 ..prev_b.clone()
                             },
                         );
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                         continue;
                     }
                     None => {
                         // Pre-existing untracked local file collides with remote path: never overwrite!
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                         continue;
                     }
                 }
@@ -1032,7 +1219,15 @@ impl WorkspaceStagingDaemon {
                 write_confined_file_with_mode(&self.work_dir, rel, script.as_bytes(), 0o555)?;
             } else if let Ok(bytes) = self.client.read_projection(&norm).await {
                 let mode = if proj.writable { 0o644 } else { 0o444 };
-                let _ = write_confined_file_with_mode(&self.work_dir, rel, &bytes, mode);
+                if write_confined_file_with_mode(&self.work_dir, rel, &bytes, mode).is_ok()
+                    && proj.writable
+                {
+                    // The host already holds this content: a save writes it back only on change.
+                    self.projection_hashes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(rel.to_string(), sha256_hex(&bytes));
+                }
             }
         }
         self.save_persisted_sync_baseline(&base);
@@ -1080,7 +1275,7 @@ impl WorkspaceStagingDaemon {
                     is_proj,
                 ) {
                     base.remove(&rel);
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
                 self.clear_unhydrated(&rel);
@@ -1117,7 +1312,7 @@ impl WorkspaceStagingDaemon {
                         drop(_prev_guard);
                         self.notify_remote_path_updated(prev_rel);
                     } else {
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                     }
                 }
             }
@@ -1160,7 +1355,7 @@ impl WorkspaceStagingDaemon {
                 was_unhydrated,
                 is_proj,
             ) {
-                self.mark_local_dirty();
+                self.keep_dirty();
                 continue;
             }
 
@@ -1179,7 +1374,7 @@ impl WorkspaceStagingDaemon {
                     was_unhydrated_now,
                     is_proj,
                 ) {
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
                 let Ok((ms, mn)) = symlink_confined(&self.work_dir, &rel, &safe_target) else {
@@ -1221,7 +1416,7 @@ impl WorkspaceStagingDaemon {
                     was_unhydrated_now,
                     is_proj,
                 ) {
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
                 let (ms, mn) =
@@ -1295,7 +1490,7 @@ impl WorkspaceStagingDaemon {
                 is_proj,
             ) {
                 base.remove(&rel);
-                self.mark_local_dirty();
+                self.keep_dirty();
                 continue;
             }
             self.clear_unhydrated(&rel);
@@ -1346,7 +1541,7 @@ impl WorkspaceStagingDaemon {
                 was_unhydrated,
                 is_proj,
             ) {
-                self.mark_local_dirty();
+                self.keep_dirty();
                 continue;
             }
             if let Some(ref target) = entry.symlink_target {
@@ -1364,7 +1559,7 @@ impl WorkspaceStagingDaemon {
                     was_unhydrated_now,
                     is_proj,
                 ) {
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
                 let Ok((ms, mn)) = symlink_confined(&self.work_dir, &entry.path, &safe_target)
@@ -1408,7 +1603,7 @@ impl WorkspaceStagingDaemon {
                     was_unhydrated_now,
                     is_proj,
                 ) {
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
                 let (ms, mn) = write_confined_file_with_mode(
@@ -1473,7 +1668,7 @@ impl WorkspaceStagingDaemon {
             was_unhydrated,
             is_proj,
         ) {
-            self.mark_local_dirty();
+            self.keep_dirty();
             return Ok(());
         }
         match snap.entries.iter().find(|e| e.path == rel) {
@@ -1490,7 +1685,7 @@ impl WorkspaceStagingDaemon {
                     is_proj,
                 ) {
                     base.remove(&rel);
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     return Ok(());
                 }
                 self.clear_unhydrated(&rel);
@@ -1515,7 +1710,7 @@ impl WorkspaceStagingDaemon {
                         was_unhydrated_now,
                         is_proj,
                     ) {
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                         return Ok(());
                     }
                     let Ok((ms, mn)) = symlink_confined(&self.work_dir, &rel, &safe_target) else {
@@ -1558,7 +1753,7 @@ impl WorkspaceStagingDaemon {
                         was_unhydrated_now,
                         is_proj,
                     ) {
-                        self.mark_local_dirty();
+                        self.keep_dirty();
                         return Ok(());
                     }
                     let (ms, mn) = write_confined_file_with_mode(
@@ -1663,9 +1858,24 @@ impl WorkspaceStagingDaemon {
                 && !proj.executable
                 && let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, proj_rel)
             {
+                // A projection write runs host code, so send it only when the content changed.
+                let digest = sha256_hex(&bytes);
+                let unchanged = self
+                    .projection_hashes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(proj_abs)
+                    .is_some_and(|last| *last == digest);
+                if unchanged {
+                    continue;
+                }
                 self.client
                     .write_projection(&format!("/{proj_abs}"), &bytes)
                     .await?;
+                self.projection_hashes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(proj_abs.clone(), digest);
             }
         }
 
@@ -1690,10 +1900,7 @@ impl WorkspaceStagingDaemon {
                     break (map_snap, scanned);
                 }
                 if attempt >= 16 {
-                    return Err(
-                        "concurrent rename or hydration modified workspace during flush; retry flush"
-                            .to_string(),
-                    );
+                    return Err(FLUSH_BUSY_ERROR.to_string());
                 }
                 attempt += 1;
                 tokio::task::yield_now().await;
@@ -1860,7 +2067,7 @@ impl WorkspaceStagingDaemon {
                     read_confined_regular_file(&self.work_dir, rel)
                 else {
                     skipped_raced_file = true;
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 };
                 let lstat_after = lstat_confined(&self.work_dir, rel).ok();
@@ -1878,7 +2085,7 @@ impl WorkspaceStagingDaemon {
                 if raced_during_read {
                     // Never upload a torn/raced read; leave dirty for the next quiescent flush.
                     skipped_raced_file = true;
-                    self.mark_local_dirty();
+                    self.keep_dirty();
                     continue;
                 }
 
@@ -2057,19 +2264,116 @@ impl WorkspaceStagingDaemon {
             open_files: self.core.budget().open_files(),
             pinned_ram_bytes: self.core.budget().pinned_ram_bytes(),
             cached_bytes: self.core.cache().cached_bytes(),
+            auto_sync_ms: self.auto_sync_mode().period_ms(),
+            last_auto_sync_error: self.lock_changes().sched.last_error.clone(),
         }
     }
 
-    pub async fn auto_sync_tick(&self) {
-        let Err(err) = self.flush_dirty("auto-sync").await else {
-            return;
+    pub fn auto_sync_mode(&self) -> AutoSync {
+        *self
+            .auto_sync_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `brainfs flush`: saves every closed changed file now, with no wait. A success also counts
+    /// as a save for the background scheduler, so it does not save the same change again.
+    pub async fn flush_now(&self, message: &str) -> Result<Option<i64>, String> {
+        let started_gen = self.lock_changes().sched.activity_gen;
+        let result = self.flush_dirty(message).await;
+        if result.is_ok() {
+            self.lock_changes().sched.mark_saved(started_gen);
+        }
+        result
+    }
+
+    /// Stops new background saves and waits up to `AUTO_SYNC_SHUTDOWN_WAIT` for the save in
+    /// progress, so a final flush never races a background save.
+    pub async fn stop_background_saves(&self) {
+        self.saves_stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.save_notify.notify_one();
+        let _ = tokio::time::timeout(AUTO_SYNC_SHUTDOWN_WAIT, self.save_inflight.lock()).await;
+    }
+
+    /// Starts background saves again after a final flush that did not end the mount.
+    pub fn resume_background_saves(&self) {
+        self.saves_stopping
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.save_notify.notify_one();
+    }
+
+    fn background_saves_stopped(&self) -> bool {
+        self.saves_stopping
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The save loop of a kernel mount. It waits on a wake signal while no local change is
+    /// pending, so an idle mount runs no timer, no scan and no request.
+    async fn run_quiet_saves(self: Arc<Self>, quiet: Duration) {
+        let mut shutdown = self.subscribe_shutdown();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let due = if self.background_saves_stopped() {
+                None
+            } else {
+                self.lock_changes().sched.due_at(quiet)
+            };
+            let wait_for_due = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = wait_for_due => {}
+                _ = self.save_notify.notified() => continue,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let _inflight = self.save_inflight.lock().await;
+            if self.background_saves_stopped() {
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            let started_gen = {
+                let mut st = self.lock_changes();
+                match st.sched.due_at(quiet) {
+                    Some(at) if at <= now => st.sched.begin_save(now, quiet),
+                    _ => continue,
+                }
+            };
+            let outcome = self.auto_sync_tick().await;
+            self.lock_changes().sched.finish_save(
+                started_gen,
+                &outcome,
+                tokio::time::Instant::now(),
+                quiet,
+            );
+        }
+    }
+
+    pub async fn auto_sync_tick(&self) -> AutoSyncOutcome {
+        let err = match self.flush_dirty("auto-sync").await {
+            Ok(Some(_)) => return AutoSyncOutcome::Committed,
+            Ok(None) => return AutoSyncOutcome::Nothing,
+            Err(err) => err,
         };
+        if err.contains(FLUSH_BUSY_ERROR) {
+            return AutoSyncOutcome::Busy;
+        }
         // If one file hit a CAS conflict during background auto-sync, preserve the local edit
         // at `<path>.brainfs-conflict` via confined `*at` descriptors and adopt the remote entry.
         if let Some(conflict_rel) = extract_cas_conflict_path(&err) {
             let clean_rel = conflict_rel.trim_matches('/').to_string();
             if validate_rel_segments(&clean_rel).is_err() {
-                return;
+                return AutoSyncOutcome::Failed(err);
             }
             let default_backup = format!("{clean_rel}.brainfs-conflict");
             let backup_rel = if lstat_confined(&self.work_dir, &default_backup).is_ok() {
@@ -2114,8 +2418,10 @@ impl WorkspaceStagingDaemon {
             }
             if !backup_saved {
                 // Never overwrite or unlink a conflicted local file unless its backup succeeded!
-                self.mark_local_dirty();
-                return;
+                self.keep_dirty();
+                return AutoSyncOutcome::Failed(format!(
+                    "conflict on '{clean_rel}': saving the local backup failed"
+                ));
             }
             if let Ok(snap) = self.client.fetch_tree(None).await {
                 let mut base = self.baseline.lock().await;
@@ -2174,15 +2480,23 @@ impl WorkspaceStagingDaemon {
                 }
                 self.save_persisted_sync_baseline(&base);
             }
-            let _ = self.flush_dirty("auto-sync-retry").await;
+            return match self.flush_dirty("auto-sync-retry").await {
+                Ok(_) => AutoSyncOutcome::ConflictResolved,
+                Err(retry_err) => AutoSyncOutcome::Failed(retry_err),
+            };
         }
+        AutoSyncOutcome::Failed(err)
     }
 
     pub fn spawn_background_loops(
         self: &Arc<Self>,
-        auto_sync_local_writes: bool,
+        auto_sync: AutoSync,
         unmount_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), String> {
+        *self
+            .auto_sync_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = auto_sync;
         let _ = std::fs::remove_file(&self.control_sock_path);
         let listener = UnixListener::bind(&self.control_sock_path).map_err(|e| {
             format!(
@@ -2265,24 +2579,34 @@ impl WorkspaceStagingDaemon {
             }
         });
 
-        // 2. Periodic auto-sync watcher when running in `sync --watch` mode
-        if auto_sync_local_writes {
-            let daemon_watch = Arc::clone(self);
-            let mut shutdown_watch = self.subscribe_shutdown();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shutdown_watch.changed() => {
-                            if *shutdown_watch.borrow() {
-                                break;
+        // 2. Background saves: a periodic scan for `sync --watch`, or a quiet-period save for
+        //    kernel mounts, whose handlers report every local change.
+        match auto_sync {
+            AutoSync::Scan(interval) => {
+                let daemon_watch = Arc::clone(self);
+                let mut shutdown_watch = self.subscribe_shutdown();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_watch.changed() => {
+                                if *shutdown_watch.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(interval) => {
+                                let _inflight = daemon_watch.save_inflight.lock().await;
+                                if !daemon_watch.background_saves_stopped() {
+                                    let _ = daemon_watch.auto_sync_tick().await;
+                                }
                             }
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                            daemon_watch.auto_sync_tick().await;
-                        }
                     }
-                }
-            });
+                });
+            }
+            AutoSync::Quiet(quiet) => {
+                tokio::spawn(Arc::clone(self).run_quiet_saves(quiet));
+            }
+            AutoSync::Off => {}
         }
 
         // 3. Control Unix domain socket server (`flush`, `status`, `invoke_projection`, `unmount`)
@@ -2433,14 +2757,20 @@ impl ConfinedNodeStat {
         }
     }
 
+    // `mode_t` is u16 on macOS and u32 on Linux, so the cast is needed on one host only.
+    #[allow(clippy::unnecessary_cast)]
     pub fn is_symlink(&self) -> bool {
         (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFLNK as u32)
     }
 
+    // `mode_t` is u16 on macOS and u32 on Linux, so the cast is needed on one host only.
+    #[allow(clippy::unnecessary_cast)]
     pub fn is_dir(&self) -> bool {
         (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
     }
 
+    // `mode_t` is u16 on macOS and u32 on Linux, so the cast is needed on one host only.
+    #[allow(clippy::unnecessary_cast)]
     pub fn is_file(&self) -> bool {
         (self.mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
     }
@@ -2924,7 +3254,7 @@ async fn handle_control_client(
 
     let resp = match cmd {
         "status" => serde_json::to_value(daemon.status_snapshot().await).unwrap_or(json!({})),
-        "flush" => match daemon.flush_dirty("brainfs flush").await {
+        "flush" => match daemon.flush_now("brainfs flush").await {
             Ok(commit_id) => {
                 let st = daemon.status_snapshot().await;
                 json!({
@@ -2954,7 +3284,10 @@ async fn handle_control_client(
         }
         "unmount" => {
             let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+            daemon.stop_background_saves().await;
             if !force && let Err(err) = daemon.flush_dirty("unmount flush").await {
+                // The mount stays up, so its background saves go on.
+                daemon.resume_background_saves();
                 if daemon.count_dirty_files().await > 0 {
                     let _ = write_private_runtime_file(
                         &daemon.runtime_dir.join("dirty_marker"),
@@ -3775,5 +4108,203 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A clock for the save scheduler: every time is `base` plus an offset in milliseconds.
+    struct SimClock {
+        base: tokio::time::Instant,
+    }
+
+    impl SimClock {
+        fn new() -> Self {
+            Self {
+                base: tokio::time::Instant::now(),
+            }
+        }
+        fn at(&self, ms: u64) -> tokio::time::Instant {
+            self.base + Duration::from_millis(ms)
+        }
+        fn ms(&self, t: tokio::time::Instant) -> u64 {
+            t.duration_since(self.base).as_millis() as u64
+        }
+    }
+
+    /// Runs the scheduler event by event: each local change at its time, and each save when it
+    /// falls due before the next change. Returns the start time of each save, in ms.
+    fn simulate_saves(
+        changes_ms: &[u64],
+        until_ms: u64,
+        quiet: Duration,
+        outcome: impl Fn(usize) -> AutoSyncOutcome,
+    ) -> Vec<u64> {
+        let clock = SimClock::new();
+        let mut st = LocalChanges::default();
+        let mut saves = Vec::new();
+        let mut next_change = 0usize;
+        loop {
+            let due = st.sched.due_at(quiet).map(|t| clock.ms(t));
+            let change = changes_ms.get(next_change).copied();
+            match (due, change) {
+                (Some(d), Some(c)) if d <= c && d <= until_ms => {
+                    let started = st.sched.begin_save(clock.at(d), quiet);
+                    let result = outcome(saves.len());
+                    saves.push(d);
+                    st.sched.finish_save(started, &result, clock.at(d), quiet);
+                }
+                (Some(d), None) if d <= until_ms => {
+                    let started = st.sched.begin_save(clock.at(d), quiet);
+                    let result = outcome(saves.len());
+                    saves.push(d);
+                    st.sched.finish_save(started, &result, clock.at(d), quiet);
+                }
+                (_, Some(c)) if c <= until_ms => {
+                    st.note_activity(clock.at(c));
+                    next_change += 1;
+                }
+                _ => break,
+            }
+        }
+        saves
+    }
+
+    #[test]
+    fn bfs_17_ac6_a_chatty_writer_cannot_starve_the_saves() {
+        // One local change every 200 ms from 0 s to 65 s, with a quiet period of 1000 ms.
+        let changes: Vec<u64> = (0..=325).map(|i| i * 200).collect();
+        let saves = simulate_saves(&changes, 120_000, Duration::from_millis(1000), |_| {
+            AutoSyncOutcome::Committed
+        });
+        assert_eq!(saves, vec![30_000, 60_000, 66_000]);
+    }
+
+    #[test]
+    fn bfs_17_ac12_the_retry_delays_grow_and_then_stay_at_30_seconds() {
+        // One change at 0 s, then 8 saves fail in a row.
+        let saves = simulate_saves(&[0], 600_000, Duration::from_millis(1000), |n| {
+            if n < 8 {
+                AutoSyncOutcome::Failed("gateway unreachable".into())
+            } else {
+                AutoSyncOutcome::Committed
+            }
+        });
+        let gaps: Vec<u64> = saves
+            .windows(2)
+            .take(7)
+            .map(|w| (w[1] - w[0]) / 1000)
+            .collect();
+        assert_eq!(gaps, vec![1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(
+            saves.len(),
+            9,
+            "the 9th save succeeds and nothing more is due"
+        );
+    }
+
+    #[test]
+    fn bfs_17_ac12_a_failure_shows_until_the_next_successful_save() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        let started = st.sched.begin_save(clock.at(1000), quiet);
+        st.sched.finish_save(
+            started,
+            &AutoSyncOutcome::Failed("boom".into()),
+            clock.at(1000),
+            quiet,
+        );
+        assert_eq!(st.sched.last_error.as_deref(), Some("boom"));
+        assert_eq!(st.sched.due_at(quiet).map(|t| clock.ms(t)), Some(2000));
+        let started = st.sched.begin_save(clock.at(2000), quiet);
+        st.sched
+            .finish_save(started, &AutoSyncOutcome::Committed, clock.at(2000), quiet);
+        assert_eq!(st.sched.last_error, None);
+        assert_eq!(st.sched.due_at(quiet), None);
+    }
+
+    #[test]
+    fn bfs_17_ac20_only_local_activity_starts_a_save() {
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        // A remote commit applied, a save that skipped a raced file, and a final flush that kept
+        // a file dirty all call keep_dirty, never note_activity.
+        assert!(st.keep_dirty(), "the first keep_dirty writes the marker");
+        assert!(!st.keep_dirty());
+        assert!(!st.keep_dirty());
+        assert_eq!(st.sched.due_at(quiet), None, "no save is due");
+        assert_eq!(st.sched.last_activity, None, "the quiet deadline is unset");
+        assert!(st.marker_set);
+    }
+
+    #[test]
+    fn bfs_17_ac20_a_remote_apply_does_not_move_the_quiet_deadline() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        st.keep_dirty();
+        st.keep_dirty();
+        assert_eq!(st.sched.due_at(quiet).map(|t| clock.ms(t)), Some(1000));
+    }
+
+    #[test]
+    fn bfs_17_ac21_a_save_that_meets_a_busy_tree_retries_without_backoff() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        let started = st.sched.begin_save(clock.at(1000), quiet);
+        st.sched
+            .finish_save(started, &AutoSyncOutcome::Busy, clock.at(1000), quiet);
+        assert_eq!(st.sched.due_at(quiet).map(|t| clock.ms(t)), Some(2000));
+        assert_eq!(st.sched.last_error, None);
+        assert_eq!(st.sched.failures, 0);
+    }
+
+    #[test]
+    fn bfs_17_ac5_a_save_that_skipped_an_open_file_does_not_repeat() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        let started = st.sched.begin_save(clock.at(1000), quiet);
+        // flush_dirty skipped the open file and kept it dirty.
+        st.keep_dirty();
+        st.sched
+            .finish_save(started, &AutoSyncOutcome::Nothing, clock.at(1000), quiet);
+        assert_eq!(st.sched.due_at(quiet), None);
+        // The close of the handle that wrote is new activity.
+        st.note_activity(clock.at(5000));
+        assert_eq!(st.sched.due_at(quiet).map(|t| clock.ms(t)), Some(6000));
+    }
+
+    #[test]
+    fn bfs_17_ac3_a_burst_makes_one_save() {
+        let changes: Vec<u64> = (0..50).map(|i| i * 20).collect();
+        let saves = simulate_saves(&changes, 60_000, Duration::from_millis(1000), |_| {
+            AutoSyncOutcome::Committed
+        });
+        assert_eq!(saves, vec![1980]);
+    }
+
+    #[test]
+    fn bfs_17_flush_counts_as_a_save() {
+        let clock = SimClock::new();
+        let quiet = Duration::from_millis(1000);
+        let mut st = LocalChanges::default();
+        st.note_activity(clock.at(0));
+        let generation = st.sched.activity_gen;
+        st.sched.mark_saved(generation);
+        assert_eq!(st.sched.due_at(quiet), None);
+    }
+
+    #[test]
+    fn bfs_17_auto_sync_period_reports_the_mode() {
+        assert_eq!(AutoSync::Off.period_ms(), 0);
+        assert_eq!(
+            AutoSync::Quiet(Duration::from_millis(1000)).period_ms(),
+            1000
+        );
+        assert_eq!(AutoSync::Scan(Duration::from_millis(300)).period_ms(), 300);
     }
 }

@@ -15,12 +15,7 @@ import {
   stat as statAsync,
   writeFile as writeFileAsync,
 } from "node:fs/promises";
-import {
-  type AddressInfo,
-  createConnection,
-  createServer as createTcpServer,
-  type Socket,
-} from "node:net";
+import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -29,15 +24,12 @@ import { BrainFs } from "brainfs";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
 import { ModalClient } from "modal";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
+import { removeContainer, startTestPostgresContainer } from "./helpers/postgres-container.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const LOCAL_BRAINFS_BIN = join(REPO_ROOT, "target/debug/brainfs");
 const LINUX_MUSL_BRAINFS_BIN = join(REPO_ROOT, "target/x86_64-unknown-linux-musl/release/brainfs");
-
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -232,131 +224,8 @@ async function startNgrokHttpsTunnel(localPort: number): Promise<{
   return { url: publicUrl, stop };
 }
 
-class PausableTcpProxy {
-  public blobGetCount = 0;
-  private paused = false;
-  private readonly sockets = new Set<Socket>();
-  private readonly server = createTcpServer((clientSock) => {
-    if (this.paused) {
-      clientSock.destroy();
-      return;
-    }
-    clientSock.on("data", (chunk: Buffer) => {
-      const matches = chunk.toString("latin1").match(/GET \/v1\/blobs\//g);
-      if (matches) {
-        this.blobGetCount += matches.length;
-      }
-    });
-    const upstream = createConnection({ host: "127.0.0.1", port: this.targetPort });
-    this.sockets.add(clientSock);
-    this.sockets.add(upstream);
-
-    clientSock.pipe(upstream);
-    upstream.pipe(clientSock);
-
-    const dropBoth = () => {
-      this.sockets.delete(clientSock);
-      this.sockets.delete(upstream);
-      clientSock.destroy();
-      upstream.destroy();
-    };
-    const untrack = () => {
-      this.sockets.delete(clientSock);
-      this.sockets.delete(upstream);
-    };
-    clientSock.on("error", dropBoth);
-    upstream.on("error", dropBoth);
-    clientSock.on("close", untrack);
-    upstream.on("close", untrack);
-  });
-
-  constructor(private readonly targetPort: number) {}
-
-  async start(): Promise<number> {
-    await new Promise<void>((resolveListen, rejectListen) => {
-      this.server.once("error", rejectListen);
-      this.server.listen(0, "127.0.0.1", () => resolveListen());
-    });
-    return (this.server.address() as AddressInfo).port;
-  }
-
-  pause(): void {
-    this.paused = true;
-    for (const sock of this.sockets) {
-      sock.destroy();
-    }
-    this.sockets.clear();
-  }
-
-  resume(): void {
-    this.paused = false;
-  }
-
-  async close(): Promise<void> {
-    this.pause();
-    await new Promise<void>((r) => this.server.close(() => r()));
-  }
-}
-
 let databaseUrl = "";
 let managedContainerId: string | null = null;
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const name = `brainfs-cli-it-${randomUUID().slice(0, 8)}`;
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      name,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_cli_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-
-  const deadline = Date.now() + 25_000;
-  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_cli_test"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_cli_test", "-c", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgres://postgres:postgres@127.0.0.1:${hostPort}/brainfs_cli_test`,
-      };
-    } catch {
-      Atomics.wait(sleepBuf, 0, 0, 200);
-    }
-  }
-  throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");
-}
 
 beforeAll(async () => {
   const pg = startTestPostgresContainer();
@@ -367,14 +236,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   if (managedContainerId) {
-    try {
-      execFileSync("docker", ["rm", "-f", managedContainerId], {
-        stdio: "ignore",
-        env: DOCKER_ENV,
-      });
-    } catch {
-      // ignore container cleanup errors
-    }
+    removeContainer(managedContainerId);
   }
 });
 
@@ -722,33 +584,37 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
     };
 
     try {
-      runCli(["mount", "--daemon", mountDir], { env: sandboxEnv });
+      await runCliAsync(["mount", "--daemon", mountDir], { env: sandboxEnv });
 
-      execFileSync("git", ["init"], { cwd: mountDir, env: sandboxEnv });
-      execFileSync("git", ["config", "user.email", "agent@braingrid.ai"], {
+      await execFileAsync("git", ["init"], { cwd: mountDir, env: sandboxEnv });
+      await execFileAsync("git", ["config", "user.email", "agent@braingrid.ai"], {
         cwd: mountDir,
         env: sandboxEnv,
       });
-      execFileSync("git", ["config", "user.name", "BrainFS Agent"], {
+      await execFileAsync("git", ["config", "user.name", "BrainFS Agent"], {
         cwd: mountDir,
         env: sandboxEnv,
       });
 
-      execFileSync("mkdir", ["-p", join(mountDir, "src"), join(mountDir, "node_modules/pkg")], {
-        env: sandboxEnv,
-      });
-      writeFileSync(join(mountDir, "src/app.ts"), "export const ready = true;\n");
-      writeFileSync(join(mountDir, "node_modules/pkg/index.js"), "module.exports = 42;\n");
+      await execFileAsync(
+        "mkdir",
+        ["-p", join(mountDir, "src"), join(mountDir, "node_modules/pkg")],
+        {
+          env: sandboxEnv,
+        },
+      );
+      await writeFileAsync(join(mountDir, "src/app.ts"), "export const ready = true;\n");
+      await writeFileAsync(join(mountDir, "node_modules/pkg/index.js"), "module.exports = 42;\n");
 
-      execFileSync("git", ["add", "src/app.ts", ".gitignore"], {
+      await execFileAsync("git", ["add", "src/app.ts", ".gitignore"], {
         cwd: mountDir,
         env: sandboxEnv,
       });
-      execFileSync("git", ["commit", "-m", "init"], { cwd: mountDir, env: sandboxEnv });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: mountDir, env: sandboxEnv });
 
-      runCli(["flush", mountDir], { env: sandboxEnv });
+      await runCliAsync(["flush", mountDir], { env: sandboxEnv });
 
-      const gitStatus = execFileSync("git", ["status", "--porcelain"], {
+      const { stdout: gitStatus } = await execFileAsync("git", ["status", "--porcelain"], {
         cwd: mountDir,
         encoding: "utf8",
         env: sandboxEnv,
@@ -762,7 +628,7 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       expect(paths.filter((p) => p.startsWith("node_modules/"))).toHaveLength(0);
     } finally {
       try {
-        runCli(["unmount", mountDir], { env: sandboxEnv });
+        await runCliAsync(["unmount", mountDir], { env: sandboxEnv });
       } catch {
         // ignore
       }
@@ -954,9 +820,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       };
 
       try {
-        runCli(["mount", "--auto", "--daemon", mntDir], { env: sandboxEnv });
-        runCli(["flush", mntDir], { env: sandboxEnv });
-        runCli(["unmount", mntDir], { env: sandboxEnv });
+        await runCliAsync(["mount", "--auto", "--daemon", mntDir], { env: sandboxEnv });
+        await runCliAsync(["flush", mntDir], { env: sandboxEnv });
+        await runCliAsync(["unmount", mntDir], { env: sandboxEnv });
 
         // All 4 remote files MUST survive untouched with zero spurious deletes or renames!
         expect(await hostFs.readText("Readme.md")).toBe("mixed-case-content-A\n");
@@ -965,7 +831,7 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(await hostFs.readText("SRC/bar.txt")).toBe("upper-dir-bar\n");
       } finally {
         try {
-          runCli(["unmount", "--force", mntDir], { env: sandboxEnv });
+          await runCliAsync(["unmount", "--force", mntDir], { env: sandboxEnv });
         } catch {
           // ignore
         }
@@ -1095,7 +961,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
     };
 
     try {
-      await runCliAsync(["mount", "--daemon", wsDir], { env: sandboxEnv });
+      // BFS-17 AC14: background saves are off, so every unflushed edit stays local until a
+      // flush. The race-window checks below depend on that.
+      await runCliAsync(["mount", "--daemon", "--auto-sync-ms", "0", wsDir], { env: sandboxEnv });
 
       // 1. [HIGH #7]: Mounting fetches ZERO blobs up front while reporting exact remote byte_size!
       expect(proxy.blobGetCount).toBe(0);
@@ -1190,7 +1058,7 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
 
       // Next mount preserves uncommitted staging files instead of deleting them!
       proxy.resume();
-      await runCliAsync(["mount", "--daemon", wsDir], { env: sandboxEnv });
+      await runCliAsync(["mount", "--daemon", "--auto-sync-ms", "0", wsDir], { env: sandboxEnv });
       const rtEntries = readdirSync(rtDir);
       const preservedDir = rtEntries.find((n) => n.startsWith("preserved-dirty-"));
       expect(preservedDir).toBeDefined();

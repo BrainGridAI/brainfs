@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Improvement
+
+**Mounts save your work automatically.** `brainfs mount` on Linux and macOS now saves each
+closed file to your workspace 1 second after writes stop, so your host app reads sandbox edits
+without `brainfs flush`, and a killed sandbox keeps the files it already saved. Pass
+`--auto-sync-ms <ms>` to change the wait, or `--auto-sync-ms 0` to save only on
+`brainfs flush`.
+
 ## 0.1.0 (2026-12-06)
 
 ### Feature

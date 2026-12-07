@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::MountErrno;
 use crate::sync_watch::{
-    ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
+    AutoSync, ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
     confined_open_dir_fd, confined_openat_file, confined_readdir_entries, confined_readlinkat,
     confined_symlinkat_new, confined_unlinkat, confined_utimensat, safe_relative_symlink_target,
 };
@@ -478,7 +478,11 @@ impl NFSFileSystem for LoopbackNfsFs {
             self.daemon.clear_unhydrated(&rel_str);
         }
         safe_nofollow_setattr(&self.work_dir, &rel, &setattr)?;
-        self.daemon.mark_local_dirty();
+        // A size or mode change is a local change. An access or modification time change alone
+        // (`touch`, Finder metadata) changes no content, so it starts no background save.
+        if !matches!(setattr.size, set_size3::Void) || !matches!(setattr.mode, set_mode3::Void) {
+            self.daemon.note_local_activity();
+        }
         drop(_wg);
         self.stat_fattr(id, &rel)
     }
@@ -537,7 +541,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             .await
             .map_err(map_mount_errno)?;
         self.daemon.inc_open_write(&rel_str);
-        self.daemon.mark_local_dirty();
+        self.daemon.keep_dirty();
         let write_res = (|| -> Result<(), nfsstat3> {
             let mut file =
                 confined_openat_file(&self.work_dir, &rel, libc::O_RDWR, 0).map_err(map_io_err)?;
@@ -547,6 +551,8 @@ impl NFSFileSystem for LoopbackNfsFs {
             Ok(())
         })();
         self.daemon.dec_open_write(&rel_str);
+        // NFSv3 has no close: the end of each WRITE call starts the quiet period.
+        self.daemon.note_local_activity();
         write_res?;
         self.stat_fattr(id, &rel)
     }
@@ -575,7 +581,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             0o644,
         )
         .map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         let _ = safe_nofollow_setattr(&self.work_dir, &child_rel, &attr);
         drop(_wg);
 
@@ -611,7 +617,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             0o644,
         )
         .map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         drop(_wg);
 
         let id = self
@@ -661,7 +667,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             confined_unlinkat(&self.work_dir, &child_rel, true).map_err(map_io_err)?;
         } else {
             confined_unlinkat(&self.work_dir, &child_rel, false).map_err(map_io_err)?;
-            self.daemon.mark_local_dirty();
+            self.daemon.note_local_activity();
         }
         drop(_wg);
         self.inodes
@@ -795,7 +801,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             .daemon
             .acquire_write_guard(&child_rel.to_string_lossy());
         confined_symlinkat_new(&self.work_dir, &child_rel, &safe_target).map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         drop(_wg);
         drop(_ns_read);
 
@@ -1172,7 +1178,10 @@ async fn spawn_authenticated_rpc_proxy(
     Ok((ext_port, handle))
 }
 
-pub async fn mount_nfs_macos(daemon: Arc<WorkspaceStagingDaemon>) -> Result<(), String> {
+pub async fn mount_nfs_macos(
+    daemon: Arc<WorkspaceStagingDaemon>,
+    auto_sync: AutoSync,
+) -> Result<(), String> {
     let mount_window_open = Arc::new(AtomicBool::new(true));
     let secret_export = format!("brainfs-{}", uuid::Uuid::new_v4().simple());
     let owner_uid = unsafe { libc::geteuid() };
@@ -1254,7 +1263,7 @@ pub async fn mount_nfs_macos(daemon: Arc<WorkspaceStagingDaemon>) -> Result<(), 
         }
     });
 
-    daemon.spawn_background_loops(false, Some(unmount_hook))?;
+    daemon.spawn_background_loops(auto_sync, Some(unmount_hook))?;
     Ok(())
 }
 

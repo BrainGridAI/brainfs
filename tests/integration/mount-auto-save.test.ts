@@ -1,0 +1,770 @@
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { BrainFs, type ProjectionRegistration } from "brainfs";
+import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
+import {
+  DOCKER_ENV,
+  removeContainer,
+  startTestPostgresContainer,
+} from "./helpers/postgres-container.js";
+
+// BFS-17: kernel mounts (Linux FUSE3 and macOS NFSv3) save closed changed files in the
+// background. Every call here is async, because the test proxy and the gateway run on this
+// Node event loop.
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
+const LOCAL_BRAINFS_BIN = join(REPO_ROOT, "target/debug/brainfs");
+const LINUX_BRAINFS_BIN =
+  process.env.BRAINFS_LINUX_BIN ??
+  join(
+    REPO_ROOT,
+    process.arch === "arm64"
+      ? "target/aarch64-unknown-linux-musl/debug/brainfs"
+      : "target/x86_64-unknown-linux-musl/debug/brainfs",
+  );
+const LINUX_IMAGE = "alpine:3.20";
+const SECRET = "bfs17-auto-save-signing-secret-0123456789";
+
+interface ShResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitUntil(
+  predicate: () => Promise<boolean> | boolean,
+  timeoutMs: number,
+  intervalMs = 100,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(`Condition did not become true within ${timeoutMs}ms`);
+}
+
+function run(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<ShResult> {
+  return new Promise((resolveRun) => {
+    execFile(
+      file,
+      args,
+      { encoding: "utf8", timeout: 60_000, env, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const code =
+          err === null ? 0 : typeof err.code === "number" ? err.code : err.killed ? 137 : 1;
+        resolveRun({ code, stdout, stderr });
+      },
+    );
+  });
+}
+
+/** Where a mount runs: a Linux container with FUSE3, or the macOS host with NFSv3. */
+interface Harness {
+  readonly label: string;
+  readonly linux: boolean;
+  readonly brainfsBin: string;
+  readonly gatewayHost: string;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  /** A fresh, absolute mountpoint path in the harness. */
+  newMountDir(tag: string): Promise<string>;
+  /** The canonical path of a directory in the harness, as the daemon computes it. */
+  canonical(dir: string): Promise<string>;
+  baseEnv(): Record<string, string>;
+  /** Run `sh -c script sh ...args` in the harness. */
+  sh(script: string, env: Record<string, string>, args?: string[]): Promise<ShResult>;
+  /** Start `sh -c script sh ...args` in the background and return at once. */
+  shDetached(script: string, env: Record<string, string>, args?: string[]): Promise<void>;
+  removeDir(dir: string): Promise<void>;
+}
+
+class LinuxFuseHarness implements Harness {
+  readonly label = "Linux FUSE3";
+  readonly linux = true;
+  readonly brainfsBin = "/usr/local/bin/brainfs";
+  readonly gatewayHost = "host.docker.internal";
+  private containerId = "";
+
+  async start(): Promise<void> {
+    if (!existsSync(LINUX_BRAINFS_BIN)) {
+      throw new Error(
+        `Missing static Linux binary at ${LINUX_BRAINFS_BIN}; run cargo zigbuild --target ${
+          process.arch === "arm64" ? "aarch64" : "x86_64"
+        }-unknown-linux-musl -p brainfs-cli first`,
+      );
+    }
+    const res = await run(
+      "docker",
+      [
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        `brainfs-bfs17-fuse-${randomUUID().slice(0, 8)}`,
+        "--device",
+        "/dev/fuse",
+        "--cap-add",
+        "SYS_ADMIN",
+        "--security-opt",
+        "apparmor:unconfined",
+        "--add-host",
+        "host.docker.internal:host-gateway",
+        "-v",
+        `${LINUX_BRAINFS_BIN}:${this.brainfsBin}:ro`,
+        LINUX_IMAGE,
+        "sleep",
+        "3600",
+      ],
+      DOCKER_ENV,
+    );
+    if (res.code !== 0) {
+      throw new Error(`docker run failed: ${res.stderr}`);
+    }
+    this.containerId = res.stdout.trim();
+  }
+
+  async stop(): Promise<void> {
+    if (this.containerId) {
+      removeContainer(this.containerId);
+    }
+  }
+
+  async newMountDir(tag: string): Promise<string> {
+    return `/mnt/${tag}-${randomUUID().slice(0, 6)}`;
+  }
+
+  async canonical(dir: string): Promise<string> {
+    return dir;
+  }
+
+  baseEnv(): Record<string, string> {
+    return { PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", HOME: "/root", TMPDIR: "/tmp" };
+  }
+
+  private execArgs(env: Record<string, string>): string[] {
+    const flags: string[] = [];
+    for (const [k, v] of Object.entries(env)) {
+      flags.push("-e", `${k}=${v}`);
+    }
+    return flags;
+  }
+
+  sh(script: string, env: Record<string, string>, args: string[] = []): Promise<ShResult> {
+    return run(
+      "docker",
+      ["exec", ...this.execArgs(env), this.containerId, "sh", "-c", script, "sh", ...args],
+      DOCKER_ENV,
+    );
+  }
+
+  async shDetached(script: string, env: Record<string, string>, args: string[] = []) {
+    const res = await run(
+      "docker",
+      ["exec", "-d", ...this.execArgs(env), this.containerId, "sh", "-c", script, "sh", ...args],
+      DOCKER_ENV,
+    );
+    if (res.code !== 0) {
+      throw new Error(`docker exec -d failed: ${res.stderr}`);
+    }
+  }
+
+  async removeDir(dir: string): Promise<void> {
+    await this.sh('umount -l "$1" 2>/dev/null; rm -rf "$1"', this.baseEnv(), [dir]);
+  }
+}
+
+class MacNfsHarness implements Harness {
+  readonly label = "macOS NFSv3";
+  readonly linux = false;
+  readonly brainfsBin = LOCAL_BRAINFS_BIN;
+  readonly gatewayHost = "127.0.0.1";
+  private readonly parents: string[] = [];
+
+  async start(): Promise<void> {
+    if (!existsSync(LOCAL_BRAINFS_BIN)) {
+      throw new Error(`Missing ${LOCAL_BRAINFS_BIN}; run pnpm build first`);
+    }
+  }
+
+  async stop(): Promise<void> {
+    for (const p of this.parents) {
+      rmSync(p, { recursive: true, force: true });
+    }
+  }
+
+  async newMountDir(tag: string): Promise<string> {
+    const parent = mkdtempSync(join(tmpdir(), `brainfs-bfs17-${tag}-`));
+    this.parents.push(parent);
+    return join(parent, "ws");
+  }
+
+  async canonical(dir: string): Promise<string> {
+    return existsSync(dir) ? realpathSync(dir) : dir;
+  }
+
+  baseEnv(): Record<string, string> {
+    return { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: homedir(), TMPDIR: tmpdir() };
+  }
+
+  sh(script: string, env: Record<string, string>, args: string[] = []): Promise<ShResult> {
+    return run("/bin/sh", ["-c", script, "sh", ...args], env);
+  }
+
+  async shDetached(): Promise<void> {
+    throw new Error("open-writer scenarios run on Linux FUSE3 only");
+  }
+
+  async removeDir(): Promise<void> {
+    // the parent directory is removed in stop()
+  }
+}
+
+let databaseUrl = "";
+let pgContainerId: string | null = null;
+
+beforeAll(() => {
+  const pg = startTestPostgresContainer("brainfs-bfs17");
+  pgContainerId = pg.containerId;
+  databaseUrl = pg.url;
+  return new Promise<void>((resolveMigrate, rejectMigrate) => {
+    execFile(
+      LOCAL_BRAINFS_BIN,
+      ["migrate", "--with-search", "--database-url", databaseUrl],
+      { encoding: "utf8", timeout: 60_000 },
+      (err) => (err ? rejectMigrate(err) : resolveMigrate()),
+    );
+  });
+});
+
+afterAll(() => {
+  if (pgContainerId) {
+    removeContainer(pgContainerId);
+  }
+});
+
+/** One mounted workspace with its gateway, proxy and host handle. */
+class MountedWorkspace {
+  readonly env: Record<string, string>;
+
+  private constructor(
+    readonly h: Harness,
+    readonly ws: string,
+    readonly hostFs: BrainFs,
+    readonly proxy: PausableTcpProxy,
+    readonly dir: string,
+    private readonly closeServer: () => void,
+    tokens: { accessToken: string; refreshToken: string },
+    proxyPort: number,
+  ) {
+    this.env = {
+      ...h.baseEnv(),
+      BRAINFS_GATEWAY_URL: `http://${h.gatewayHost}:${proxyPort}`,
+      BRAINFS_TOKEN: tokens.accessToken,
+      BRAINFS_REFRESH_TOKEN: tokens.refreshToken,
+    };
+  }
+
+  static async open(
+    h: Harness,
+    tag: string,
+    opts: {
+      seed?: Record<string, string>;
+      projections?: ProjectionRegistration[];
+      mountFlags?: string[] | null;
+    } = {},
+  ): Promise<MountedWorkspace> {
+    const ws = `kernos-${tag}-${randomUUID().slice(0, 6)}`;
+    // Blobs over 256 KiB need an object store.
+    const objectStoreDir = mkdtempSync(join(tmpdir(), `brainfs-bfs17-obj-${tag}-`));
+    const hostFs = await BrainFs.open({
+      workspaceId: ws,
+      databaseUrl,
+      objectStoreDir,
+      projections: opts.projections,
+    });
+    const seed = hostFs.beginTurn({ sessionId: "seed", turnId: "t1" });
+    for (const [path, content] of Object.entries(opts.seed ?? { "README.md": "# kernos\n" })) {
+      await seed.writeFile(path, content);
+    }
+    await seed.commit("seed");
+
+    const gateway = createGatewayHandler({ fs: hostFs, signingSecret: SECRET });
+    const server = await gateway.listen();
+    const proxy = new PausableTcpProxy(server.port);
+    const proxyPort = await proxy.start();
+    const tokens = await mintGatewayToken({
+      databaseUrl,
+      signingSecret: SECRET,
+      workspaceId: ws,
+      sessionId: `bfs17-${tag}`,
+    });
+    const dir = await h.newMountDir(tag);
+    const mw = new MountedWorkspace(
+      h,
+      ws,
+      hostFs,
+      proxy,
+      dir,
+      () => {
+        server.close();
+        rmSync(objectStoreDir, { recursive: true, force: true });
+      },
+      tokens,
+      proxyPort,
+    );
+    if (opts.mountFlags !== null) {
+      await mw.mount(opts.mountFlags ?? []);
+    }
+    return mw;
+  }
+
+  async cli(...args: string[]): Promise<ShResult> {
+    return this.h.sh(`exec "${this.h.brainfsBin}" "$@"`, this.env, args);
+  }
+
+  async mount(flags: string[] = []): Promise<void> {
+    const res = await this.cli("mount", "--daemon", ...flags, this.dir);
+    if (res.code !== 0) {
+      throw new Error(`mount failed (${res.code}): ${res.stderr}${res.stdout}`);
+    }
+  }
+
+  async status(): Promise<{
+    ok: boolean;
+    backend: string;
+    dirtyFiles: number;
+    autoSyncMs: number;
+    lastAutoSyncError: string | null;
+  }> {
+    const res = await this.cli("status", this.dir, "--json");
+    if (res.code !== 0) {
+      throw new Error(`status failed: ${res.stderr}`);
+    }
+    return JSON.parse(res.stdout);
+  }
+
+  /** Write `content` to `rel` through the mount, and close the file. */
+  async write(rel: string, content: string): Promise<void> {
+    const res = await this.h.sh(
+      'mkdir -p "$(dirname "$1/$2")" && printf "%s" "$3" > "$1/$2"',
+      this.env,
+      [this.dir, rel, content],
+    );
+    if (res.code !== 0) {
+      throw new Error(`write ${rel} failed: ${res.stderr}`);
+    }
+  }
+
+  /** Read `rel` through the mount, or null when it does not exist. */
+  async read(rel: string): Promise<string | null> {
+    const res = await this.h.sh('cat "$1/$2"', this.env, [this.dir, rel]);
+    return res.code === 0 ? res.stdout : null;
+  }
+
+  async head(): Promise<number> {
+    return (await this.hostFs.stat()).headCommitId;
+  }
+
+  async workspaceText(rel: string): Promise<string | null> {
+    if ((await this.hostFs.statFile(rel)) === null) {
+      return null;
+    }
+    return this.hostFs.readText(rel);
+  }
+
+  /** The pid of the mount daemon of this directory. */
+  async daemonPid(): Promise<number | null> {
+    const res = await this.h.sh(
+      // `[b]rainfs` does not match the command line of this shell itself.
+      'pgrep -f "[b]rainfs mount .*$1\\$" | head -n 1',
+      this.env,
+      [this.dir],
+    );
+    const pid = Number.parseInt(res.stdout.trim(), 10);
+    return Number.isFinite(pid) ? pid : null;
+  }
+
+  async runtimeDir(): Promise<string> {
+    const canonical = await this.h.canonical(this.dir);
+    const hash16 = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+    return `${this.env.TMPDIR}/brainfs-mnt-${hash16}`;
+  }
+
+  /** The daemon log, to explain a failed expectation. */
+  async daemonLog(): Promise<string> {
+    const res = await this.h.sh('tail -n 40 "$1/daemon.log"', this.env, [await this.runtimeDir()]);
+    return res.stdout;
+  }
+
+  async saveRequests(): Promise<number> {
+    return (
+      this.proxy.requestCount("/v1/tree") +
+      this.proxy.requestCount("/v1/commits") +
+      this.proxy.requestCount("/v1/blobs")
+    );
+  }
+
+  async close(): Promise<void> {
+    this.proxy.releaseHeld();
+    this.proxy.resume();
+    await this.cli("unmount", "--force", this.dir);
+    await this.h.removeDir(this.dir);
+    await this.proxy.close();
+    this.closeServer();
+  }
+}
+
+/** Open a workspace, run `body`, and always clean up. */
+async function withMount(
+  h: Harness,
+  tag: string,
+  opts: Parameters<typeof MountedWorkspace.open>[2],
+  body: (m: MountedWorkspace) => Promise<void>,
+): Promise<void> {
+  const m = await MountedWorkspace.open(h, tag, opts);
+  try {
+    await body(m);
+  } finally {
+    await m.close();
+  }
+}
+
+const harnesses: Harness[] = [new LinuxFuseHarness()];
+if (process.platform === "darwin") {
+  harnesses.push(new MacNfsHarness());
+}
+
+describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
+  beforeAll(async () => {
+    await h.start();
+  });
+
+  afterAll(async () => {
+    await h.stop();
+  });
+
+  it.runIf(h.linux)("BFS-17 AC1: A closed edit survives a killed mount", async () => {
+    await withMount(h, "ac1", {}, async (m) => {
+      await m.write("notes/today.md", "saved-before-crash\n");
+      await sleep(2000);
+      const pid = await m.daemonPid();
+      expect(pid).not.toBeNull();
+      await m.h.sh('kill -KILL "$1"', m.env, [String(pid)]);
+      await waitUntil(async () => (await m.daemonPid()) === null, 5000);
+
+      expect(await m.workspaceText("notes/today.md")).toBe("saved-before-crash\n");
+      const [newest] = await m.hostFs.fileHistory("notes/today.md", 1);
+      expect(newest?.message).toBe("auto-sync");
+      expect(newest?.commitId).toBe(await m.head());
+    });
+  });
+
+  it("BFS-17 AC2: The host reads an edit with no flush", async () => {
+    await withMount(h, "ac2", {}, async (m) => {
+      await m.write("src/app.ts", "export const ready = true;\n");
+      const reader = await BrainFs.open({ workspaceId: m.ws, databaseUrl });
+      await waitUntil(
+        async () =>
+          (await reader.statFile("src/app.ts")) !== null &&
+          (await reader.readText("src/app.ts")) === "export const ready = true;\n",
+        2500,
+      );
+      const st = await m.status();
+      expect(st.ok).toBe(true);
+      expect(st.backend).not.toBe("sync-watch");
+    });
+  });
+
+  it("BFS-17 AC3: Fifty quick writes make one commit", async () => {
+    await withMount(h, "ac3", {}, async (m) => {
+      const before = await m.head();
+      const res = await m.h.sh(
+        [
+          'mkdir -p "$1/burst"',
+          "i=1",
+          'while [ "$i" -le 50 ]; do',
+          '  n=$(printf "%02d" "$i")',
+          '  printf "burst-%s\\n" "$n" > "$1/burst/f$n.txt"',
+          "  sleep 0.02",
+          "  i=$((i + 1))",
+          "done",
+        ].join("\n"),
+        m.env,
+        [m.dir],
+      );
+      expect(res.code).toBe(0);
+      await waitUntil(async () => (await m.head()) > before, 3000);
+      const after = await m.head();
+      for (let i = 1; i <= 50; i++) {
+        const n = String(i).padStart(2, "0");
+        const [rev] = await m.hostFs.fileHistory(`burst/f${n}.txt`, 1);
+        expect(rev?.commitId, `burst/f${n}.txt`).toBe(after);
+      }
+      await sleep(3000);
+      expect(await m.head()).toBe(after);
+    });
+  });
+
+  describe("BFS-17 AC5: An idle mount makes no save request", () => {
+    it("BFS-17 AC5.1: the operator mounted the workspace and changed nothing", async () => {
+      await withMount(h, "ac5-1", {}, async (m) => {
+        await sleep(500);
+        m.proxy.resetCounts();
+        await sleep(5000);
+        expect(await m.saveRequests(), JSON.stringify(m.proxy.requests())).toBe(0);
+      });
+    });
+
+    it("BFS-17 AC5.2: a background save committed a.txt 2000 ms ago", async () => {
+      await withMount(h, "ac5-2", {}, async (m) => {
+        await m.write("a.txt", "a\n");
+        await waitUntil(async () => (await m.workspaceText("a.txt")) === "a\n", 3000);
+        await sleep(2000);
+        m.proxy.resetCounts();
+        await sleep(5000);
+        expect(await m.saveRequests(), JSON.stringify(m.proxy.requests())).toBe(0);
+      });
+    });
+
+    it.runIf(h.linux)(
+      "BFS-17 AC5.3: a process holds logs/run.log open for writing and the other files saved",
+      async () => {
+        await withMount(h, "ac5-3", {}, async (m) => {
+          const gate = `/tmp/release-${randomUUID().slice(0, 6)}`;
+          await m.h.shDetached(
+            [
+              'mkdir -p "$1/logs"',
+              'exec 3>"$1/logs/run.log"',
+              'printf "part-1\\n" >&3',
+              'while [ ! -e "$2" ]; do sleep 0.1; done',
+              "exec 3>&-",
+            ].join("\n"),
+            m.env,
+            [m.dir, gate],
+          );
+          await m.write("src/done.ts", "done\n");
+          await waitUntil(async () => (await m.workspaceText("src/done.ts")) === "done\n", 3000);
+          await sleep(1500);
+          m.proxy.resetCounts();
+          await sleep(5000);
+          expect(await m.saveRequests(), JSON.stringify(m.proxy.requests())).toBe(0);
+          expect(await m.workspaceText("logs/run.log")).toBeNull();
+          await m.h.sh('touch "$1"', m.env, [gate]);
+        });
+      },
+    );
+
+    it("BFS-17 AC5.4: a process opened src/app.ts read-write and closed it with no write", async () => {
+      await withMount(h, "ac5-4", { seed: { "src/app.ts": "seeded\n" } }, async (m) => {
+        await sleep(500);
+        const res = await m.h.sh('exec 3<>"$1/src/app.ts"; exec 3>&-', m.env, [m.dir]);
+        expect(res.code).toBe(0);
+        m.proxy.resetCounts();
+        await sleep(5000);
+        expect(await m.saveRequests(), JSON.stringify(m.proxy.requests())).toBe(0);
+      });
+    });
+  });
+
+  describe("BFS-17 AC8: The flag sets when a closed edit is saved", () => {
+    const rows: Array<{ n: number; flags: string[]; wait: number; saved: boolean }> = [
+      { n: 1, flags: [], wait: 2500, saved: true },
+      { n: 2, flags: ["--auto-sync-ms", "250"], wait: 1200, saved: true },
+      { n: 3, flags: ["--auto-sync-ms", "0"], wait: 4000, saved: false },
+      {
+        n: 4,
+        flags: ["--auto", "--fuse-probe-override", "enoent", "--auto-sync-ms", "0"],
+        wait: 4000,
+        saved: false,
+      },
+      { n: 5, flags: ["--auto", "--fuse-probe-override", "enoent"], wait: 2500, saved: true },
+    ];
+    it.each(rows)("BFS-17 AC8.$n: mount $flags", async ({ n, flags, wait, saved }) => {
+      await withMount(h, `ac8-${n}`, { mountFlags: flags }, async (m) => {
+        await m.write("tune/a.txt", "tuned\n");
+        await sleep(wait);
+        expect(await m.workspaceText("tune/a.txt")).toBe(saved ? "tuned\n" : null);
+      });
+    });
+  });
+
+  describe("BFS-17 AC9: A value out of range is refused", () => {
+    it.each(["3600001", "-1", "abc", "1.5"])("BFS-17 AC9: --auto-sync-ms %s", async (value) => {
+      await withMount(h, "ac9", { mountFlags: null }, async (m) => {
+        const res = await m.cli("mount", "--daemon", "--auto-sync-ms", value, m.dir);
+        expect(res.code).toBe(2);
+        expect(res.stderr).toContain("from 0 to 3600000");
+        const mounts = await m.h.sh(m.h.linux ? "cat /proc/mounts" : "mount", m.env);
+        expect(mounts.stdout).not.toContain(m.dir);
+      });
+    });
+  });
+
+  it("BFS-17 AC10: Flush right after a write saves at once and only once", async () => {
+    await withMount(h, "ac10", {}, async (m) => {
+      const before = await m.head();
+      const res = await m.h.sh(
+        'printf "now\\n" > "$1/now.txt" && exec "$2" flush "$1" --json',
+        m.env,
+        [m.dir, m.h.brainfsBin],
+      );
+      expect(res.code, res.stderr).toBe(0);
+      const flushed = JSON.parse(res.stdout) as { ok: boolean; headCommitId: number };
+      expect(flushed.ok).toBe(true);
+      expect(flushed.headCommitId).toBeGreaterThan(before);
+      expect(await m.head()).toBe(flushed.headCommitId);
+      expect(await m.workspaceText("now.txt")).toBe("now\n");
+      await sleep(3000);
+      expect(await m.head()).toBe(flushed.headCommitId);
+    });
+  });
+
+  it("BFS-17 AC11: A failed background save shows in status", async () => {
+    await withMount(h, "ac11", {}, async (m) => {
+      m.proxy.failWith503();
+      await m.write("offline.txt", "offline\n");
+      await sleep(3000);
+      const st = await m.status();
+      expect(st.autoSyncMs).toBe(1000);
+      expect(st.dirtyFiles).toBe(1);
+      expect(st.lastAutoSyncError).not.toBeNull();
+    });
+  });
+
+  it("BFS-17 AC16: A failed background save recovers on its own", async () => {
+    await withMount(h, "ac16", {}, async (m) => {
+      m.proxy.failWith503();
+      await m.write("offline.txt", "offline\n");
+      await waitUntil(async () => (await m.status()).lastAutoSyncError !== null, 5000);
+      await sleep(1500);
+      m.proxy.resume();
+      await waitUntil(async () => (await m.workspaceText("offline.txt")) === "offline\n", 20_000);
+      await waitUntil(async () => {
+        const st = await m.status();
+        return st.dirtyFiles === 0 && st.lastAutoSyncError === null;
+      }, 3000);
+    });
+  });
+
+  it("BFS-17 AC13: Only the token's workspace receives the save", async () => {
+    const rivalWs = `rival-ac13-${randomUUID().slice(0, 6)}`;
+    const rival = await BrainFs.open({ workspaceId: rivalWs, databaseUrl });
+    const seed = rival.beginTurn({ sessionId: "seed", turnId: "t1" });
+    await seed.writeFile("README.md", "# rival\n");
+    await seed.commit("seed rival");
+    const rivalHead = (await rival.stat()).headCommitId;
+
+    await withMount(h, "ac13", {}, async (m) => {
+      await m.write("secret/plan.md", "kernos plan\n");
+      await sleep(2500);
+      // AC13.1: the token's workspace reads the new file.
+      expect(await m.workspaceText("secret/plan.md")).toBe("kernos plan\n");
+      // AC13.2: the other workspace does not.
+      expect(await rival.statFile("secret/plan.md")).toBeNull();
+      expect((await rival.stat()).headCommitId).toBe(rivalHead);
+    });
+  });
+
+  it("BFS-17 AC14: The race-window checks hold with background saves off", async () => {
+    await withMount(
+      h,
+      "ac14",
+      {
+        seed: { "other/untouched.txt": "never-opened-at-all\n" },
+        mountFlags: ["--auto-sync-ms", "0"],
+      },
+      async (m) => {
+        await m.write("other/untouched.txt", "local-unflushed-edit-keep-me\n");
+        const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "mv" });
+        await remote.renameFile("other/untouched.txt", "other/moved.txt");
+        await remote.commit("remote agent moves other/untouched.txt");
+        await sleep(1500);
+        const res = await m.cli("flush", m.dir);
+        expect(res.code, res.stderr).toBe(0);
+        expect(await m.read("other/untouched.txt")).toBe("local-unflushed-edit-keep-me\n");
+        expect(await m.workspaceText("other/untouched.txt")).toBe("local-unflushed-edit-keep-me\n");
+        expect(await m.workspaceText("other/moved.txt")).toBe("never-opened-at-all\n");
+      },
+    );
+  });
+
+  it("BFS-17 AC19: SIGTERM during a background save keeps one copy and no stale state", async () => {
+    await withMount(h, "ac19", {}, async (m) => {
+      const before = await m.head();
+      m.proxy.holdRequests("/v1/blobs/");
+      const res = await m.h.sh('head -c 2200000 /dev/zero | tr "\\000" z > "$1/big.bin"', m.env, [
+        m.dir,
+      ]);
+      expect(res.code, res.stderr).toBe(0);
+      await waitUntil(() => m.proxy.heldCount > 0, 5000);
+
+      const pid = await m.daemonPid();
+      expect(pid).not.toBeNull();
+      await m.h.sh('kill -TERM "$1"', m.env, [String(pid)]);
+      await sleep(500);
+      m.proxy.releaseHeld();
+      await waitUntil(async () => (await m.daemonPid()) === null, 15_000);
+
+      expect(await m.hostFs.statFile("big.bin"), await m.daemonLog()).not.toBeNull();
+      const big = await m.hostFs.readFile("big.bin");
+      expect(big.length).toBe(2_200_000);
+      const revs = await m.hostFs.fileHistory("big.bin", 10);
+      expect(revs).toHaveLength(1);
+      expect(revs[0]?.message).toBe("auto-sync");
+      expect(revs[0]?.commitId).toBeGreaterThan(before);
+      expect(await m.head()).toBe(revs[0]?.commitId);
+
+      await m.mount();
+      const listing = await m.h.sh('ls -1 "$1"', m.env, [await m.runtimeDir()]);
+      expect(listing.stdout).not.toContain("preserved-dirty-");
+    });
+  });
+
+  it("BFS-17 AC22: Unchanged projections are not written again", async () => {
+    let hostWrites = 0;
+    const projections: ProjectionRegistration[] = [
+      {
+        kind: "provider",
+        prefix: "/.tools",
+        writable: true,
+        list: () => [
+          {
+            path: "/.tools/notes.md",
+            byteSize: 12,
+            mode: 0o644,
+            writable: true,
+            executable: false,
+          },
+        ],
+        read: () => Buffer.from("tool notes!\n"),
+        write: () => {
+          hostWrites += 1;
+        },
+      },
+    ];
+    await withMount(h, "ac22", { projections }, async (m) => {
+      expect(await m.read(".tools/notes.md")).toBe("tool notes!\n");
+      m.proxy.resetCounts();
+      hostWrites = 0;
+      for (let i = 1; i <= 3; i++) {
+        const head = await m.head();
+        await m.write(`other/f${i}.txt`, `f${i}\n`);
+        await waitUntil(async () => (await m.head()) > head, 3000);
+      }
+      expect(m.proxy.requestCount("/v1/projections/write")).toBe(0);
+      expect(hostWrites).toBe(0);
+    });
+  });
+});
