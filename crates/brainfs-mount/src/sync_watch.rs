@@ -223,6 +223,10 @@ type RemoteUpdateHook = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Default)]
 struct PathIoState {
     open_writers: BTreeMap<String, usize>,
+    /// The path of each open FUSE3 handle that can write, by handle id. A rename moves these
+    /// paths together with `open_writers`, so a later release decrements the path the file has
+    /// now.
+    writer_handles: BTreeMap<u64, String>,
     applying_remote: BTreeSet<String>,
     deferred_remote_sync: BTreeSet<String>,
 }
@@ -545,6 +549,39 @@ impl WorkspaceStagingDaemon {
         }
     }
 
+    /// Count an open FUSE3 handle that can write `rel_path`. Release it with
+    /// `dec_open_write_handle(handle)`, which follows the file across a rename.
+    pub fn inc_open_write_handle(&self, handle: u64, rel_path: &str) {
+        let cleaned = rel_path.trim_matches('/').to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.applying_remote.contains(&cleaned) {
+            st = self
+                .path_io
+                .cvar
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *st.open_writers.entry(cleaned.clone()).or_insert(0) += 1;
+        st.writer_handles.insert(handle, cleaned);
+    }
+
+    /// Release a handle counted by `inc_open_write_handle`, at the path the file has now.
+    pub fn dec_open_write_handle(&self, handle: u64) {
+        let reconcile = {
+            let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rel) = st.writer_handles.remove(&handle) else {
+                return;
+            };
+            Self::release_writer_locked(&mut st, &rel).then_some(rel)
+        };
+        if let Some(rel) = reconcile {
+            self.spawn_deferred_reconcile(rel);
+        }
+    }
+
     pub fn dec_open_write(&self, rel_path: &str) {
         let cleaned = rel_path.trim_matches('/');
         if cleaned.is_empty() {
@@ -552,31 +589,88 @@ impl WorkspaceStagingDaemon {
         }
         let needs_reconcile = {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-            let dropped_to_zero = if let Some(cnt) = st.open_writers.get_mut(cleaned) {
-                if *cnt <= 1 {
-                    st.open_writers.remove(cleaned);
-                    true
-                } else {
-                    *cnt -= 1;
-                    false
-                }
+            Self::release_writer_locked(&mut st, cleaned)
+        };
+        if needs_reconcile {
+            self.spawn_deferred_reconcile(cleaned.to_string());
+        }
+    }
+
+    /// Drop one writer of `cleaned`. Returns true when that was the last writer and a remote
+    /// update of the path waits for it.
+    fn release_writer_locked(st: &mut PathIoState, cleaned: &str) -> bool {
+        let dropped_to_zero = if let Some(cnt) = st.open_writers.get_mut(cleaned) {
+            if *cnt <= 1 {
+                st.open_writers.remove(cleaned);
+                true
             } else {
-                false
-            };
-            if dropped_to_zero {
-                st.deferred_remote_sync.remove(cleaned)
-            } else {
+                *cnt -= 1;
                 false
             }
+        } else {
+            false
         };
-        if needs_reconcile
-            && let Some(weak) = self.self_weak.get()
+        dropped_to_zero && st.deferred_remote_sync.remove(cleaned)
+    }
+
+    fn spawn_deferred_reconcile(&self, path_owned: String) {
+        if let Some(weak) = self.self_weak.get()
             && let Some(daemon) = weak.upgrade()
         {
-            let path_owned = cleaned.to_string();
             self.rt_handle.spawn(async move {
                 let _ = daemon.reconcile_deferred_remote_path(&path_owned).await;
             });
+        }
+    }
+
+    /// After a rename of `from` to `to`, move the open-writer counts, the writer handles and the
+    /// deferred remote paths of `from` and of every path under it. The rename holds one guard on
+    /// `from`, and that count stays on `from` until the guard drops.
+    fn move_open_writers(&self, from: &str, to: &str) {
+        let from_prefix = format!("{from}/");
+        let remap = |k: &str| -> Option<String> {
+            if k == from {
+                Some(to.to_string())
+            } else {
+                k.strip_prefix(&from_prefix)
+                    .map(|rest| format!("{to}/{rest}"))
+            }
+        };
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        let moving: Vec<(String, String, usize)> = st
+            .open_writers
+            .iter()
+            .filter_map(|(k, &c)| remap(k).map(|nk| (k.clone(), nk, c)))
+            .collect();
+        for (old, new, count) in moving {
+            let keep = usize::from(old == from);
+            let moved = count.saturating_sub(keep);
+            if moved == 0 {
+                continue;
+            }
+            if keep == 0 {
+                st.open_writers.remove(&old);
+            } else {
+                st.open_writers.insert(old, keep);
+            }
+            *st.open_writers.entry(new).or_insert(0) += moved;
+        }
+        for rel in st.writer_handles.values_mut() {
+            if let Some(new) = remap(rel) {
+                *rel = new;
+            }
+        }
+        let deferred: Vec<String> = st
+            .deferred_remote_sync
+            .iter()
+            .filter(|k| remap(k).is_some())
+            .cloned()
+            .collect();
+        for old in deferred {
+            st.deferred_remote_sync.remove(&old);
+            if let Some(new) = remap(&old) {
+                st.deferred_remote_sync.insert(new);
+            }
         }
     }
 
@@ -701,6 +795,9 @@ impl WorkspaceStagingDaemon {
             return Err(std::io::Error::last_os_error());
         }
         if from_clean != to_clean {
+            // Still under the rename's guards: a save cannot see the new path without its
+            // writers.
+            self.move_open_writers(from_clean, to_clean);
             let to_prefix = format!("{to_clean}/");
             guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
             let from_prefix = format!("{from_clean}/");
@@ -2059,6 +2156,14 @@ impl WorkspaceStagingDaemon {
                         },
                         true,
                     ));
+                    continue;
+                }
+
+                // A file that a process holds open for writing is not saved, and not read: a large
+                // open log is not read again on each save. Its close starts a new quiet period.
+                if self.has_open_write(rel) {
+                    skipped_raced_file = true;
+                    self.keep_dirty();
                     continue;
                 }
 

@@ -441,6 +441,43 @@ async function withMount(
   }
 }
 
+/**
+ * A process in the harness that opens `rel` for appending, writes `first`, and keeps the file
+ * open until `release()`. Then it writes `last` (when given) to the same descriptor and closes
+ * it. Linux FUSE3 only.
+ */
+async function holdOpen(
+  m: MountedWorkspace,
+  rel: string,
+  first: string,
+  last = "",
+): Promise<{ release: () => Promise<void>; closed: () => Promise<boolean> }> {
+  const id = randomUUID().slice(0, 8);
+  const gate = `/tmp/gate-${id}`;
+  const done = `/tmp/done-${id}`;
+  await m.h.shDetached(
+    [
+      'mkdir -p "$(dirname "$1/$2")"',
+      'exec 3>>"$1/$2"',
+      'printf "%s" "$3" >&3',
+      'while [ ! -e "$5" ]; do sleep 0.05; done',
+      'printf "%s" "$4" >&3',
+      "exec 3>&-",
+      'touch "$6"',
+    ].join("\n"),
+    m.env,
+    [m.dir, rel, first, last, gate, done],
+  );
+  await waitUntil(async () => ((await m.read(rel)) ?? "").endsWith(first), 5000);
+  return {
+    release: async () => {
+      await m.h.sh('touch "$1"', m.env, [gate]);
+      await waitUntil(async () => (await m.h.sh('test -e "$1"', m.env, [done])).code === 0, 5000);
+    },
+    closed: async () => (await m.h.sh('test -e "$1"', m.env, [done])).code === 0,
+  };
+}
+
 const harnesses: Harness[] = [new LinuxFuseHarness()];
 if (process.platform === "darwin") {
   harnesses.push(new MacNfsHarness());
@@ -610,6 +647,68 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
         expect(mounts.stdout).not.toContain(m.dir);
       });
     });
+  });
+
+  it.runIf(h.linux)("BFS-17 AC4: A file open for writing is not saved", async () => {
+    await withMount(h, "ac4", {}, async (m) => {
+      const writer = await holdOpen(m, "logs/run.log", "part-1\n");
+      await m.write("src/done.ts", "export const done = true;\n");
+      await sleep(2500);
+      expect(await m.workspaceText("src/done.ts")).toBe("export const done = true;\n");
+      expect(await m.workspaceText("logs/run.log")).toBeNull();
+      await writer.release();
+    });
+  });
+
+  it.runIf(h.linux)("BFS-17 AC15: The file saves after its last writer closes", async () => {
+    await withMount(h, "ac15", {}, async (m) => {
+      const first = await holdOpen(m, "logs/run.log", "part-1\n");
+      const second = await holdOpen(m, "logs/run.log", "part-2\n");
+      expect(await m.read("logs/run.log")).toBe("part-1\npart-2\n");
+      await first.release();
+      await sleep(3000);
+      expect(await m.workspaceText("logs/run.log")).toBeNull();
+      await second.release();
+      await waitUntil(
+        async () => (await m.workspaceText("logs/run.log")) === "part-1\npart-2\n",
+        2500,
+      );
+    });
+  });
+
+  describe("BFS-17 AC17: A rename does not expose a file that is still open", () => {
+    const rows = [
+      {
+        n: 1,
+        from: "out/app.js.tmp",
+        moveFrom: "out/app.js.tmp",
+        moveTo: "out/app.js",
+        to: "out/app.js",
+      },
+      {
+        n: 2,
+        from: "build/run/log.txt",
+        moveFrom: "build",
+        moveTo: "dist",
+        to: "dist/run/log.txt",
+      },
+    ];
+    it.runIf(h.linux).each(rows)(
+      "BFS-17 AC17.$n: rename $moveFrom to $moveTo while $from is open",
+      async ({ n, from, moveFrom, moveTo, to }) => {
+        await withMount(h, `ac17-${n}`, {}, async (m) => {
+          const writer = await holdOpen(m, from, "half\n", "done\n");
+          const mv = await m.h.sh('mv "$1/$2" "$1/$3"', m.env, [m.dir, moveFrom, moveTo]);
+          expect(mv.code, mv.stderr).toBe(0);
+          await sleep(2500);
+          expect(await m.workspaceText(to)).toBeNull();
+          expect(await m.workspaceText(from)).toBeNull();
+          await writer.release();
+          await waitUntil(async () => (await m.workspaceText(to)) === "half\ndone\n", 2500);
+          expect(await m.workspaceText(from)).toBeNull();
+        });
+      },
+    );
   });
 
   it("BFS-17 AC10: Flush right after a write saves at once and only once", async () => {

@@ -828,8 +828,11 @@ impl Filesystem for BrainFsLinuxFuse {
             return;
         }
 
+        // The handle id is taken before the writer count, so the count follows this handle
+        // across a rename of the file or of a parent directory.
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
         let writable_rel = if want_write {
-            self.daemon.inc_open_write(&rel_plain);
+            self.daemon.inc_open_write_handle(fh, &rel_plain);
             Some(rel_plain.clone())
         } else {
             None
@@ -849,8 +852,8 @@ impl Filesystem for BrainFsLinuxFuse {
         let file = match confined_openat_file(&self.work_dir, &rel, oflags, 0) {
             Ok(f) => f,
             Err(e) => {
-                if let Some(ref wr) = writable_rel {
-                    self.daemon.dec_open_write(wr);
+                if writable_rel.is_some() {
+                    self.daemon.dec_open_write_handle(fh);
                 }
                 reply.error(io_to_errno(e));
                 return;
@@ -872,7 +875,6 @@ impl Filesystem for BrainFsLinuxFuse {
         } else {
             FopenFlags::empty()
         };
-        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
         self.open_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -937,7 +939,8 @@ impl Filesystem for BrainFsLinuxFuse {
         }
 
         let rel_plain_create = child_rel_str.clone();
-        self.daemon.inc_open_write(&rel_plain_create);
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
+        self.daemon.inc_open_write_handle(fh, &rel_plain_create);
 
         let mut oflags = libc::O_RDWR | libc::O_CREAT;
         if excl {
@@ -950,7 +953,7 @@ impl Filesystem for BrainFsLinuxFuse {
         let file = match confined_openat_file(&self.work_dir, &child_rel, oflags, eff_mode) {
             Ok(f) => f,
             Err(e) => {
-                self.daemon.dec_open_write(&rel_plain_create);
+                self.daemon.dec_open_write_handle(fh);
                 reply.error(io_to_errno(e));
                 return;
             }
@@ -965,14 +968,13 @@ impl Filesystem for BrainFsLinuxFuse {
         let attr = match self.build_attr(req, ino, &child_rel) {
             Ok(a) => a,
             Err(e) => {
-                self.daemon.dec_open_write(&rel_plain_create);
+                self.daemon.dec_open_write_handle(fh);
                 reply.error(e);
                 return;
             }
         };
 
         self.daemon.note_local_activity();
-        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
         self.open_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1175,9 +1177,9 @@ impl Filesystem for BrainFsLinuxFuse {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fh.0)
-            && let Some(rel_w) = removed.writable_rel.as_deref()
+            && removed.writable_rel.is_some()
         {
-            self.daemon.dec_open_write(rel_w);
+            self.daemon.dec_open_write_handle(fh.0);
             // The close of a handle that changed the file starts the quiet period; a handle that
             // was opened for writing and closed with no write changes nothing.
             if removed.wrote.load(Ordering::SeqCst) {
