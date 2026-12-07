@@ -1,18 +1,18 @@
 # BFS-14: Evaluators read verified multi-scale throughput, latency, and round-trip benchmarks with commands to reproduce them
 
-**Type:** improvement · **Size (predicted):** small (T1: ≤3 files, lines unknown at plan time, 1 subsystem) · **Parent:** BFS-14
+**Type:** improvement · **Size (predicted):** medium (T2: 5 files, lines unknown at plan time, 2 subsystems) · **Parent:** BFS-14
 
 ## Goal
 
-A developer or operator evaluating the project reads the measured local-Postgres latency, throughput, SQL wire round trips, and multi-scale drift across 1,000, 5,000, and 25,000 workspace files, along with runnable commands to reproduce every table locally. Today `README.md` explains the architecture, database setups, sandbox mounts, and feature trade-offs, but publishes zero benchmark numbers and never mentions the repository's benchmark suite.
+A developer or operator evaluating the project reads the measured local-Postgres latency, throughput, SQL wire round trips, and multi-scale drift across 1,000, 5,000, and 25,000 workspace files, alongside real measured read, write, and cross-sandbox durability numbers comparing `brainfs` against native Modal Sandbox (`sb.filesystem`, ephemeral overlayfs, and Modal Volumes) and native Vercel Sandbox (`sandbox.fs`, `writeFiles`, Firecracker ext4, and `sandbox.snapshot()`) filesystems, with runnable commands (`pnpm bench`, `pnpm bench:scale`, `pnpm bench:ab`, `pnpm bench:sandboxes`) to reproduce every table. Today `README.md` explains the architecture, database setups, sandbox mounts, and feature trade-offs, but publishes zero benchmark numbers and never mentions the repository's benchmark suite.
 
 **Fails if:**
 
-- any latency, throughput, speedup, or SQL round-trip figure in `README.md` differs from the verified post-optimization measurements on `origin/dev` (`0799dfc`, commit `d3975b4`).
-- `README.md` omits the testbed configuration or gives an A/B command that compares `origin/dev` against itself (`1.0x`) instead of naming pre-optimization baseline ref `7317cd4`.
+- any local-Postgres latency, throughput, speedup, or SQL round-trip figure in `README.md` differs from the verified post-optimization measurements on `origin/dev` (`0799dfc`, commit `d3975b4`), or any cloud-sandbox read, write, or durability figure differs from the live empirical measurements or omits the testbed and RTT disclosures (`75.81 ms` Vercel tunnel, `146.92 ms` Modal tunnel, `< 0.2 ms` co-located macOS NFSv3 + loopback HTTP gateway).
+- `README.md` omits the testbed configuration, gives an A/B command that compares `origin/dev` against itself (`1.0x`) instead of naming pre-optimization baseline ref `7317cd4`, omits Modal `--auto`'s `1,333.98 ms` `sync --watch` hydration cost or describes `--auto` as kernel FUSE3, or `pnpm bench:sandboxes` leaks any created sandbox, snapshot, ephemeral Modal Volume, gateway server, `ngrok` tunnel, local mount, or Postgres container.
 - the new section introduces broken relative markdown links, heading anchors, em dashes, or banned tenant terminology.
 
-**Prototype:** skipped. Documentation-only T1 change with no UI surface and no new component.
+**Prototype:** skipped. No UI surface and no public `brainfs` npm or CLI API signature changes; benchmark script flags are specified in Technical design.
 
 ## Acceptance
 
@@ -22,7 +22,7 @@ The package documentation must present the measured local-Postgres performance r
 Every relative markdown link and heading anchor in `README.md` and `docs/*.md` must resolve on disk, and `README.md` must contain zero em dashes.
 `AC1.1`, `AC1.2`, and `AC1.3` must fail on the current `origin/dev` baseline and must pass once the section lands, while `AC1.4` must hold across the edited document.
 
-**Scope:** the new `## Performance and scale benchmarks` section in `README.md`, link integrity across `README.md` and `docs/*.md`, and contract assertions in `tests/unit/readme-completeness.test.ts`. Out: none
+**Scope:** the local-Postgres subsections of `## Performance and scale benchmarks` in `README.md`, link integrity across `README.md` and `docs/*.md`, and contract assertions in `tests/unit/readme-completeness.test.ts`. Out: cloud sandbox read/write tables (R2), cloud benchmark script (R3).
 
 ```gherkin
 @AC1 @unit @sdk
@@ -39,17 +39,65 @@ Scenario Outline: README.md publishes accurate benchmark tables, testbed disclos
     | prose hygiene and relative markdown link integrity across `README.md` and `docs/`  | zero em dashes (`\u2014`) in `README.md` and every relative file and heading anchor link resolves on disk                               |
 ```
 
+#### R2 Publish verified read, write, and cross-sandbox durability numbers against Modal and Vercel Sandbox filesystems
+
+The package documentation must present the live measured read, write, cold-attach, and cross-sandbox durability numbers (`p50` and `p95` across `1 x 4 KiB`, `1 x 256 KiB`, and `100 x 4 KiB` batches) comparing `brainfs` against `@vercel/sandbox` (`1.10.2`) and `modal` (`0.9.0`) across three execution contexts: host orchestrator / AI turn SDK calls (`BrainFs` vs `sandbox.fs`/`writeFiles` and `sb.filesystem`), in-VM POSIX inside Vercel Firecracker (`ext4` + `fsync` + `sandbox.snapshot()` vs `brainfs mount` kernel FUSE3), and in-sandbox POSIX inside Modal gVisor (`overlayfs` vs Modal `Volume` vs multi-exec `brainfs mount --auto` `sync --watch`, explicitly identifying `--auto` as `sync --watch` rather than kernel FUSE3), disclosing the `< 0.2 ms` co-located macOS NFSv3 + loopback HTTP gateway testbed alongside the `75.81 ms` Vercel and `146.92 ms` Modal HTTPS tunnel RTTs, Modal `--auto`'s `1,333.98 ms` initial `sync --watch` hydration cost, both co-located and WAN `brainfs flush` latencies, and candid guidance that paths ignored by default (`node_modules`, `target`, `.git`) or via `.brainfsignore` (such as `.next`) stay unsaved on local scratch disk for native ephemeral speed (D1, D6).
+`AC2.1`, `AC2.2`, and `AC2.3` must fail on the `origin/dev` baseline and pass once the section and script land.
+
+**Scope:** `### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox` and `pnpm bench:sandboxes` in `README.md` and `package.json`, verified in `tests/unit/readme-completeness.test.ts` (`D1`, `D6`). Out: non-Modal/Vercel sandbox providers (E2B, Daytona, Fly Sprites) (D1).
+
+```gherkin
+@AC2 @unit @sdk
+Scenario Outline: README.md publishes verified host and in-sandbox read/write numbers against Modal and Vercel Sandbox filesystems
+  Given the repository `README.md` and `package.json`
+  When the documentation contract check inspects `README.md` and `package.json` for <aspect>
+  Then the check passes with <expected>
+
+  Examples:
+    | aspect                                                 | expected                                                                                                                                                                                                                                                                                                                                               |
+    | host SDK cold attach, single-file, and 100-file R/W    | `4.64 ms` attach, `0.44`/`2.40`/`3.86 ms` reads, and `2.80`/`6.28`/`16.33 ms` writes vs Vercel (`361.06`, `143.12`/`157.34`/`966.75`, `150.95`/`176.23`/`163.59 ms`) and Modal (`647.88`, `112.00`/`118.40`/`913.33`, `217.22`/`226.96`/`1,577.65 ms`)                                                                                                  |
+    | in-sandbox Vercel FUSE3 and Modal sync --watch vs native | Vercel ext4 (`0.02`/`0.25`/`1.03 ms` reads, `0.25`/`0.33`/`22.00 ms` writes, `2,820.86 ms` snapshot handoff) vs FUSE3 (`0.12`/`0.27`/`11.87 ms` warm reads, `158.99 ms` WAN cold read, `0.21`/`0.41`/`20.07 ms` writes, `160.04`/`187.94`/`239.82 ms` WAN flush); Modal overlayfs (`0.02`/`0.03`/`1.93 ms` reads, `0.02`/`0.09`/`3.13 ms` writes) vs Volume (`11.57`/`25.84 ms`, `> 6,000 ms` bg commit) vs `--auto` `sync --watch` (`1,333.98 ms` hydration, `0.03`/`0.02`/`1.80 ms` reads, `0.02`/`0.15`/`4.39 ms` writes, `179.84`/`216.50`/`262.31 ms` WAN flush) |
+    | testbed RTT disclosures, trade-offs, and script wiring | `< 0.2 ms` macOS NFSv3 co-located gateway (`22.42`/`29.57`/`336.11 ms` flush, `45.64 ms` cold read), `75.81 ms` Vercel RTT, `146.92 ms` Modal RTT, `.brainfsignore` local scratch disk guidance, and `"bench:sandboxes"` in `package.json`                                                                                                               |
+```
+
+#### R3 Provide a deterministic cloud sandbox benchmark script with dry-run and zero leaked cloud resources
+
+When an operator runs `node scripts/bench-cloud-sandboxes.mjs --dry-run`, the script must exit `0` without starting Docker containers or cloud sandboxes and print JSON naming the `brainfsHost`, `coLocatedMount`, `vercel`, and `modal` suites along with `sandboxTimeoutMs: 180000` and `signalHandlers: ["SIGINT", "SIGTERM"]`.
+When an operator runs `scripts/bench-cloud-sandboxes.mjs` live against PostgreSQL 17, Vercel Sandbox, and Modal Sandbox, the script must enforce `180_000 ms` provider sandbox timeouts and `SIGINT`/`SIGTERM` cleanup handlers, report positive `p50` read, write, and Vercel snapshot-handoff latencies across every suite, delete any created Vercel Snapshot (`snapshot.delete()`, reporting `cleanup.snapshotsDeleted === 1`), and stop every created Vercel Sandbox, Modal Sandbox, ephemeral Modal Volume (`modal.close()`), in-process gateway server, `ngrok` tunnel, local mount (`brainfs unmount --force`), and Docker Postgres container before exiting (`cleanup.pending === 0`) (D6).
+
+**Scope:** `scripts/bench-cloud-sandboxes.mjs`, `package.json` `"bench:sandboxes"`, and integration test coverage in `tests/integration/cloud-sandboxes.test.ts`. Out: none.
+
+```gherkin
+@AC3 @integration @cli
+Scenario Outline: bench-cloud-sandboxes.mjs validates dry-run output and executes live cloud read/write benchmarks cleanly
+  Given the repository `scripts/bench-cloud-sandboxes.mjs` and the `--release` `brainfs` binaries
+  When the operator invokes `node scripts/bench-cloud-sandboxes.mjs <args>`
+  Then the process exits with code 0 and <outcome>
+
+  Examples:
+    | args                                 | outcome                                                                                                                                                              |
+    | --dry-run                            | prints JSON listing `brainfsHost`, `coLocatedMount`, `vercel`, and `modal` workloads with `sandboxTimeoutMs === 180000` and `["SIGINT", "SIGTERM"]` signal handlers  |
+    | --iters 1 --warmup 0 --batch-iters 1 | reports positive `p50` read, write, and Vercel snapshot handoff latencies across all four suites with `cleanup.snapshotsDeleted === 1` and `cleanup.pending === 0`   |
+```
+
 ## Surfaces
 
-- Node SDK (`@sdk`): `README.md` ships as the public documentation surface of the `brainfs` npm package and GitHub repository; `AC1` (`@unit @sdk`) verifies the section in `tests/unit/readme-completeness.test.ts`. No runtime TypeScript or N-API signature changes.
+- Node SDK (`@sdk`): `README.md` ships as the public documentation surface of the `brainfs` npm package and GitHub repository; `AC1` and `AC2` (`@unit @sdk`) verify both local-Postgres and Modal/Vercel comparison tables in `tests/unit/readme-completeness.test.ts`. No runtime TypeScript or N-API signature changes.
 - Mount Gateway (`@gateway`): no change.
-- CLI and Mount (`@cli`): no change.
+- CLI and Mount (`@cli`): `scripts/bench-cloud-sandboxes.mjs` (`pnpm bench:sandboxes`) drives `brainfs mount`, `brainfs mount --auto`, and `brainfs flush` against co-located and live cloud sandboxes; `AC3` (`@integration @cli`) proves both `--dry-run` and live execution in `tests/integration/cloud-sandboxes.test.ts`.
 
 ## Docs and changelog
 
 **Changelog:** none, internal
 
-**Docs:** `README.md`: add `## Performance and scale benchmarks` immediately after `## Architecture at a glance` (before `## TypeScript SDK, AI tools, and Mount Gateway`), linking to [docs/sdk.md](docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles) for `fs.readFiles` and `turn.writeFiles`.
+**Docs:** `README.md`: add `## Performance and scale benchmarks` immediately after `## Architecture at a glance` (before `## TypeScript SDK, AI tools, and Mount Gateway`), covering both the local-Postgres multi-scale / A/B benchmarks (`W1`..`W9`, `B1`..`B3`) and `### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox` (`D1`, `D6`), linking to [docs/sdk.md](docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles) for `fs.readFiles` and `turn.writeFiles`.
+
+## Decisions
+
+- **D1** (made): Include real measured read and write benchmark numbers comparing `brainfs` against native Modal and Vercel Sandbox filesystems in `README.md`. Decided: Nico ("ion the performace vs modal vercel filesystem I want to see read and write real numbers").
+- **D4** (superseded by D6): Scope Modal and Vercel Sandbox read/write benchmarks to sibling issue `BFS-16` while `#3` (`BFS-14`) was mid-build. Decided: build agent.
+- **D5** (made): Run Codex reviews with Grok on Claude Opus 5.5 when OpenAI Codex is unavailable. Decided: Nico ("do codex reviews with grok opus 55").
+- **D6** (made): Fold the verified Modal and Vercel Sandbox read/write benchmark tables and reproducible `pnpm bench:sandboxes` script directly into `README.md` on `BFS-14` (`#3`), superseding `D4`. Decided: Nico ("this is good data lets add this to the readme").
 
 ## Technical design
 
@@ -59,7 +107,7 @@ Scenario Outline: README.md publishes accurate benchmark tables, testbed disclos
   - Virtual Bash 10-command agent pipeline (`W5`): `1,245.49 ms -> 10.89 ms` on `25,000` files (`114.4x` faster, `189 -> 17` SQL RTTs) and `576.25 ms -> 10.04 ms` on `5,000` files (`57.4x` faster, `996.4 cmds/s`).
   - Multi-file reads and atomic commits: `100`-file batch read `fs.readFiles` (`B1` vs `W3` point-read baseline) runs in `2.43 ms` on `5,000` files (`84.9x` faster, `41,152.3 reads/s`, `600 -> 1` SQL RTT) and `2.66 ms` on `25,000` files (`75.5x` faster, `37,594.0 reads/s`); `100`-file turn write + CAS commit (`W1`) runs in `48.45 ms` on `25,000` files (`35.1x` faster, `1,503 -> 2` SQL RTTs); single-file read + edit + CAS commit (`W2`) runs in `1.80 ms` on `5,000` files and `2.86 ms` on `25,000` files (`10.5x` faster, `27 -> 2` SQL RTTs).
   - Total PostgreSQL wire round trips across `W1` through `W9`: `7,379 -> 238` SQL round trips (`31.0x` fewer network round trips, which compounds further over cross-AZ or serverless Postgres links where each RTT adds `0.5` to `3 ms`).
-- **Verified tables to include verbatim from `d3975b4` (`0799dfc` on `origin/dev`):**
+- **Verified local-Postgres tables to include verbatim from `d3975b4` (`0799dfc` on `origin/dev`):**
   1. `### 25,000-file workspace (same-window alternating A/B, 2 rounds)` (seed `25,000` files: `180,728.3 ms -> 3,295.1 ms`, `54.8x` faster, `7,569 files/s`):
 
 | ID | Workload | Base p50 (ms) | Now p50 (ms) | Speedup | Now p95 (ms) | Throughput | SQL RTTs (Base -> Now) |
@@ -108,31 +156,34 @@ Scenario Outline: README.md publishes accurate benchmark tables, testbed disclos
 | B3 | VirtualShell Root & Package Skip-Scan `ls` | 3.16 | 3.36 | 4.22 | 5 | 1.34x |
 
   Include a short architectural note beneath the multi-scale table explaining why `W1` through `W6` and `B1` through `B3` stay nearly flat across a `25x` larger tree (O(log N) B-tree skip-scans, connection-local prepared statements, and single-RPC `UNNEST` commits) while `W7` and `W8` grow modestly with gateway delta/replay payload size.
+- **Cloud sandbox comparison subsection (`### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox`, `D1`, `D6`):**
+  - Testbed disclosure (`@vercel/sandbox@1.10.2` `Amazon Linux 2023` Firecracker microVM in `iad1` with `75.81 ms` HTTPS tunnel RTT; `modal@0.9.0` `python:3.12-slim` on `4.19.0-gvisor` in `us-east` + `modal.volumes.ephemeral()` with `146.92 ms` HTTPS tunnel RTT; co-located baseline on Apple Silicon macOS `NFSv3` + loopback HTTP gateway `< 0.2 ms` RTT).
+  - `#### 1. Host orchestrator / AI turn read and write`: `4.64 ms` cold attach (`77.8x` vs Vercel `361.06 ms`, `139.6x` vs Modal `647.88 ms`), `0.44 ms` / `2.40 ms` / `3.86 ms` reads (`325.3x` / `65.6x` / `250.5x` vs Vercel `143.12`/`157.34`/`966.75 ms`, `254.5x` / `49.3x` / `236.6x` vs Modal `112.00`/`118.40`/`913.33 ms`), and `2.80 ms` / `6.28 ms` / `16.33 ms` durable CAS writes (`53.9x` / `28.1x` / `10.0x` vs Vercel `150.95`/`176.23`/`163.59 ms`, `77.6x` / `36.1x` / `96.6x` vs Modal `217.22`/`226.96`/`1,577.65 ms`).
+  - `#### 2. Inside live Vercel Sandbox (Firecracker microVM)`: native `/tmp` ext4 + `fsync` (`0.02`/`0.25`/`1.03 ms` warm reads, `0.25`/`0.33`/`22.00 ms` local writes, `2,820.86 ms` `sandbox.snapshot()` + boot/restore terminating VM A) vs `brainfs mount /workspace` kernel FUSE3 (`0.12`/`0.27`/`11.87 ms` warm reads via `FOPEN_KEEP_CACHE`, `0.21`/`0.41`/`20.07 ms` local write-back, `158.99 ms` WAN / `45.64 ms` co-located cold `4 KiB` read, and `160.04`/`187.94`/`239.82 ms` WAN flush vs `22.42`/`29.57`/`336.11 ms` co-located macOS NFSv3 flush keeping VM A alive).
+  - `#### 3. Inside live Modal Sandbox (gVisor + Modal Volume)`: ephemeral `/tmp` overlayfs (`0.02`/`0.03`/`1.93 ms` reads, `0.02`/`0.09`/`3.13 ms` writes, lost on exit) vs mounted Modal `Volume` (`/mnt/vol`: `0.11`/`0.13`/`11.57 ms` reads, `0.33`/`0.55`/`25.84 ms` writes, `> 6,000 ms` `allowBackgroundCommits` lag across concurrently running sandboxes) vs multi-exec `brainfs mount --auto --daemon /workspace` (`sync --watch` hydration onto overlayfs in `1,333.98 ms` over `146.92 ms` WAN, `0.03`/`0.02`/`1.80 ms` warm reads and `0.02`/`0.15`/`4.39 ms` local writes, `6.4x` and `5.9x` faster than Modal Volume on `100`-file bursts, and `179.84`/`216.50`/`262.31 ms` WAN flush vs `22.42`/`29.57`/`336.11 ms` co-located flush; note that unprivileged `brainfs mount /workspace -- <cmd>` uses namespace FUSE3 per `docs/cli.md` while root multi-exec `--auto` uses `sync --watch`).
+  - Candid takeaway note explaining both why co-located `100 x 4 KiB` macOS NFSv3 flush (`336.11 ms` directory walk) differs from Linux FUSE3 in-memory dirty inode tracking (`239.82 ms` over WAN), and why built-in ignore defaults (`node_modules`, `target`, `.git`) plus custom `.brainfsignore` entries (such as `.next`) stay unsaved and unshared on local scratch disk for native ephemeral speed (`0.02 ms` to `22.00 ms`).
 - **Reproducible commands subsection (`### Reproduce these numbers locally`):**
   - `pnpm bench` (`5,000`-file suite, auto-starts ephemeral `pgvector/pgvector:pg17` if `BRAINFS_BENCH_DATABASE_URL` is unset).
   - `pnpm bench:scale` (`1,000 -> 5,000 -> 25,000` multi-scale run).
   - `pnpm bench:ab` (same-window alternating A/B against `origin/dev` for branch regression checks) and `node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5` (reproducing the pre-`BFS-7` `v0.1.0` baseline `7317cd4` vs current `HEAD` A/B run).
-  - Planner's call: document both `pnpm bench:ab` (for ongoing PR regression checks against `origin/dev`) and the explicit `--ab-ref 7317cd4` invocation (because `BFS-7` is already merged into `origin/dev`, so bare `pnpm bench:ab` on `dev` compares `dev` against itself).
-- **Contract test in `tests/unit/readme-completeness.test.ts`:** Add a `describe` / `it` block named with `BFS-14 AC1` (`AC1.1` to `AC1.4`) asserting the presence of `## Performance and scale benchmarks`, the exact key cells from the 25k A/B, 5k A/B, and 1k/5k/25k multi-scale tables, the testbed and reproduction commands (`pgvector/pgvector:pg17`, `pnpm bench`, `pnpm bench:scale`, `pnpm bench:ab`, `7317cd4`), zero `\u2014` characters in `README.md`, and full relative link/anchor resolution.
-- **UI library:** no UI surface. **Events:** none. **Proof needs:** none (unit test runs in milliseconds on disk). **Rollout:** none.
-- **Files:** modify: `README.md`, `tests/unit/readme-completeness.test.ts`. create: none.
+  - `pnpm bench:sandboxes` (`node scripts/bench-cloud-sandboxes.mjs --dry-run` and live options `--iters`, `--warmup`, `--batch-iters`, `--only`, `--db-url`, `--json-out`).
+- **Cloud benchmark script (`scripts/bench-cloud-sandboxes.mjs` + `package.json` `"bench:sandboxes"`):** Self-contained benchmark script tracking active cleanup callbacks (`cleanup.pending`) across `SIGINT`/`SIGTERM` and `finally` blocks for Docker Postgres, local mount (`brainfs unmount --force`), in-process gateway `http.Server`, `ngrok`, Vercel Sandboxes (`timeout: 180_000` + `stop()`), Vercel Snapshots (`expiration: 86_400_000` + `snapshot.delete()`, `cleanup.snapshotsDeleted === 1`), and Modal Sandboxes + ephemeral Modal Volumes (`timeoutMs: 180_000` + `terminate()` + `modal.close()`).
+- **Contract and integration tests:** `BFS-14 AC1` (`AC1.1` to `AC1.4`) and `BFS-14 AC2` (`AC2.1` to `AC2.3`) in `tests/unit/readme-completeness.test.ts`; `BFS-14 AC3` (`AC3.1` `--dry-run` and `AC3.2` live run) in `tests/integration/cloud-sandboxes.test.ts` (using the same Docker/`ngrok`/Vercel/Modal credential guard as the existing live suites in `cloud-sandboxes.test.ts`).
+- **UI library:** no UI surface. **Events:** none. **Proof needs:** Docker `pgvector/pgvector:pg17`, `ngrok`, Vercel CLI auth, Modal `[braingrid]` credentials, and `--release` `brainfs` binaries (all verified live on 2026-12-07). **Rollout:** none.
+- **Files:** modify: `README.md`, `package.json`, `tests/unit/readme-completeness.test.ts`, `tests/integration/cloud-sandboxes.test.ts`. create: `scripts/bench-cloud-sandboxes.mjs`.
 
 ## Record
 
 - Agent: Claude Code. Session ID: grok-brainfs-readme-perf-plan.
 - Build agent: Claude Code. Build session: ea53d0c7-3b29-42bd-8fd3-12da96577a3f.
 - Baseline: origin/dev @ 0799dfc44acd8daaca3cd565222aeb598664442f fetched 2026-12-07T15:44:48Z.
-- Inputs checked: drift between PR `#2` (`d3975b4`) measured figures and `README.md` tables (`AC1.1`, `AC1.2`) · `pnpm bench:ab` defaulting `--ab-ref` to `origin/dev` now that `BFS-7` is merged (`AC1.3`, explicit `--ab-ref 7317cd4`) · broken relative markdown links or heading anchors to `docs/sdk.md` (`AC1.4`) · em dashes and banned tenant wording in `README.md` (`AC1.4` and `kit copy check`).
+- Inputs checked: drift between PR `#2` (`d3975b4`) measured figures and `README.md` tables (`AC1.1`, `AC1.2`) · `pnpm bench:ab` defaulting `--ab-ref` to `origin/dev` now that `BFS-7` is merged (`AC1.3`, explicit `--ab-ref 7317cd4`) · host-side and in-sandbox Modal (`0.9.0`) and Vercel (`1.10.2`) read/write/handoff figures, co-located macOS NFSv3 vs WAN RTT disclosures, Modal `--auto` `1,333.98 ms` hydration, and `.brainfsignore` local scratch disk rules (`AC2`) · `SIGINT`/`SIGTERM` + `finally` cleanup (`cleanup.pending === 0`), `snapshot.delete()`, ephemeral Modal Volume teardown, and `180s` sandbox timeout backstops (`AC3`) · broken relative markdown links, heading anchors, em dashes, and banned tenant wording (`AC1.4` and `kit copy check`).
 - Plan review: Codex unavailable
 
 ## Work
 
-**Goal:** A developer or operator evaluating `brainfs` reads the verified local-Postgres latency, throughput, SQL wire round trips, and multi-scale drift across 1,000, 5,000, and 25,000 workspace files, along with runnable commands to reproduce every table locally, in `README.md`.
-**Proves:** AC1
-**Plan:** Deliver `R1` across `README.md` and `tests/unit/readme-completeness.test.ts`:
-1. Insert `## Performance and scale benchmarks` in `README.md` immediately after `## Architecture at a glance` (before `## TypeScript SDK, AI tools, and Mount Gateway`), opening with the local-Postgres testbed disclosure (`pgvector/pgvector:pg17` in Docker over loopback TCP, `--release` `napi-rs` native addon, in-process PostgreSQL wire-protocol proxy counting exact frontend `'Q'` SimpleQuery + `'S'` Sync network round trips, `'P'` Parse messages, and wire KiB, with SHA-256 verification and workspace quota/CAS checks active on every call).
-2. Present the four headline speedups (monorepo seeding `54.8x` on `25,000` files and `12.3x` on `5,000` files; Virtual Bash 10-command pipeline `114.4x` on `25,000` files and `57.4x` on `5,000` files; batch read `fs.readFiles` `84.9x` on `5,000` files and `75.5x` on `25,000` files plus `35.1x` `W1` and `10.5x` `W2`; `7,379 -> 238` total SQL wire round trips across `W1`..`W9`, `31.0x` fewer), linking `fs.readFiles` and `turn.writeFiles` to `docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles`.
-3. Include the three verified tables verbatim from `d3975b4` (`0799dfc` on `origin/dev`): `### 25,000-file workspace (same-window alternating A/B, 2 rounds)`, `### 5,000-file workspace (same-window alternating A/B, 2 rounds)`, and `### Scaling from 1,000 to 25,000 files`, followed by the architectural scaling note (`W1`..`W6` and `B1`..`B3` O(log N) B-tree skip-scans, connection-local prepared statements, and single-RPC `UNNEST` commits vs `W7`/`W8` gateway delta/replay payload growth) and `### Reproduce these numbers locally` (`pnpm bench`, `pnpm bench:scale`, `pnpm bench:ab`, and `node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5`). Keep `README.md` free of em dashes (`\u2014`) and banned tenant terminology.
-4. Add `BFS-14 AC1.1` to `BFS-14 AC1.4` in `tests/unit/readme-completeness.test.ts`, verifying first that `AC1.1`, `AC1.2`, and `AC1.3` fail on the unedited `origin/dev` `README.md` and then pass alongside `AC1.4` once `README.md` is updated.
-**Files:** `modify:` `README.md`, `tests/unit/readme-completeness.test.ts` · `create:` none
+**Goal:** A developer or operator evaluating `brainfs` reads verified local-Postgres (`1,000 -> 25,000` files and `v0.1.0` A/B) and cloud-sandbox (`brainfs` vs Modal and Vercel Sandbox filesystems) read, write, round-trip, and durability benchmarks in `README.md`, with runnable commands (`pnpm bench`, `pnpm bench:scale`, `pnpm bench:ab`, `pnpm bench:sandboxes`) to reproduce every table.
+**Proves:** AC1, AC2, AC3
+**Plan:** Deliver `R1`, `R2`, and `R3` across `README.md`, `package.json`, `scripts/bench-cloud-sandboxes.mjs`, `tests/unit/readme-completeness.test.ts`, and `tests/integration/cloud-sandboxes.test.ts`.
+**Files:** `modify:` `README.md`, `package.json`, `tests/unit/readme-completeness.test.ts`, `tests/integration/cloud-sandboxes.test.ts` · `create:` `scripts/bench-cloud-sandboxes.mjs`
 **Tags:** []

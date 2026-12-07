@@ -201,6 +201,70 @@ In a standalone multi-scale run (`pnpm bench:scale`), workspace seeding complete
 
 Across a `25x` larger workspace (`1,000 -> 25,000` files), non-gateway workloads (`W1` through `W6`, `W9`, and `B1` through `B3`) move by `0.87x` to `2.09x`: virtual Bash, hybrid search, and single-RPC or prepared reads stay within `0.87x` to `1.53x`, while `100`-file commits, `8`-agent bursts, and `25x` subtree listings move by `1.68x` to `2.09x`. Directory traversal uses recursive `O(log N)` B-tree skip-scans (`list_dir_entries`) instead of full-workspace scans, point and batch reads execute over connection-local prepared statements, and multi-file commits stage and lock digests in one `UNNEST` RPC (`app_stage_and_commit_fs_turn`). `W7` (`2.77x`) and `W8` (`4.39x`) grow with the larger Mount Gateway delta tree and paginated SSE `Last-Event-ID` catch-up payloads.
 
+### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox
+
+Agent workflows perform file I/O in two places: on the **host orchestrator** (AI SDK tool turns reading files, editing code, and committing workspace changes without booting a VM) and **inside a live cloud sandbox** (compilers, test runners, and POSIX tools reading and writing `/workspace`). The tables below report live end-to-end `p50` (`p95`) latencies across both paths:
+
+- **Host and `brainfs` store:** Apple Silicon macOS (`us-west`) + Docker `pgvector/pgvector:pg17` over loopback TCP + `--release` `napi-rs` native addon (`SHA-256` verification, workspace quotas, path claims, and `expected_sha256` CAS checks active).
+- **Co-located Mount Gateway baseline:** Apple Silicon macOS `NFSv3` mount (`brainfs mount --daemon`) against a local loopback HTTP gateway (`< 0.2 ms` HTTP RTT), modeling a Mount Gateway deployed in the same region as your sandboxes.
+- **Live Vercel Sandbox:** `@vercel/sandbox@1.10.2` (`Amazon Linux 2023` Firecracker microVM in `iad1`; measured in-VM HTTPS `/healthz` tunnel RTT = `75.81 ms` p50).
+- **Live Modal Sandbox + Modal Volume:** `modal@0.9.0` (`python:3.12-slim` on `4.19.0-gvisor` in `us-east` + `modal.volumes.ephemeral()` mounted at `/mnt/vol`; measured in-sandbox HTTPS `/healthz` tunnel RTT = `146.92 ms` p50).
+
+#### 1. Host orchestrator / AI turn read and write
+
+When your AI agent reads context, searches code, or writes a multi-file patch from your Node.js backend, `brainfs` talks directly to Postgres in milliseconds instead of booting a cloud VM and making per-file HTTPS or gRPC round trips into a running container:
+
+| Operation | `brainfs` Host SDK (Postgres CAS) | Vercel Sandbox SDK (`sandbox.fs` / `writeFiles`) | Modal Sandbox SDK (`sb.filesystem` on `/mnt/vol`) | `brainfs` Speedup |
+| --- | ---: | ---: | ---: | --- |
+| Cold open / workspace attach | **4.64 ms** (`p95 6.23 ms`, `0 ms` VM boot) | `361.06 ms` (`Sandbox.create`) | `647.88 ms` (`sandboxes.create` + Volume) | **77.8x** vs Vercel · **139.6x** vs Modal |
+| Read 1 file (`4 KiB`) | **0.44 ms** (`p95 0.50 ms`) | `143.12 ms` (`p95 183.45 ms`) | `112.00 ms` (`p95 113.81 ms`) | **325.3x** vs Vercel · **254.5x** vs Modal |
+| Read 1 file (`256 KiB`) | **2.40 ms** (`p95 2.48 ms`) | `157.34 ms` (`p95 173.44 ms`) | `118.40 ms` (`p95 119.92 ms`) | **65.6x** vs Vercel · **49.3x** vs Modal |
+| Read 100 files (`100 x 4 KiB`) | **3.86 ms** (`25,907 files/s`, `p95 6.27 ms`) | `966.75 ms` (`103.4 files/s`, 16-way conc.) | `913.33 ms` (`109.5 files/s`, 16-way conc.) | **250.5x** vs Vercel · **236.6x** vs Modal |
+| Write 1 file (`4 KiB`) | **2.80 ms** (`p95 3.49 ms`, durable CAS) | `150.95 ms` (`p95 174.85 ms`, ephemeral VM) | `217.22 ms` (`p95 218.38 ms`, `/mnt/vol`) | **53.9x** vs Vercel · **77.6x** vs Modal |
+| Write 1 file (`256 KiB`) | **6.28 ms** (`p95 9.14 ms`, durable CAS) | `176.23 ms` (`p95 279.70 ms`, ephemeral VM) | `226.96 ms` (`p95 377.19 ms`, `/mnt/vol`) | **28.1x** vs Vercel · **36.1x** vs Modal |
+| Write 100 files (`100 x 4 KiB`) | **16.33 ms** (`6,124 files/s`, durable CAS) | `163.59 ms` (`611.3 files/s`, `writeFiles`) | `1,577.65 ms` (`63.4 files/s`, 16-way conc.) | **10.0x** vs Vercel · **96.6x** vs Modal |
+
+#### 2. Inside live Vercel Sandbox (Firecracker microVM)
+
+Inside Vercel's Firecracker microVM, `brainfs mount --daemon /workspace` attaches over kernel FUSE3 in `319.99 ms` with zero packages installed (`FOPEN_KEEP_CACHE` + local write-back staging). Native `/vercel/sandbox` and `/tmp` ext4 files vanish when the VM exits unless you call `sandbox.snapshot()`, which **terminates the running VM**; `brainfs flush` commits dirty inodes atomically to Postgres while keeping the VM alive:
+
+| In-VM Operation (`node:fs`) | Native Vercel `/tmp` ext4 | `brainfs` FUSE3 (`75.81 ms` WAN tunnel) | `brainfs` Co-located Gateway (`< 0.2 ms` macOS `NFSv3`) |
+| --- | ---: | ---: | ---: |
+| Warm read 1 file (`4 KiB`) | `0.02 ms` (`p95 0.12 ms`) | **0.12 ms** (`p95 0.14 ms`, `FOPEN_KEEP_CACHE`) | `0.65 ms` (`p95 0.77 ms`) |
+| Warm read 1 file (`256 KiB`) | `0.25 ms` (`p95 0.46 ms`) | **0.27 ms** (`p95 0.30 ms`, `FOPEN_KEEP_CACHE`) | cached locally after first open |
+| Warm read 100 files (`100 x 4 KiB`) | `1.03 ms` (`p95 1.74 ms`) | **11.87 ms** (`p95 15.32 ms`, `0` HTTP calls) | `88.11 ms` (`p95 137.86 ms`) |
+| Cold first-open read (`4 KiB`) | requires pre-upload | `158.99 ms` (lazy fetch over `75.81 ms` WAN) | **45.64 ms** (`7.74 ms` on `256 KiB` warm socket) |
+| Local write 1 file (`4 KiB`) | `0.25 ms` (`p95 0.36 ms`, `fsync`) | **0.21 ms** (`p95 0.34 ms`, write-back cache) | local write-back cache |
+| Local write 1 file (`256 KiB`) | `0.33 ms` (`p95 0.50 ms`, `fsync`) | **0.41 ms** (`p95 0.48 ms`, write-back cache) | local write-back cache |
+| Local write 100 files (`100 x 4 KiB`) | `22.00 ms` (`p95 25.19 ms`, `fsync`) | **20.07 ms** (`p95 22.27 ms`, write-back cache) | local write-back cache |
+| Durable commit 1 file (`4 KiB`) | `2,273.25 ms` (`snapshot()`, **stops VM**) | `160.04 ms` (`flush` over `75.81 ms` WAN) | **22.42 ms** (`p95 24.31 ms`) |
+| Durable commit 1 file (`256 KiB`) | `2,273.25 ms` (`snapshot()`, **stops VM**) | `187.94 ms` (`flush` over `75.81 ms` WAN) | **29.57 ms** (`p95 31.17 ms`) |
+| Durable commit 100 files (`100 x 4 KiB`) | `2,273.25 ms` (`snapshot()`, **stops VM**) | **239.82 ms** (`flush` over `75.81 ms` WAN) | **336.11 ms** (`p95 384.97 ms`) |
+| Sandbox A -> Sandbox B handoff | **2,820.86 ms** (`2,273.25 ms` snap + `547.61 ms` boot/read; kills VM A) | **160.04 ms** flush (VM A stays alive; Host -> VM SSE push `561.06 ms`) | **22.42 ms** flush + instant CAS visibility |
+
+#### 3. Inside live Modal Sandbox (gVisor + Modal Volume)
+
+In Modal (`4.19.0-gvisor`), single-command unprivileged builds (`brainfs mount /workspace -- <cmd>`) enter a `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 namespace (see [docs/cli.md](docs/cli.md)), while root multi-exec `brainfs mount --auto --daemon /workspace` runs `sync --watch`, batch-hydrating the workspace onto Modal's in-RAM container overlayfs in `1,333.98 ms` over the `146.92 ms` WAN tunnel. Once hydrated, local reads and writes hit native overlayfs directly, beating mounted Modal Volume FUSE latency by `3.7x` to `16.5x`:
+
+| In-Sandbox Operation (`python3`) | Modal `/tmp` OverlayFS (ephemeral) | Modal `Volume` (`/mnt/vol`, persistent) | `brainfs mount --auto` (`sync --watch`) |
+| --- | ---: | ---: | ---: |
+| Initial attach / hydration | `0 ms` (empty scratch) | included in `647.88 ms` sandbox create | `1,333.98 ms` (`sync --watch` over `146.92 ms` WAN) |
+| Warm read 1 file (`4 KiB`) | `0.02 ms` (`p95 0.02 ms`) | `0.11 ms` (`p95 0.12 ms`) | **0.03 ms** (`p95 0.03 ms`, **3.7x** vs Volume) |
+| Warm read 1 file (`256 KiB`) | `0.03 ms` (`p95 0.16 ms`) | `0.13 ms` (`p95 0.14 ms`) | **0.02 ms** (`p95 0.03 ms`, **6.5x** vs Volume) |
+| Warm read 100 files (`100 x 4 KiB`) | `1.93 ms` (`p95 2.01 ms`) | `11.57 ms` (`p95 12.01 ms`) | **1.80 ms** (`p95 1.88 ms`, **6.4x** vs Volume) |
+| Local write 1 file (`4 KiB`) | `0.02 ms` (`p95 0.05 ms`, `fsync`) | `0.33 ms` (`p95 0.34 ms`, `fsync`) | **0.02 ms** (`p95 0.02 ms`, **16.5x** vs Volume) |
+| Local write 1 file (`256 KiB`) | `0.09 ms` (`p95 0.10 ms`, `fsync`) | `0.55 ms` (`p95 0.71 ms`, `fsync`) | **0.15 ms** (`p95 0.16 ms`, **3.7x** vs Volume) |
+| Local write 100 files (`100 x 4 KiB`) | `3.13 ms` (`p95 7.32 ms`, `fsync`) | `25.84 ms` (`p95 27.08 ms`, `sync -f`) | **4.39 ms** (`p95 4.46 ms`, **5.9x** vs Volume) |
+| Durable commit 1 file (`4 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | `179.84 ms` (`flush` over `146.92 ms` WAN · **22.42 ms** co-located) |
+| Durable commit 1 file (`256 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | `216.50 ms` (`flush` over `146.92 ms` WAN · **29.57 ms** co-located) |
+| Durable commit 100 files (`100 x 4 KiB`) | lost when sandbox exits | `> 6,000 ms` async bg commit (`allowBackgroundCommits`) | **262.31 ms** (`flush` over `146.92 ms` WAN · **336.11 ms** co-located) |
+
+Key takeaways from the live cloud runs:
+
+- **Cross-sandbox durability without stopping VMs:** Vercel `sandbox.snapshot()` takes `2,273.25 ms` (`2,820.86 ms` end-to-end with restore) and terminates the source VM. In `modal@0.9.0`, `ModalClient` mounts volumes with `allowBackgroundCommits: true` and exposes zero JavaScript `commit()` or `reload()` RPCs, so a file written and `fsync`ed in Sandbox A was still invisible to a second running Sandbox B after `6,044.67 ms`. `brainfs flush` commits atomically to Postgres in `22.42 ms` (`4 KiB` co-located) or `160.04 ms` to `179.84 ms` (cross-country WAN) with immediate `expected_sha256` CAS visibility across every host turn and sandbox.
+- **Why Linux FUSE3 `100`-file flush beats macOS `NFSv3`:** On `100 x 4 KiB` commits, Linux FUSE3 inside Vercel tracks dirty inodes in memory (`239.82 ms` even over a `75.81 ms` WAN tunnel), whereas the macOS `NFSv3` co-located baseline walks the staging directory (`336.11 ms`).
+- **Keep throwaway build caches on local scratch disk:** Built-in ignore defaults (`node_modules`, `target`, `.git`) and custom `.brainfsignore` rules (such as `.next`) stay unsaved and unshared on local scratch disk, running at raw ephemeral disk speed (`0.02 ms` to `22.00 ms` on Vercel ext4 and `0.02 ms` to `3.13 ms` on Modal overlayfs) while `brainfs` versions source files, configs, and build outputs in Postgres.
+
 ### Reproduce these numbers locally
 
 When `BRAINFS_BENCH_DATABASE_URL` is unset, the benchmark runner starts and cleans up an ephemeral `pgvector/pgvector:pg17` Docker container automatically:
@@ -218,6 +282,10 @@ node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale
 
 # 4. Compare a feature branch against origin/dev (reports ~1.0x on an unchanged dev checkout)
 pnpm bench:ab
+
+# 5. Inspect or run the live Modal + Vercel Sandbox read/write benchmark (requires Docker, ngrok, Vercel, and Modal auth)
+pnpm bench:sandboxes -- --dry-run
+pnpm bench:sandboxes
 ```
 
 Because `origin/dev` already includes these storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to reproduce the full speedup over `v0.1.0`. The `--ab` runner prints `W1` through `W9` directly (`fs.readFiles` was added after `7317cd4`); the `B1` row in both A/B tables compares `B1` from `pnpm bench` and `pnpm bench:scale` against the A/B `W3` point-read baseline.

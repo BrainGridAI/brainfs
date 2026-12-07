@@ -119,6 +119,39 @@ function extractH3Subsection(sectionMarkdown: string, headingText: string): stri
   return lines.slice(startIdx).join("\n");
 }
 
+function extractH4Subsection(sectionMarkdown: string, headingText: string): string {
+  const lines = sectionMarkdown.split(/\r?\n/);
+  const target = `#### ${headingText}`.toLowerCase();
+  let startIdx = -1;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && line.trim().toLowerCase() === target) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return "";
+  }
+  inFence = false;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^#{2,4}\s+/.test(line)) {
+      return lines.slice(startIdx, i).join("\n");
+    }
+  }
+  return lines.slice(startIdx).join("\n");
+}
+
 function parseMarkdownTableRows(markdown: string): string[][] {
   const rows: string[][] = [];
   for (const rawLine of stripFencedCodeBlocks(markdown).split(/\r?\n/)) {
@@ -743,5 +776,225 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
         }
       }
     }
+  });
+});
+
+describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sandbox", () => {
+  const readmePath = resolve(REPO_ROOT, "README.md");
+
+  it("BFS-14 AC2.1: host SDK cold attach, single-file, and 100-file R/W", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const cloudSub = extractH3Subsection(
+      perfSection,
+      "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
+    );
+    expect(
+      cloudSub.length,
+      "missing '### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox'",
+    ).toBeGreaterThan(0);
+
+    const hostSub = extractH4Subsection(cloudSub, "1. Host orchestrator / AI turn read and write");
+    const hostRows = parseMarkdownTableRows(hostSub);
+    expect(hostRows[0]).toEqual([
+      "Operation",
+      "`brainfs` Host SDK (Postgres CAS)",
+      "Vercel Sandbox SDK (`sandbox.fs` / `writeFiles`)",
+      "Modal Sandbox SDK (`sb.filesystem` on `/mnt/vol`)",
+      "`brainfs` Speedup",
+    ]);
+
+    const expectedHostMetrics = [
+      {
+        op: "Cold open / workspace attach",
+        brainfsMs: 4.64,
+        vercelMs: 361.06,
+        modalMs: 647.88,
+        vsVercel: "77.8x",
+        vsModal: "139.6x",
+      },
+      {
+        op: "Read 1 file (`4 KiB`)",
+        brainfsMs: 0.44,
+        vercelMs: 143.12,
+        modalMs: 112.0,
+        vsVercel: "325.3x",
+        vsModal: "254.5x",
+      },
+      {
+        op: "Read 1 file (`256 KiB`)",
+        brainfsMs: 2.4,
+        vercelMs: 157.34,
+        modalMs: 118.4,
+        vsVercel: "65.6x",
+        vsModal: "49.3x",
+      },
+      {
+        op: "Read 100 files (`100 x 4 KiB`)",
+        brainfsMs: 3.86,
+        vercelMs: 966.75,
+        modalMs: 913.33,
+        vsVercel: "250.5x",
+        vsModal: "236.6x",
+      },
+      {
+        op: "Write 1 file (`4 KiB`)",
+        brainfsMs: 2.8,
+        vercelMs: 150.95,
+        modalMs: 217.22,
+        vsVercel: "53.9x",
+        vsModal: "77.6x",
+      },
+      {
+        op: "Write 1 file (`256 KiB`)",
+        brainfsMs: 6.28,
+        vercelMs: 176.23,
+        modalMs: 226.96,
+        vsVercel: "28.1x",
+        vsModal: "36.1x",
+      },
+      {
+        op: "Write 100 files (`100 x 4 KiB`)",
+        brainfsMs: 16.33,
+        vercelMs: 163.59,
+        modalMs: 1577.65,
+        vsVercel: "10.0x",
+        vsModal: "96.6x",
+      },
+    ];
+
+    expect(hostRows.slice(1)).toHaveLength(expectedHostMetrics.length);
+    for (const [i, exp] of expectedHostMetrics.entries()) {
+      const row = hostRows[i + 1] ?? [];
+      expect(row[0]).toBe(exp.op);
+      expect(row[1]).toContain(`${exp.brainfsMs.toFixed(2)} ms`);
+      expect(row[2]).toContain(
+        exp.vercelMs >= 1000
+          ? `${exp.vercelMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
+          : `${exp.vercelMs.toFixed(2)} ms`,
+      );
+      expect(row[3]).toContain(
+        exp.modalMs >= 1000
+          ? `${exp.modalMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
+          : `${exp.modalMs.toFixed(2)} ms`,
+      );
+      expect(`${(exp.vercelMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsVercel);
+      expect(`${(exp.modalMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsModal);
+      expect(row[4]).toContain(exp.vsVercel);
+      expect(row[4]).toContain(exp.vsModal);
+    }
+  });
+
+  it("BFS-14 AC2.2: in-sandbox Vercel FUSE3 and Modal sync --watch vs native", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const cloudSub = extractH3Subsection(
+      perfSection,
+      "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
+    );
+
+    const vercelSub = extractH4Subsection(
+      cloudSub,
+      "2. Inside live Vercel Sandbox (Firecracker microVM)",
+    );
+    expect(vercelSub.length).toBeGreaterThan(0);
+    for (const token of [
+      "0.02 ms",
+      "0.25 ms",
+      "1.03 ms",
+      "0.33 ms",
+      "22.00 ms",
+      "0.12 ms",
+      "0.27 ms",
+      "11.87 ms",
+      "FOPEN_KEEP_CACHE",
+      "158.99 ms",
+      "0.21 ms",
+      "0.41 ms",
+      "20.07 ms",
+      "160.04 ms",
+      "187.94 ms",
+      "239.82 ms",
+      "2,273.25 ms",
+      "2,820.86 ms",
+      "561.06 ms",
+      "319.99 ms",
+    ]) {
+      expect(vercelSub, `missing Vercel benchmark figure '${token}'`).toContain(token);
+    }
+
+    const modalSub = extractH4Subsection(
+      cloudSub,
+      "3. Inside live Modal Sandbox (gVisor + Modal Volume)",
+    );
+    expect(modalSub.length).toBeGreaterThan(0);
+    for (const token of [
+      "sync --watch",
+      "1,333.98 ms",
+      "0.02 ms",
+      "0.03 ms",
+      "1.93 ms",
+      "0.09 ms",
+      "3.13 ms",
+      "0.11 ms",
+      "0.13 ms",
+      "11.57 ms",
+      "25.84 ms",
+      "1.80 ms",
+      "0.15 ms",
+      "4.39 ms",
+      "6.4x",
+      "5.9x",
+      "> 6,000 ms",
+      "allowBackgroundCommits",
+      "179.84 ms",
+      "216.50 ms",
+      "262.31 ms",
+      "CLONE_NEWUSER",
+    ]) {
+      expect(modalSub, `missing Modal benchmark figure '${token}'`).toContain(token);
+    }
+    expect(`${(11.57 / 1.8).toFixed(1)}x`).toBe("6.4x");
+    expect(`${(25.84 / 4.39).toFixed(1)}x`).toBe("5.9x");
+    expect(modalSub).not.toMatch(/--auto[^\n]*kernel FUSE3/i);
+  });
+
+  it("BFS-14 AC2.3: testbed RTT disclosures, trade-offs, and script wiring", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const cloudSub = extractH3Subsection(
+      perfSection,
+      "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
+    );
+    const reproSub = extractH3Subsection(perfSection, "Reproduce these numbers locally");
+
+    for (const disclosure of [
+      "@vercel/sandbox@1.10.2",
+      "modal@0.9.0",
+      "75.81 ms",
+      "146.92 ms",
+      "< 0.2 ms",
+      "NFSv3",
+      "45.64 ms",
+      "22.42 ms",
+      "29.57 ms",
+      "336.11 ms",
+      ".brainfsignore",
+      "node_modules",
+      "target",
+      ".git",
+      ".next",
+    ]) {
+      expect(cloudSub, `missing cloud disclosure '${disclosure}'`).toContain(disclosure);
+    }
+
+    expect(reproSub).toContain("pnpm bench:sandboxes");
+    expect(reproSub).toContain("--dry-run");
+
+    const rootPkg = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    expect(rootPkg.scripts?.["bench:sandboxes"]).toBe("node scripts/bench-cloud-sandboxes.mjs");
+    expect(existsSync(resolve(REPO_ROOT, "scripts/bench-cloud-sandboxes.mjs"))).toBe(true);
   });
 });
