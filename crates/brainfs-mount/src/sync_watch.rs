@@ -925,9 +925,10 @@ impl WorkspaceStagingDaemon {
         });
     }
 
-    /// After a rename of `from` to `to`, move the open-writer counts, the writer handles and the
-    /// deferred remote paths of `from` and of every path under it. The rename holds one guard on
-    /// `from`, and that count stays on `from` until the guard drops.
+    /// After a rename of `from` to `to`, move the writer handles of `from` and of every path under
+    /// it, with the counts they hold. A path guard (one RPC, or the rename itself) keeps its count
+    /// on the path it took, because its drop releases that path. A waiting mark moves with the
+    /// file unless a writer still holds the old path.
     fn move_open_writers_locked(st: &mut PathIoState, from: &str, to: &str) {
         let from_prefix = format!("{from}/");
         let remap = |k: &str| -> Option<String> {
@@ -938,31 +939,43 @@ impl WorkspaceStagingDaemon {
                     .map(|rest| format!("{to}/{rest}"))
             }
         };
-        let moving: Vec<(String, String, usize)> = st
-            .open_writers
-            .iter()
-            .filter_map(|(k, &c)| remap(k).map(|nk| (k.clone(), nk, c)))
-            .collect();
-        for (old, new, count) in moving {
-            let keep = usize::from(old == from);
-            let moved = count.saturating_sub(keep);
-            if moved == 0 {
-                continue;
-            }
-            if keep == 0 {
-                st.open_writers.remove(&old);
-            } else {
-                st.open_writers.insert(old, keep);
-            }
-            *st.open_writers.entry(new).or_insert(0) += moved;
-        }
+        let mut moved: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for rel in st.writer_handles.values_mut() {
             if let Some(new) = remap(rel) {
+                moved.entry(rel.clone()).or_insert_with(|| (new.clone(), 0)).1 += 1;
                 *rel = new;
             }
         }
-        for set in [&mut st.deferred_remote_sync, &mut st.waiting_on_close] {
-            let moving: Vec<String> = set.iter().filter(|k| remap(k).is_some()).cloned().collect();
+        for (old, (new, handles)) in moved {
+            let Some(count) = st.open_writers.get_mut(&old) else {
+                continue;
+            };
+            let take = handles.min(*count);
+            *count -= take;
+            if *count == 0 {
+                st.open_writers.remove(&old);
+            }
+            if take > 0 {
+                *st.open_writers.entry(new).or_insert(0) += take;
+            }
+        }
+        let held = |st: &PathIoState, p: &str| st.open_writers.get(p).is_some_and(|&c| c > 0);
+        for which in 0..2 {
+            let set = if which == 0 {
+                &st.deferred_remote_sync
+            } else {
+                &st.waiting_on_close
+            };
+            let moving: Vec<String> = set
+                .iter()
+                .filter(|k| remap(k).is_some() && !held(st, k))
+                .cloned()
+                .collect();
+            let set = if which == 0 {
+                &mut st.deferred_remote_sync
+            } else {
+                &mut st.waiting_on_close
+            };
             for old in moving {
                 set.remove(&old);
                 if let Some(new) = remap(&old) {
@@ -5019,5 +5032,35 @@ mod tests {
         // An open file under it waits for its own close; another directory is not touched.
         assert!(st.deferred_remote_sync.contains("notes2/open.txt"));
         assert!(st.deferred_remote_sync.contains("notes2x/c.txt"));
+    }
+
+    #[test]
+    fn bfs_17_a_rename_moves_handle_counts_and_leaves_path_guards() {
+        let mut st = PathIoState::default();
+        // An NFSv3 WRITE holds a path guard on notes/a.txt; a FUSE3 handle holds notes/b.txt.
+        st.open_writers.insert("notes/a.txt".to_string(), 1);
+        st.open_writers.insert("notes/b.txt".to_string(), 1);
+        st.writer_handles.insert(7, "notes/b.txt".to_string());
+        st.waiting_on_close.insert("notes/a.txt".to_string());
+        st.waiting_on_close.insert("notes/b.txt".to_string());
+        // The rename holds guards on notes and docs.
+        st.open_writers.insert("notes".to_string(), 1);
+        st.open_writers.insert("docs".to_string(), 1);
+        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes", "docs");
+
+        assert_eq!(st.open_writers.get("notes/a.txt"), Some(&1));
+        assert_eq!(st.open_writers.get("docs/a.txt"), None);
+        assert_eq!(st.open_writers.get("docs/b.txt"), Some(&1));
+        assert_eq!(st.open_writers.get("notes/b.txt"), None);
+        assert_eq!(st.writer_handles.get(&7).map(String::as_str), Some("docs/b.txt"));
+        assert_eq!(st.open_writers.get("notes"), Some(&1));
+        assert!(st.waiting_on_close.contains("notes/a.txt"));
+        assert!(st.waiting_on_close.contains("docs/b.txt"));
+
+        // The WRITE ends: its drop releases the path it took, and no count stays behind.
+        let rel = WorkspaceStagingDaemon::release_writer_locked(&mut st, "notes/a.txt");
+        assert!(rel.wake_save);
+        assert!(!st.open_writers.contains_key("notes/a.txt"));
+        assert!(!st.open_writers.contains_key("docs/a.txt"));
     }
 }
