@@ -110,6 +110,103 @@ await turn.writeFile(
 await turn.commit("batch stage index and math modules");
 ```
 
+## Search
+
+Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
+
+```ts
+import assert from "node:assert/strict";
+import { BrainFs, BrainFsSdkError } from "brainfs";
+
+// PostgreSQL connection string with the pgvector extension installed.
+const databaseUrl =
+  process.env.DATABASE_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/brainfs";
+const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+
+const admin = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  migrate: true,
+  withSearch: true,
+});
+
+const seed = admin.beginTurn({ sessionId: "admin", turnId: "turn-search-seed" });
+await seed.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
+for (let i = 1; i <= 25; i++) {
+  await seed.writeFile(`/projects/b/inv-${i}.md`, "invoice invoice invoice ledger\n");
+}
+await seed.writeFile("/secret/audit.md", "invoice invoice invoice confidential audit\n");
+await seed.writeFile("/projects/a/audit-link.md", "", {
+  symlinkTarget: "../../secret/audit.md",
+});
+await seed.commit("seed project docs and symlink");
+
+// Indexing through a symlink replaces chunks under the resolved target ("secret/audit.md").
+await admin.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
+for (let i = 1; i <= 25; i++) {
+  await admin.indexFile(`/projects/b/inv-${i}.md`, { embedding: docEmbedding1536 });
+}
+await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536 });
+
+const scoped = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: ["/projects/a"],
+});
+
+// SearchHit.path is workspace-relative (no leading slash).
+// Even when 26 unreadable files outrank "/projects/a/q3.md", scoped search returns it at rank 1.
+const hits = await scoped.search("invoice", {
+  embedding: queryEmbedding1536,
+  limit: 1,
+});
+assert.deepEqual(
+  hits.map((h) => ({ path: h.path, ftsRank: h.ftsRank, vectorRank: h.vectorRank })),
+  [{ path: "projects/a/q3.md", ftsRank: 1, vectorRank: 1 }],
+);
+
+// Indexing a symlink whose target lies outside readRoots rejects with "outside_read_roots".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/audit-link.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "outside_read_roots",
+);
+
+// Indexing a path that does not exist rejects with "not_found".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/missing.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "not_found",
+);
+
+const fullWorkspace = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: ["/"],
+});
+const allHits = await fullWorkspace.search("invoice", { limit: 30 });
+assert.equal(allHits.length, 27);
+assert.ok(allHits.some((h) => h.path === "secret/audit.md"));
+assert.ok(allHits.every((h) => h.path !== "projects/a/audit-link.md"));
+
+const emptyScope = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: [],
+});
+const noHits = await emptyScope.search("invoice", { limit: 10 });
+assert.deepEqual(noHits, []);
+```
+
+When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation:
+
+- A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files.
+- `readRoots: []` returns `[]` immediately without querying the store, and `readRoots: ["/"]` searches all non-symlink files in the workspace.
+- `fs.indexFile` throws `BrainFsSdkError` with `code === "not_found"` when the path does not exist, and `code === "outside_read_roots"` when the path or a symlink's resolved target is outside `readRoots` (matching `fs.readFile`).
+- Indexing a symlink stores (and replaces) chunks on the resolved target file's path, including its stored embedding: calling `indexFile` on a symlink without `embedding` clears the target's vector embedding just like calling `indexFile` on the target path directly. Search returns a linked file only to handles allowed to read that target. A `readRoots` entry that points to a symlinked directory matches nothing because chunks are stored under real target paths; pass the real target directory in `readRoots` instead.
+
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 
 Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:

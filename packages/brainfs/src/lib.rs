@@ -11,7 +11,7 @@ use brainfs_core::projection::{
     ProjectionProvider,
 };
 use brainfs_core::search::{
-    ChunkInput, SearchHit, format_pgvector_literal, normalize_embedding_1536, rrf_fuse,
+    ChunkInput, SearchHit, SearchScope, format_pgvector_literal, normalize_embedding_1536, rrf_fuse,
 };
 use brainfs_core::store::{
     BlobInfo, BrainFsStore, CORE_MIGRATION_SQL, CommitTurnInput, CommitTurnOutcome, FileEntry,
@@ -1495,26 +1495,66 @@ impl BrainFsStore for JsDbAdapterStore {
         query: &str,
         embedding: Option<&[f32]>,
         limit: usize,
+        scope: &SearchScope,
     ) -> std::result::Result<Vec<SearchHit>, BrainFsError> {
         let candidate_cap = (limit.max(1) * 4).max(20);
+        let canonical_roots = scope.canonical_prefixes();
         let fts_candidates: Vec<(String, i32, String, String)> = if query.trim().is_empty() {
             Vec::new()
         } else {
-            let rows = self
-                .query_rows(
-                    "SELECT c.path, c.chunk_index, c.sha256, c.content
-                     FROM fs_chunks c
-                     INNER JOIN fs_files f
-                       ON f.workspace_id = c.workspace_id
-                      AND f.path = c.path
-                      AND f.sha256 = c.sha256
-                     WHERE c.workspace_id = $1
-                       AND c.tsv @@ websearch_to_tsquery('english', $2)
-                     ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
-                     LIMIT $3::bigint",
-                    vec![json!(workspace_id), json!(query), json!(candidate_cap.to_string())],
-                )
-                .await?;
+            let rows = match canonical_roots.as_deref() {
+                None => {
+                    self.query_rows(
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM fs_chunks c
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = c.workspace_id
+                          AND f.path = c.path
+                          AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
+                         WHERE c.workspace_id = $1
+                           AND c.tsv @@ websearch_to_tsquery('english', $2)
+                         ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint",
+                        vec![
+                            json!(workspace_id),
+                            json!(query),
+                            json!(candidate_cap.to_string()),
+                        ],
+                    )
+                    .await?
+                }
+                Some(roots) => {
+                    let roots_json = serde_json::to_string(roots).map_err(|e| {
+                        BrainFsError::Storage(format!("serialize search roots failed: {e}"))
+                    })?;
+                    self.query_rows(
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM jsonb_array_elements_text($4::jsonb) AS r(root)
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
+                          AND (
+                            f.path = r.root
+                            OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                          )
+                         INNER JOIN fs_chunks c
+                           ON c.workspace_id = f.workspace_id
+                          AND c.path = f.path
+                          AND c.sha256 = f.sha256
+                         WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                         ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint",
+                        vec![
+                            json!(workspace_id),
+                            json!(query),
+                            json!(candidate_cap.to_string()),
+                            json!(roots_json),
+                        ],
+                    )
+                    .await?
+                }
+            };
             rows.iter()
                 .map(|r| {
                     (
@@ -1530,24 +1570,59 @@ impl BrainFsStore for JsDbAdapterStore {
         let vec_candidates: Vec<(String, i32, String, String)> = if let Some(raw_emb) = embedding {
             let norm = normalize_embedding_1536(raw_emb)?;
             let lit = format_pgvector_literal(&norm);
-            let rows = self
-                .query_rows(
-                    "SELECT c.path, c.chunk_index, c.sha256, c.content
-                     FROM fs_chunks c
-                     INNER JOIN fs_files f
-                       ON f.workspace_id = c.workspace_id
-                      AND f.path = c.path
-                      AND f.sha256 = c.sha256
-                     WHERE c.workspace_id = $1 AND c.embedding IS NOT NULL
-                     ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
-                     LIMIT $3::bigint",
-                    vec![
-                        json!(workspace_id),
-                        json!(lit),
-                        json!(candidate_cap.to_string()),
-                    ],
-                )
-                .await?;
+            let rows = match canonical_roots.as_deref() {
+                None => {
+                    self.query_rows(
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM fs_chunks c
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = c.workspace_id
+                          AND f.path = c.path
+                          AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
+                         WHERE c.workspace_id = $1
+                           AND c.embedding IS NOT NULL
+                         ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint",
+                        vec![
+                            json!(workspace_id),
+                            json!(lit),
+                            json!(candidate_cap.to_string()),
+                        ],
+                    )
+                    .await?
+                }
+                Some(roots) => {
+                    let roots_json = serde_json::to_string(roots).map_err(|e| {
+                        BrainFsError::Storage(format!("serialize search roots failed: {e}"))
+                    })?;
+                    self.query_rows(
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM jsonb_array_elements_text($4::jsonb) AS r(root)
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
+                          AND (
+                            f.path = r.root
+                            OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                          )
+                         INNER JOIN fs_chunks c
+                           ON c.workspace_id = f.workspace_id
+                          AND c.path = f.path
+                          AND c.sha256 = f.sha256
+                         WHERE c.embedding IS NOT NULL
+                         ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint",
+                        vec![
+                            json!(workspace_id),
+                            json!(lit),
+                            json!(candidate_cap.to_string()),
+                            json!(roots_json),
+                        ],
+                    )
+                    .await?
+                }
+            };
             rows.iter()
                 .map(|r| {
                     (
