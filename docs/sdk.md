@@ -115,6 +115,7 @@ await turn.commit("batch stage index and math modules");
 Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
 
 ```ts
+import assert from "node:assert/strict";
 import { BrainFs, BrainFsSdkError } from "brainfs";
 
 const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
@@ -123,18 +124,19 @@ const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 
 const admin = await BrainFs.open({
   workspaceId: "kernos",
   databaseUrl: process.env.DATABASE_URL,
+  migrate: true,
   withSearch: true,
 });
 
 const seed = admin.beginTurn({ sessionId: "admin", turnId: "turn-search-seed" });
 await seed.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
-await seed.writeFile("/secret/audit.md", "Confidential invoice audit\n");
+await seed.writeFile("/secret/audit.md", "invoice invoice invoice confidential audit\n");
 await seed.writeFile("/projects/a/audit-link.md", "", {
   symlinkTarget: "../../secret/audit.md",
 });
 await seed.commit("seed project doc and symlink");
 
-// Indexing through a symlink stores chunks under the resolved target ("/secret/audit.md").
+// Indexing through a symlink stores chunks under the resolved target ("secret/audit.md").
 await admin.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
 await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536 });
 
@@ -146,17 +148,25 @@ const scoped = await BrainFs.open({
   writeRules: { allow: ["/projects/a/**"] },
 });
 
-// Returns "/projects/a/q3.md" at rank 1; "/secret/audit.md" is excluded before limit truncation.
+// SearchHit.path is workspace-relative (no leading slash).
+// Even with limit: 1, "secret/audit.md" is excluded before ranking and limit truncation.
 const hits = await scoped.search("invoice", {
   embedding: queryEmbedding1536,
-  limit: 10,
+  limit: 1,
 });
+assert.deepEqual(
+  hits.map((h) => ({ path: h.path, ftsRank: h.ftsRank, vectorRank: h.vectorRank })),
+  [{ path: "projects/a/q3.md", ftsRank: 1, vectorRank: 1 }],
+);
 
-try {
-  await scoped.indexFile("/projects/a/audit-link.md");
-} catch (err) {
-  if (err instanceof BrainFsSdkError) {
-    // err.code === "outside_read_roots" (or "not_found" when the path is missing)
+for (const badPath of ["/projects/a/audit-link.md", "/projects/a/missing.md"]) {
+  try {
+    await scoped.indexFile(badPath);
+  } catch (err) {
+    if (err instanceof BrainFsSdkError) {
+      // err.code === "outside_read_roots" for audit-link.md, "not_found" for missing.md
+      assert.ok(err.code === "outside_read_roots" || err.code === "not_found");
+    }
   }
 }
 
@@ -166,7 +176,11 @@ const fullWorkspace = await BrainFs.open({
   withSearch: true,
   readRoots: ["/"],
 });
-const allHits = await fullWorkspace.search("invoice", { limit: 10 }); // includes both q3.md and audit.md
+const allHits = await fullWorkspace.search("invoice", { limit: 10 });
+assert.deepEqual(
+  allHits.map((h) => h.path),
+  ["secret/audit.md", "projects/a/q3.md"],
+);
 
 const emptyScope = await BrainFs.open({
   workspaceId: "kernos",
@@ -174,7 +188,8 @@ const emptyScope = await BrainFs.open({
   withSearch: true,
   readRoots: [],
 });
-const noHits = await emptyScope.search("invoice", { limit: 10 }); // []
+const noHits = await emptyScope.search("invoice", { limit: 10 });
+assert.deepEqual(noHits, []);
 ```
 
 When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation:

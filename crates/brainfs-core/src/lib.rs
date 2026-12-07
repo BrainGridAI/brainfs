@@ -1072,39 +1072,58 @@ mod tests {
         }
     }
 
-    async fn seed_ac4_memory_store(q_emb: &[f32]) -> (MemoryStore, String, String) {
-        let mem_store = MemoryStore::new();
+    async fn seed_ac4_memory_store(q_emb: &[f32]) -> (Arc<MemoryStore>, String, String) {
+        let mem_store = Arc::new(MemoryStore::new());
         let mem_ws = format!("kernos-ac4-mem-{}", uuid::Uuid::new_v4());
+        let writer = BrainFsHandle::builder(&mem_ws)
+            .store(mem_store.clone())
+            .build()
+            .await
+            .expect("build mem writer");
+        let turn = writer.begin_turn("s1", "seed-ac4-mem");
         for p in AC4_SEED_PATHS {
-            mem_store
-                .index_file_chunks(
-                    &mem_ws,
-                    p,
-                    "sha-ac4",
-                    &[ChunkInput {
-                        chunk_index: 0,
-                        content: "invoice\n".to_string(),
-                        embedding: Some(q_emb.to_vec()),
-                    }],
-                )
-                .await
-                .expect("seed mem chunk");
+            turn.write_file(
+                &format!("/{p}"),
+                b"invoice\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write mem file");
         }
+        turn.commit("seed ac4 mem").await.expect("commit mem");
+        for p in AC4_SEED_PATHS {
+            writer
+                .index_file(&format!("/{p}"), Some(q_emb.to_vec()))
+                .await
+                .expect("index mem file");
+        }
+
         let boundary_ws = format!("kernos-ac4-mem-bnd-{}", uuid::Uuid::new_v4());
+        let bnd_writer = BrainFsHandle::builder(&boundary_ws)
+            .store(mem_store.clone())
+            .build()
+            .await
+            .expect("build mem bnd writer");
+        let bnd_turn = bnd_writer.begin_turn("s1", "seed-ac4-mem-bnd");
         for p in AC4_BOUNDARY_PATHS {
-            mem_store
-                .index_file_chunks(
-                    &boundary_ws,
-                    p,
-                    "sha-bnd",
-                    &[ChunkInput {
-                        chunk_index: 0,
-                        content: "invoice\n".to_string(),
-                        embedding: Some(q_emb.to_vec()),
-                    }],
+            bnd_turn
+                .write_file(
+                    &format!("/{p}"),
+                    b"invoice\n".to_vec(),
+                    WriteFileOptions::default(),
                 )
                 .await
-                .expect("seed mem boundary chunk");
+                .expect("write mem bnd file");
+        }
+        bnd_turn
+            .commit("seed ac4 mem bnd")
+            .await
+            .expect("commit mem bnd");
+        for p in AC4_BOUNDARY_PATHS {
+            bnd_writer
+                .index_file(&format!("/{p}"), Some(q_emb.to_vec()))
+                .await
+                .expect("index mem bnd file");
         }
         (mem_store, mem_ws, boundary_ws)
     }
@@ -1114,8 +1133,8 @@ mod tests {
         let mut q_emb = vec![0.0_f32; 1536];
         q_emb[0] = 1.0;
         let (mem_store, mem_ws, boundary_ws) = seed_ac4_memory_store(&q_emb).await;
-        assert_ac4_store_all_modes(&mem_store, &mem_ws, &q_emb, "MemoryStore").await;
-        assert_ac4_boundary_bytes(&mem_store, &boundary_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_store_all_modes(mem_store.as_ref(), &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(mem_store.as_ref(), &boundary_ws, &q_emb, "MemoryStore").await;
     }
 
     #[tokio::test]
@@ -1134,8 +1153,9 @@ mod tests {
         q_emb[0] = 1.0;
 
         let (mem_store, mem_ws, mem_bnd_ws) = seed_ac4_memory_store(&q_emb).await;
-        let mem_out = assert_ac4_store_all_modes(&mem_store, &mem_ws, &q_emb, "MemoryStore").await;
-        assert_ac4_boundary_bytes(&mem_store, &mem_bnd_ws, &q_emb, "MemoryStore").await;
+        let mem_out =
+            assert_ac4_store_all_modes(mem_store.as_ref(), &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(mem_store.as_ref(), &mem_bnd_ws, &q_emb, "MemoryStore").await;
 
         let pg_store = crate::store::PostgresStore::connect(&db_url).expect("connect pg_store");
         let pg_out = assert_ac4_store_all_modes(&pg_store, &pg_ws, &q_emb, "PostgresStore").await;
@@ -1225,6 +1245,29 @@ mod tests {
                 .map(|h| h.path)
                 .collect::<Vec<_>>(),
             vec!["secret/plan.md".to_string()]
+        );
+
+        // Overwriting /secret/plan.md without re-indexing hides stale chunks from MemoryStore search.
+        let overwrite_turn = unscoped.begin_turn("s1", "overwrite-secret");
+        overwrite_turn
+            .write_file(
+                "/secret/plan.md",
+                b"revised content\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("overwrite secret");
+        overwrite_turn
+            .commit("overwrite secret")
+            .await
+            .expect("commit overwrite");
+        assert!(
+            unscoped
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search after overwrite")
+                .is_empty(),
+            "stale chunks for overwritten file must not appear in MemoryStore search"
         );
 
         let ws_raw = format!("kernos-sym-raw-{}", uuid::Uuid::new_v4());

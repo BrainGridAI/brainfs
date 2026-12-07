@@ -3116,21 +3116,21 @@ impl BrainFsStore for PostgresStore {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT c.path, c.chunk_index, c.sha256, c.content
-                                 FROM unnest($4::text[]) AS r(root)
-                                 INNER JOIN fs_files f
-                                   ON f.workspace_id = $1
-                                  AND f.symlink_target IS NULL
-                                  AND (
-                                    f.path = r.root
-                                    OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
-                                  )
-                                 INNER JOIN fs_chunks c
-                                   ON c.workspace_id = f.workspace_id
-                                  AND c.path = f.path
-                                  AND c.sha256 = f.sha256
-                                 WHERE c.embedding IS NOT NULL
-                                 ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
-                                 LIMIT $3",
+FROM unnest($4::text[]) AS r(root)
+INNER JOIN fs_files f
+  ON f.workspace_id = $1
+ AND f.symlink_target IS NULL
+ AND (
+   f.path = r.root
+   OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+ )
+INNER JOIN fs_chunks c
+  ON c.workspace_id = f.workspace_id
+ AND c.path = f.path
+ AND c.sha256 = f.sha256
+WHERE c.embedding IS NOT NULL
+ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+LIMIT $3",
                             )
                             .await
                             .map_err(|e| {
@@ -4597,19 +4597,20 @@ impl BrainFsStore for MemoryStore {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let symlink_paths: BTreeSet<&str> = st
+        let canonical_roots = scope.canonical_prefixes();
+        let live_file_shas: BTreeMap<&str, &str> = st
             .files
             .range((workspace_id.to_string(), String::new())..)
             .take_while(|((ws, _), _)| ws == workspace_id)
-            .filter(|(_, f)| f.symlink_target.is_some())
-            .map(|((_, p), _)| p.as_str())
+            .filter(|(_, f)| f.symlink_target.is_none())
+            .map(|((_, p), f)| (p.as_str(), f.sha256.as_str()))
             .collect();
 
         let mut fts_scored: Vec<(usize, String, i32, String, String)> = Vec::new();
         for ((ws, path, idx), ch) in &st.chunks {
             if ws != workspace_id
-                || !scope.matches_rel_path(path)
-                || symlink_paths.contains(path.as_str())
+                || live_file_shas.get(path.as_str()) != Some(&ch.sha256.as_str())
+                || !SearchScope::matches_canonical_prefixes(canonical_roots.as_deref(), path)
             {
                 continue;
             }
@@ -4636,8 +4637,8 @@ impl BrainFsStore for MemoryStore {
             let mut vec_scored: Vec<(f64, String, i32, String, String)> = Vec::new();
             for ((ws, path, idx), ch) in &st.chunks {
                 if ws != workspace_id
-                    || !scope.matches_rel_path(path)
-                    || symlink_paths.contains(path.as_str())
+                    || live_file_shas.get(path.as_str()) != Some(&ch.sha256.as_str())
+                    || !SearchScope::matches_canonical_prefixes(canonical_roots.as_deref(), path)
                 {
                     continue;
                 }

@@ -750,7 +750,7 @@ async function runAlternatingAb(opts) {
         `- Search speed gate (${gatePassed ? "PASS" : "FAIL"}): unscoped delta **${Number(unscopedDeltaPct) >= 0 ? "+" : ""}${unscopedDeltaPct}%** (budget <= +10%), ` +
         `1-root scoped median **${s2Med.toFixed(2)} ms**, ` +
         `200-root scoped median **${s3Med.toFixed(2)} ms** (budget <= 250 ms)\n\n`;
-      if (!gatePassed && !process.argv.includes("--no-search-gate")) {
+      if (!gatePassed) {
         searchGateError = new Error(
           `Search speed gate failed: unscoped delta ${unscopedDeltaPct}% (budget <= +10%), 1-root ${s2Med.toFixed(2)} ms, 200-root ${s3Med.toFixed(2)} ms (budget <= 250 ms)`,
         );

@@ -14,6 +14,8 @@ pub enum SearchScope {
 }
 
 impl SearchScope {
+    /// Builds a normalized, sorted, prefix-disjoint search scope from `AccessPolicy` read roots.
+    /// A `"/"` root returns `Self::All`; malformed entries are omitted so invalid input fails closed.
     pub fn from_read_roots(roots: Option<&[String]>) -> Self {
         let Some(list) = roots else {
             return Self::All;
@@ -23,12 +25,10 @@ impl SearchScope {
             let Ok(rel) = normalize_rel_path_allow_root(raw, PathViolationContext::Read) else {
                 continue;
             };
-            if rel.is_empty() || rel == "." {
+            if rel.is_empty() {
                 return Self::All;
             }
-            if !raw_norm.contains(&rel) {
-                raw_norm.push(rel);
-            }
+            raw_norm.push(rel);
         }
         raw_norm.sort();
         raw_norm.dedup();
@@ -48,65 +48,31 @@ impl SearchScope {
 
     /// Returns normalized, sorted, prefix-disjoint relative roots, or `None` when the scope
     /// covers the entire workspace (`All` or a root that normalizes to `"/"`).
-    pub fn canonical_prefixes(&self) -> Option<std::borrow::Cow<'_, [String]>> {
+    pub fn canonical_prefixes(&self) -> Option<Vec<String>> {
         match self {
             Self::All => None,
-            Self::Prefixes(roots) => {
-                if Self::is_canonical_prefix_slice(roots) {
-                    return Some(std::borrow::Cow::Borrowed(roots.as_slice()));
-                }
-                match Self::from_read_roots(Some(roots.as_slice())) {
-                    Self::All => None,
-                    Self::Prefixes(pruned) => Some(std::borrow::Cow::Owned(pruned)),
-                }
-            }
+            Self::Prefixes(roots) => match Self::from_read_roots(Some(roots.as_slice())) {
+                Self::All => None,
+                Self::Prefixes(pruned) => Some(pruned),
+            },
         }
     }
 
-    fn is_canonical_prefix_slice(roots: &[String]) -> bool {
-        let mut prev: Option<&str> = None;
-        for r in roots {
-            if r.is_empty()
-                || r == "."
-                || r.starts_with('/')
-                || r.ends_with('/')
-                || r.contains("//")
-                || r.as_bytes().contains(&0)
-                || r.trim() != r
-            {
-                return false;
-            }
-            if r.split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-            {
-                return false;
-            }
-            if let Some(p) = prev
-                && r.as_str() <= p
-            {
-                return false;
-            }
-            prev = Some(r.as_str());
-        }
-        let root_set: std::collections::HashSet<&str> = roots.iter().map(String::as_str).collect();
-        !roots.iter().any(|r| {
-            r.bytes()
-                .enumerate()
-                .any(|(idx, b)| b == b'/' && root_set.contains(&r[..idx]))
+    pub fn matches_canonical_prefixes(canonical_roots: Option<&[String]>, rel_path: &str) -> bool {
+        let Some(roots) = canonical_roots else {
+            return true;
+        };
+        roots.iter().any(|root| {
+            rel_path == root
+                || rel_path
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
         })
     }
 
     pub fn matches_rel_path(&self, rel_path: &str) -> bool {
-        let Some(roots) = self.canonical_prefixes() else {
-            return true;
-        };
-        roots.iter().any(|root| {
-            !root.is_empty()
-                && (rel_path == root
-                    || rel_path
-                        .strip_prefix(root.as_str())
-                        .is_some_and(|rest| rest.starts_with('/')))
-        })
+        let canonical = self.canonical_prefixes();
+        Self::matches_canonical_prefixes(canonical.as_deref(), rel_path)
     }
 }
 
