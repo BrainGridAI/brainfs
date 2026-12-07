@@ -50,6 +50,91 @@ function extractRelativeLinks(markdown: string): string[] {
   return links;
 }
 
+function extractH2Section(markdown: string, headingText: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const target = `## ${headingText}`.toLowerCase();
+  let startIdx = -1;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && line.trim().toLowerCase() === target) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return "";
+  }
+  inFence = false;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^##\s+/.test(line)) {
+      return lines.slice(startIdx, i).join("\n");
+    }
+  }
+  return lines.slice(startIdx).join("\n");
+}
+
+function extractH3Subsection(sectionMarkdown: string, headingText: string): string {
+  const lines = sectionMarkdown.split(/\r?\n/);
+  const target = `### ${headingText}`.toLowerCase();
+  let startIdx = -1;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && line.trim().toLowerCase() === target) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return "";
+  }
+  inFence = false;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^#{2,3}\s+/.test(line)) {
+      return lines.slice(startIdx, i).join("\n");
+    }
+  }
+  return lines.slice(startIdx).join("\n");
+}
+
+function parseMarkdownTableRows(markdown: string): string[][] {
+  const rows: string[][] = [];
+  for (const rawLine of stripFencedCodeBlocks(markdown).split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {
+      continue;
+    }
+    const cells = trimmed
+      .slice(1, -1)
+      .split("|")
+      .map((cell) => cell.trim());
+    if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) {
+      continue;
+    }
+    rows.push(cells);
+  }
+  return rows;
+}
+
 describe("R15: README.md and docs completeness and link integrity", () => {
   const readmePath = resolve(REPO_ROOT, "README.md");
 
@@ -133,6 +218,389 @@ describe("R15: README.md and docs completeness and link integrity", () => {
         `README.md must link to ${required}`,
       ).toBe(true);
     }
+
+    const docFiles = [
+      readmePath,
+      ...readdirSync(resolve(REPO_ROOT, "docs"))
+        .filter((f) => f.endsWith(".md"))
+        .map((f) => resolve(REPO_ROOT, "docs", f)),
+    ];
+
+    for (const sourceFile of docFiles) {
+      const content = readFileSync(sourceFile, "utf8");
+      const links = extractRelativeLinks(content);
+      for (const rawHref of links) {
+        const [relPathPart, anchorPart] = rawHref.split("#");
+        const targetFile = relPathPart ? resolve(dirname(sourceFile), relPathPart) : sourceFile;
+        expect(
+          existsSync(targetFile),
+          `broken link '${rawHref}' in ${sourceFile}: target file ${targetFile} does not exist`,
+        ).toBe(true);
+
+        if (anchorPart) {
+          const targetMarkdown = readFileSync(targetFile, "utf8");
+          const slugs = extractHeadingSlugs(targetMarkdown);
+          expect(
+            slugs.has(anchorPart.toLowerCase()),
+            `broken anchor '#${anchorPart}' in '${rawHref}' from ${sourceFile} (available: ${[...slugs].join(", ")})`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+});
+
+describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
+  const readmePath = resolve(REPO_ROOT, "README.md");
+
+  const EXPECTED_25K_AB_ROWS: ReadonlyArray<readonly string[]> = [
+    [
+      "W1",
+      "100-File Turn Write + Commit (25,000 files)",
+      "1698.89",
+      "48.45",
+      "**35.1x**",
+      "49.11",
+      "2063.8 files/s",
+      "1503 -> 2",
+    ],
+    [
+      "W2",
+      "Single-File Read + Edit + CAS (25,000 files)",
+      "30.18",
+      "2.86",
+      "**10.5x**",
+      "4.12",
+      "349.5 turns/s",
+      "27 -> 2",
+    ],
+    [
+      "W3",
+      "100-File Point Read Burst (25,000 files)",
+      "200.71",
+      "50.59",
+      "**4.0x**",
+      "56.03",
+      "1976.5 reads/s",
+      "600 -> 100",
+    ],
+    [
+      "W4",
+      "25x Subtree listFiles (25,000 files)",
+      "108.70",
+      "20.92",
+      "**5.2x**",
+      "32.80",
+      "1195.3 lists/s",
+      "75 -> 25",
+    ],
+    [
+      "W5",
+      "VirtualShell 10-Cmd Turn (25,000 files)",
+      "1245.49",
+      "10.89",
+      "**114.4x**",
+      "11.40",
+      "918.3 cmds/s",
+      "189 -> 17",
+    ],
+    [
+      "W6",
+      "Hybrid Search Index (100 Chunks) + 5 Queries",
+      "148.18",
+      "49.06",
+      "**3.0x**",
+      "55.63",
+      "2140.1 ops/s",
+      "359 -> 9",
+    ],
+    [
+      "W7",
+      "Gateway Delta Tree + 50 Blob GETs (25,000 files)",
+      "187.64",
+      "83.86",
+      "**2.2x**",
+      "91.50",
+      "608.1 reqs/s",
+      "480 -> 55",
+    ],
+    [
+      "W8",
+      "Gateway 25-File Commit + 120-Commit SSE Replay",
+      "725.57",
+      "105.85",
+      "**6.9x**",
+      "114.66",
+      "1369.8 events/s",
+      "1122 -> 14",
+    ],
+    [
+      "W9",
+      "8-Agent Concurrent Burst 8x25 (25,000 files)",
+      "2533.47",
+      "161.11",
+      "**15.7x**",
+      "166.21",
+      "1241.4 files/s",
+      "3024 -> 16",
+    ],
+    [
+      "B1",
+      "100-File Batch Read `fs.readFiles` (vs W3 Base)",
+      "200.71",
+      "2.66",
+      "**75.5x**",
+      "2.91",
+      "37594.0 reads/s",
+      "600 -> 1",
+    ],
+  ];
+
+  const EXPECTED_5K_AB_ROWS: ReadonlyArray<readonly string[]> = [
+    [
+      "W1",
+      "100-File Turn Write + Commit (5,000 files)",
+      "786.93",
+      "52.36",
+      "**15.0x**",
+      "68.46",
+      "1909.9 files/s",
+      "1503 -> 2",
+    ],
+    [
+      "W2",
+      "Single-File Read + Edit + CAS (5,000 files)",
+      "15.03",
+      "1.80",
+      "**8.4x**",
+      "2.00",
+      "555.6 turns/s",
+      "27 -> 2",
+    ],
+    [
+      "W3",
+      "100-File Point Read Burst (5,000 files)",
+      "206.39",
+      "45.12",
+      "**4.6x**",
+      "61.45",
+      "2216.4 reads/s",
+      "600 -> 100",
+    ],
+    [
+      "W4",
+      "25x Subtree listFiles (5,000 files)",
+      "58.95",
+      "20.54",
+      "**2.9x**",
+      "21.23",
+      "1217.3 lists/s",
+      "75 -> 25",
+    ],
+    [
+      "W5",
+      "VirtualShell 10-Cmd Turn (5,000 files)",
+      "576.25",
+      "10.04",
+      "**57.4x**",
+      "11.14",
+      "996.4 cmds/s",
+      "189 -> 17",
+    ],
+    [
+      "W6",
+      "Hybrid Search Index (100 Chunks) + 5 Queries",
+      "149.82",
+      "52.02",
+      "**2.9x**",
+      "55.45",
+      "2018.4 ops/s",
+      "359 -> 9",
+    ],
+    [
+      "W7",
+      "Gateway Delta Tree + 50 Blob GETs (5,000 files)",
+      "179.76",
+      "36.47",
+      "**4.9x**",
+      "42.91",
+      "1398.4 reqs/s",
+      "480 -> 55",
+    ],
+    [
+      "W8",
+      "Gateway 25-File Commit + 120-Commit SSE Replay",
+      "437.65",
+      "32.92",
+      "**13.3x**",
+      "35.12",
+      "4404.9 events/s",
+      "1122 -> 12",
+    ],
+    [
+      "W9",
+      "8-Agent Concurrent Burst 8x25 (5,000 files)",
+      "783.29",
+      "75.34",
+      "**10.4x**",
+      "86.83",
+      "2654.6 files/s",
+      "3024 -> 16",
+    ],
+    [
+      "B1",
+      "100-File Batch Read `fs.readFiles` (vs W3 Base)",
+      "206.39",
+      "2.43",
+      "**84.9x**",
+      "2.71",
+      "41152.3 reads/s",
+      "600 -> 1",
+    ],
+  ];
+
+  const EXPECTED_SCALE_ROWS: ReadonlyArray<readonly string[]> = [
+    ["W1", "100-File Turn Write + Commit", "23.24", "51.20", "48.33", "2", "2.08x"],
+    ["W2", "Single-File Read + Edit + CAS", "1.62", "1.79", "2.48", "2", "1.53x"],
+    ["W3", "100-File Point Read Burst", "42.42", "41.31", "49.89", "100", "1.18x"],
+    ["W4", "25x Subtree listFiles", "13.63", "25.59", "28.44", "25", "2.09x"],
+    ["W5", "VirtualShell 10-Cmd Turn", "12.81", "10.14", "11.12", "17", "0.87x"],
+    ["W6", "Hybrid Search Index (100 Chunks) + 5 Queries", "47.36", "52.82", "50.76", "9", "1.07x"],
+    ["W7", "Gateway Delta Tree + 50 Blob GETs", "27.52", "38.00", "76.27", "55", "2.77x"],
+    [
+      "W8",
+      "Gateway 25-File Commit + 120-Commit SSE Replay",
+      "23.63",
+      "39.24",
+      "103.62",
+      "14",
+      "4.39x",
+    ],
+    ["W9", "8-Agent Concurrent Burst 8x25", "79.09", "74.53", "164.46", "16", "2.08x"],
+    ["B1", "100-File Batch Read `fs.readFiles`", "2.27", "2.43", "2.66", "1", "1.17x"],
+    [
+      "B2",
+      "100-File Batch Write `turn.writeFiles` + Commit",
+      "29.68",
+      "56.76",
+      "49.75",
+      "2",
+      "1.68x",
+    ],
+    ["B3", "VirtualShell Root & Package Skip-Scan `ls`", "3.16", "3.36", "4.22", "5", "1.34x"],
+  ];
+
+  it("BFS-14 AC1.1: 25,000-file and 5,000-file same-window alternating A/B tables (W1..W9, B1)", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const archIdx = readme.indexOf("## Architecture at a glance");
+    const perfIdx = readme.indexOf("## Performance and scale benchmarks");
+    const sdkIdx = readme.indexOf("## TypeScript SDK, AI tools, and Mount Gateway");
+
+    expect(perfIdx, "README.md must include '## Performance and scale benchmarks'").toBeGreaterThan(
+      archIdx,
+    );
+    expect(
+      sdkIdx,
+      "'## Performance and scale benchmarks' must appear before '## TypeScript SDK, AI tools, and Mount Gateway'",
+    ).toBeGreaterThan(perfIdx);
+
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    expect(perfSection).toContain("180,728.3 ms -> 3,295.1 ms");
+    expect(perfSection).toContain("54.8x");
+    expect(perfSection).toContain("7,569 files/s");
+    expect(perfSection).toContain("12,426.3 ms -> 1,007.5 ms");
+    expect(perfSection).toContain("12.3x");
+    expect(perfSection).toContain("7,379 -> 238");
+    expect(perfSection).toContain("31.0x");
+
+    const ab25k = extractH3Subsection(
+      perfSection,
+      "25,000-file workspace (same-window alternating A/B, 2 rounds)",
+    );
+    const ab25kRows = parseMarkdownTableRows(ab25k);
+    expect(ab25kRows[0]).toEqual([
+      "ID",
+      "Workload",
+      "Base p50 (ms)",
+      "Now p50 (ms)",
+      "Speedup",
+      "Now p95 (ms)",
+      "Throughput",
+      "SQL RTTs (Base -> Now)",
+    ]);
+    expect(ab25kRows.slice(1)).toEqual(EXPECTED_25K_AB_ROWS);
+
+    const ab5k = extractH3Subsection(
+      perfSection,
+      "5,000-file workspace (same-window alternating A/B, 2 rounds)",
+    );
+    const ab5kRows = parseMarkdownTableRows(ab5k);
+    expect(ab5kRows[0]).toEqual([
+      "ID",
+      "Workload",
+      "Base p50 (ms)",
+      "Now p50 (ms)",
+      "Speedup",
+      "Now p95 (ms)",
+      "Throughput",
+      "SQL RTTs (Base -> Now)",
+    ]);
+    expect(ab5kRows.slice(1)).toEqual(EXPECTED_5K_AB_ROWS);
+  });
+
+  it("BFS-14 AC1.2: 1,000 -> 5,000 -> 25,000 multi-scale latency and SQL round-trip table (W1..B3)", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+
+    expect(perfSection).toContain("docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles");
+
+    const scaleSub = extractH3Subsection(perfSection, "Scaling from 1,000 to 25,000 files");
+    expect(scaleSub).toContain("250.8 ms");
+    expect(scaleSub).toContain("3,987 files/s");
+    expect(scaleSub).toContain("981.6 ms");
+    expect(scaleSub).toContain("5,094 files/s");
+    expect(scaleSub).toContain("3,303.0 ms");
+    expect(scaleSub).toContain("7,569 files/s");
+
+    const scaleRows = parseMarkdownTableRows(scaleSub);
+    expect(scaleRows[0]).toEqual([
+      "ID",
+      "Workload",
+      "1,000 Files p50 (ms)",
+      "5,000 Files p50 (ms)",
+      "25,000 Files p50 (ms)",
+      "25,000 SQL RTTs",
+      "25x Tree Drift",
+    ]);
+    expect(scaleRows.slice(1)).toEqual(EXPECTED_SCALE_ROWS);
+    expect(scaleSub).toMatch(/skip-scan/i);
+    expect(scaleSub).toContain("UNNEST");
+  });
+
+  it("BFS-14 AC1.3: testbed methodology and reproducible benchmark commands", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+
+    expect(perfSection).toContain("pgvector/pgvector:pg17");
+    expect(perfSection).toContain("--release");
+    expect(perfSection).toContain("SimpleQuery");
+    expect(perfSection).toContain("Sync");
+    expect(perfSection).toContain("SHA-256");
+
+    const reproSub = extractH3Subsection(perfSection, "Reproduce these numbers locally");
+    expect(reproSub).toContain("pnpm bench");
+    expect(reproSub).toContain("pnpm bench:scale");
+    expect(reproSub).toContain("pnpm bench:ab");
+    expect(reproSub).toContain("BRAINFS_BENCH_DATABASE_URL");
+    expect(reproSub).toContain(
+      "node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5",
+    );
+  });
+
+  it("BFS-14 AC1.4: prose hygiene and relative markdown link integrity across README.md and docs/", () => {
+    const readme = readFileSync(readmePath, "utf8");
+    expect(readme, "README.md must contain zero em dashes").not.toContain("\u2014");
+    expect(readme, "never call workspace_id a sandbox tenant").not.toMatch(/sandbox_id/i);
 
     const docFiles = [
       readmePath,

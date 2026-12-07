@@ -135,6 +135,94 @@ Read [docs/architecture.md](docs/architecture.md#mount-vfs-cache-snapshot-and-bu
 
 ---
 
+## Performance and scale benchmarks
+
+Every figure below comes from `scripts/bench-postgres.mjs` running against `pgvector/pgvector:pg17` in Docker over loopback TCP with the `--release` `napi-rs` native addon. An in-process PostgreSQL wire-protocol proxy sits between the client pool and Postgres to count exact frontend `'Q'` (`SimpleQuery`) + `'S'` (`Sync`) network round trips, `'P'` (`Parse`) messages, and wire KiB per operation. Every check stays on. Content `SHA-256` verification, workspace `max_bytes` quotas, path claims, and Compare-And-Set (`expected_sha256`) validation run on every read and commit.
+
+The two A/B tables alternate rounds in the same window between the `v0.1.0` baseline (`7317cd4`) and the current engine (`0799dfc`):
+
+- Seeding a monorepo workspace drops from `180,728.3 ms -> 3,295.1 ms` on `25,000` files (`54.8x` faster, `7,569 files/s`), from `12,426.3 ms -> 1,007.5 ms` on `5,000` files (`12.3x` faster), and finishes in `250.8 ms` on `1,000` files.
+- Running a 10-command virtual Bash agent pipeline (`W5`) drops from `1,245.49 ms -> 10.89 ms` on `25,000` files (`114.4x` faster, `189 -> 17` SQL RTTs) and from `576.25 ms -> 10.04 ms` on `5,000` files (`57.4x` faster, `996.4 cmds/s`).
+- Reading `100` files in one batch with `fs.readFiles` (`B1` vs `W3`, documented alongside `turn.writeFiles` in [docs/sdk.md](docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles)) runs in `2.43 ms` on `5,000` files (`84.9x` faster, `41,152.3 reads/s`, `600 -> 1` SQL RTT) and `2.66 ms` on `25,000` files (`75.5x` faster, `37,594.0 reads/s`), while a `100`-file turn write + CAS commit (`W1`) takes `48.45 ms` on `25,000` files (`35.1x` faster, `1,503 -> 2` SQL RTTs) and a single-file read + edit + CAS commit (`W2`) takes `1.80 ms` on `5,000` files and `2.86 ms` on `25,000` files (`10.5x` faster, `27 -> 2` SQL RTTs).
+- Total PostgreSQL wire traffic across `W1` through `W9` falls from `7,379 -> 238` SQL round trips on the `5,000`-file suite (`7,379 -> 240` on `25,000` files, `31.0x` fewer network round trips), which matters even more over cross-AZ or serverless Postgres links where each round trip adds `0.5` to `3 ms`.
+
+### 25,000-file workspace (same-window alternating A/B, 2 rounds)
+
+Seeding `25,000` workspace files drops from `180,728.3 ms -> 3,295.1 ms` (`54.8x` faster, `7,569 files/s`).
+
+| ID | Workload | Base p50 (ms) | Now p50 (ms) | Speedup | Now p95 (ms) | Throughput | SQL RTTs (Base -> Now) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W1 | 100-File Turn Write + Commit (25,000 files) | 1698.89 | 48.45 | **35.1x** | 49.11 | 2063.8 files/s | 1503 -> 2 |
+| W2 | Single-File Read + Edit + CAS (25,000 files) | 30.18 | 2.86 | **10.5x** | 4.12 | 349.5 turns/s | 27 -> 2 |
+| W3 | 100-File Point Read Burst (25,000 files) | 200.71 | 50.59 | **4.0x** | 56.03 | 1976.5 reads/s | 600 -> 100 |
+| W4 | 25x Subtree listFiles (25,000 files) | 108.70 | 20.92 | **5.2x** | 32.80 | 1195.3 lists/s | 75 -> 25 |
+| W5 | VirtualShell 10-Cmd Turn (25,000 files) | 1245.49 | 10.89 | **114.4x** | 11.40 | 918.3 cmds/s | 189 -> 17 |
+| W6 | Hybrid Search Index (100 Chunks) + 5 Queries | 148.18 | 49.06 | **3.0x** | 55.63 | 2140.1 ops/s | 359 -> 9 |
+| W7 | Gateway Delta Tree + 50 Blob GETs (25,000 files) | 187.64 | 83.86 | **2.2x** | 91.50 | 608.1 reqs/s | 480 -> 55 |
+| W8 | Gateway 25-File Commit + 120-Commit SSE Replay | 725.57 | 105.85 | **6.9x** | 114.66 | 1369.8 events/s | 1122 -> 14 |
+| W9 | 8-Agent Concurrent Burst 8x25 (25,000 files) | 2533.47 | 161.11 | **15.7x** | 166.21 | 1241.4 files/s | 3024 -> 16 |
+| B1 | 100-File Batch Read `fs.readFiles` (vs W3 Base) | 200.71 | 2.66 | **75.5x** | 2.91 | 37594.0 reads/s | 600 -> 1 |
+
+### 5,000-file workspace (same-window alternating A/B, 2 rounds)
+
+Seeding `5,000` workspace files drops from `12,426.3 ms -> 1,007.5 ms` (`12.3x` faster).
+
+| ID | Workload | Base p50 (ms) | Now p50 (ms) | Speedup | Now p95 (ms) | Throughput | SQL RTTs (Base -> Now) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W1 | 100-File Turn Write + Commit (5,000 files) | 786.93 | 52.36 | **15.0x** | 68.46 | 1909.9 files/s | 1503 -> 2 |
+| W2 | Single-File Read + Edit + CAS (5,000 files) | 15.03 | 1.80 | **8.4x** | 2.00 | 555.6 turns/s | 27 -> 2 |
+| W3 | 100-File Point Read Burst (5,000 files) | 206.39 | 45.12 | **4.6x** | 61.45 | 2216.4 reads/s | 600 -> 100 |
+| W4 | 25x Subtree listFiles (5,000 files) | 58.95 | 20.54 | **2.9x** | 21.23 | 1217.3 lists/s | 75 -> 25 |
+| W5 | VirtualShell 10-Cmd Turn (5,000 files) | 576.25 | 10.04 | **57.4x** | 11.14 | 996.4 cmds/s | 189 -> 17 |
+| W6 | Hybrid Search Index (100 Chunks) + 5 Queries | 149.82 | 52.02 | **2.9x** | 55.45 | 2018.4 ops/s | 359 -> 9 |
+| W7 | Gateway Delta Tree + 50 Blob GETs (5,000 files) | 179.76 | 36.47 | **4.9x** | 42.91 | 1398.4 reqs/s | 480 -> 55 |
+| W8 | Gateway 25-File Commit + 120-Commit SSE Replay | 437.65 | 32.92 | **13.3x** | 35.12 | 4404.9 events/s | 1122 -> 12 |
+| W9 | 8-Agent Concurrent Burst 8x25 (5,000 files) | 783.29 | 75.34 | **10.4x** | 86.83 | 2654.6 files/s | 3024 -> 16 |
+| B1 | 100-File Batch Read `fs.readFiles` (vs W3 Base) | 206.39 | 2.43 | **84.9x** | 2.71 | 41152.3 reads/s | 600 -> 1 |
+
+### Scaling from 1,000 to 25,000 files
+
+In a standalone multi-scale run (`pnpm bench:scale`), workspace seeding completes in `250.8 ms` on `1,000` files (`3,987 files/s`), `981.6 ms` on `5,000` files (`5,094 files/s`), and `3,303.0 ms` on `25,000` files (`7,569 files/s`).
+
+| ID | Workload | 1,000 Files p50 (ms) | 5,000 Files p50 (ms) | 25,000 Files p50 (ms) | 25,000 SQL RTTs | 25x Tree Drift |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 | 100-File Turn Write + Commit | 23.24 | 51.20 | 48.33 | 2 | 2.08x |
+| W2 | Single-File Read + Edit + CAS | 1.62 | 1.79 | 2.48 | 2 | 1.53x |
+| W3 | 100-File Point Read Burst | 42.42 | 41.31 | 49.89 | 100 | 1.18x |
+| W4 | 25x Subtree listFiles | 13.63 | 25.59 | 28.44 | 25 | 2.09x |
+| W5 | VirtualShell 10-Cmd Turn | 12.81 | 10.14 | 11.12 | 17 | 0.87x |
+| W6 | Hybrid Search Index (100 Chunks) + 5 Queries | 47.36 | 52.82 | 50.76 | 9 | 1.07x |
+| W7 | Gateway Delta Tree + 50 Blob GETs | 27.52 | 38.00 | 76.27 | 55 | 2.77x |
+| W8 | Gateway 25-File Commit + 120-Commit SSE Replay | 23.63 | 39.24 | 103.62 | 14 | 4.39x |
+| W9 | 8-Agent Concurrent Burst 8x25 | 79.09 | 74.53 | 164.46 | 16 | 2.08x |
+| B1 | 100-File Batch Read `fs.readFiles` | 2.27 | 2.43 | 2.66 | 1 | 1.17x |
+| B2 | 100-File Batch Write `turn.writeFiles` + Commit | 29.68 | 56.76 | 49.75 | 2 | 1.68x |
+| B3 | VirtualShell Root & Package Skip-Scan `ls` | 3.16 | 3.36 | 4.22 | 5 | 1.34x |
+
+`W1` through `W6` and `B1` through `B3` stay nearly flat across a `25x` larger workspace because directory traversal uses recursive `O(log N)` B-tree skip-scans (`list_direct_children`) instead of full-workspace scans, point and batch reads execute over connection-local prepared statements, and multi-file commits stage and lock digests in one `UNNEST` RPC (`app_stage_and_commit_fs_turn`). `W7` and `W8` grow modestly with the larger Mount Gateway delta tree and paginated SSE `Last-Event-ID` catch-up payloads.
+
+### Reproduce these numbers locally
+
+When `BRAINFS_BENCH_DATABASE_URL` is unset, the benchmark runner starts and cleans up an ephemeral `pgvector/pgvector:pg17` Docker container automatically:
+
+```sh
+# 1. Run the standard 5,000-file suite (W1..W9 and B1..B3)
+pnpm bench
+
+# 2. Run the 1,000 -> 5,000 -> 25,000 multi-scale suite
+pnpm bench:scale
+
+# 3. Run a 2-round alternating A/B check against origin/dev for branch changes
+pnpm bench:ab
+
+# 4. Reproduce the pre-optimization v0.1.0 baseline (7317cd4) vs HEAD on 25,000 files
+node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale 0.5
+```
+
+Because `origin/dev` already includes the `BFS-7` storage and shell optimizations, running bare `pnpm bench:ab` on an unchanged `dev` checkout compares `dev` against itself (`~1.0x`). Pass `--ab-ref 7317cd4` whenever you want to measure the full speedup from `v0.1.0`.
+
+---
+
 ## TypeScript SDK, AI tools, and Mount Gateway
 
 ### Vercel AI SDK v6 and v7 (`brainfs/ai`)
