@@ -118,12 +118,15 @@ Open a handle with `withSearch: true` to index workspace files into full-text an
 import assert from "node:assert/strict";
 import { BrainFs, BrainFsSdkError } from "brainfs";
 
+// PostgreSQL connection string with the pgvector extension installed.
+const databaseUrl =
+  process.env.DATABASE_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/brainfs";
 const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
 const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
 
 const admin = await BrainFs.open({
   workspaceId: "kernos",
-  databaseUrl: process.env.DATABASE_URL,
+  databaseUrl,
   migrate: true,
   withSearch: true,
 });
@@ -148,10 +151,9 @@ await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536
 
 const scoped = await BrainFs.open({
   workspaceId: "kernos",
-  databaseUrl: process.env.DATABASE_URL,
+  databaseUrl,
   withSearch: true,
   readRoots: ["/projects/a"],
-  writeRules: { allow: ["/projects/a/**"] },
 });
 
 // SearchHit.path is workspace-relative (no leading slash).
@@ -179,7 +181,7 @@ await assert.rejects(
 
 const fullWorkspace = await BrainFs.open({
   workspaceId: "kernos",
-  databaseUrl: process.env.DATABASE_URL,
+  databaseUrl,
   withSearch: true,
   readRoots: ["/"],
 });
@@ -190,7 +192,7 @@ assert.ok(allHits.every((h) => h.path !== "projects/a/audit-link.md"));
 
 const emptyScope = await BrainFs.open({
   workspaceId: "kernos",
-  databaseUrl: process.env.DATABASE_URL,
+  databaseUrl,
   withSearch: true,
   readRoots: [],
 });

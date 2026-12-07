@@ -3,8 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as tls from "node:tls";
 import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
 import { createBrainFsTools } from "brainfs/ai";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
@@ -2997,7 +2999,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
               BRAINFS_AC4_OUT_FILE: outFile,
             };
             try {
-              execFileSync(
+              const cargoOut = execFileSync(
                 "cargo",
                 [
                   "test",
@@ -3012,6 +3014,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
                 ],
                 { encoding: "utf8", env: cargoEnv, timeout: 180_000 },
               );
+              expect(cargoOut).toContain("1 passed; 0 failed");
               const directStores = JSON.parse(readFileSync(outFile, "utf8")) as {
                 pg: Record<string, Ac4StoreModes>;
                 mem: Record<string, Ac4StoreModes>;
@@ -3210,20 +3213,149 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
         runPsql("ANALYZE fs_files, fs_chunks;");
 
-        const scopedPgApp = `ac8_${ws.replace(/[^a-zA-Z0-9]/g, "").slice(-16)}`;
-        const scopedPgUrl = `${databaseUrl}${databaseUrl.includes("?") ? "&" : "?"}application_name=${scopedPgApp}`;
-        const capturePostgresStoreSql = (needle: string): string =>
-          runPsql(
-            `SELECT regexp_replace(query, '[\\r\\n]+', ' ', 'g')
-               FROM pg_stat_activity
-               WHERE datname = current_database()
-                 AND application_name = '${scopedPgApp}'
-                 AND pid <> pg_backend_pid()
-                 AND query LIKE '%${needle}%'
-               ORDER BY state_change DESC NULLS LAST
-               LIMIT 1;`,
-            ["-tAq"],
-          ).trim();
+        const startPgParseWireTap = async (targetDatabaseUrl: string) => {
+          const parsedTarget = new URL(targetDatabaseUrl);
+          const targetHost = parsedTarget.hostname || "127.0.0.1";
+          const targetPort = Number(parsedTarget.port || "5432");
+          const sslMode = parsedTarget.searchParams.get("sslmode") ?? "";
+          const needsUpstreamTls = ["require", "verify-ca", "verify-full"].includes(sslMode);
+          const parsedQueries: string[] = [];
+          const openSockets = new Set<net.Socket>();
+
+          const tapServer = net.createServer({ noDelay: true }, (clientSock) => {
+            clientSock.setNoDelay(true);
+            openSockets.add(clientSock);
+            let activeUpstream: net.Socket | null = null;
+            let pendingClientChunks: Buffer[] | null = [];
+            let startupDone = false;
+            let frameBuf: Buffer = Buffer.alloc(0);
+
+            const cleanup = () => {
+              openSockets.delete(clientSock);
+              clientSock.destroy();
+              if (activeUpstream) {
+                openSockets.delete(activeUpstream);
+                activeUpstream.destroy();
+              }
+            };
+
+            const attachUpstream = (sock: net.Socket) => {
+              activeUpstream = sock;
+              openSockets.add(sock);
+              sock.on("data", (chunk: Buffer) => {
+                clientSock.write(chunk);
+              });
+              sock.on("error", cleanup);
+              sock.on("close", cleanup);
+              if (pendingClientChunks) {
+                for (const queued of pendingClientChunks) {
+                  sock.write(queued);
+                }
+                pendingClientChunks = null;
+              }
+            };
+
+            const rawUpstream = net.connect({ host: targetHost, port: targetPort, noDelay: true });
+            rawUpstream.setNoDelay(true);
+            rawUpstream.on("error", cleanup);
+            if (!needsUpstreamTls) {
+              rawUpstream.once("connect", () => attachUpstream(rawUpstream));
+            } else {
+              openSockets.add(rawUpstream);
+              rawUpstream.once("connect", () => {
+                rawUpstream.write(Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]));
+                rawUpstream.once("data", (sslResp: Buffer) => {
+                  if (sslResp[0] !== 0x53) {
+                    cleanup();
+                    return;
+                  }
+                  const tlsUpstream = tls.connect(
+                    {
+                      socket: rawUpstream,
+                      servername: targetHost,
+                      rejectUnauthorized: sslMode !== "require",
+                    },
+                    () => attachUpstream(tlsUpstream),
+                  );
+                  tlsUpstream.on("error", cleanup);
+                });
+              });
+            }
+
+            clientSock.on("data", (chunk: Buffer) => {
+              if (pendingClientChunks) {
+                pendingClientChunks.push(chunk);
+              } else {
+                activeUpstream?.write(chunk);
+              }
+
+              frameBuf = frameBuf.length === 0 ? chunk : Buffer.concat([frameBuf, chunk]);
+              while (frameBuf.length >= 5) {
+                if (!startupDone) {
+                  if (frameBuf.length < 8) break;
+                  const startupLen = frameBuf.readInt32BE(0);
+                  const protoCode = frameBuf.readInt32BE(4);
+                  if (startupLen < 8 || frameBuf.length < startupLen) break;
+                  frameBuf = frameBuf.subarray(startupLen);
+                  if (protoCode === 196608) {
+                    startupDone = true;
+                  }
+                  continue;
+                }
+                const tag = frameBuf[0];
+                const msgLen = frameBuf.readInt32BE(1);
+                if (msgLen < 4) {
+                  frameBuf = Buffer.alloc(0);
+                  break;
+                }
+                if (frameBuf.length < 1 + msgLen) break;
+                const payload = frameBuf.subarray(5, 1 + msgLen);
+                if (tag === 0x50) {
+                  const stmtEnd = payload.indexOf(0);
+                  const sqlEnd = stmtEnd >= 0 ? payload.indexOf(0, stmtEnd + 1) : -1;
+                  if (sqlEnd > stmtEnd) {
+                    parsedQueries.push(payload.subarray(stmtEnd + 1, sqlEnd).toString("utf8"));
+                  }
+                } else if (tag === 0x51) {
+                  const sqlEnd = payload.indexOf(0);
+                  if (sqlEnd > 0) {
+                    parsedQueries.push(payload.subarray(0, sqlEnd).toString("utf8"));
+                  }
+                }
+                frameBuf = frameBuf.subarray(1 + msgLen);
+              }
+            });
+            clientSock.on("error", cleanup);
+            clientSock.on("close", cleanup);
+          });
+
+          await new Promise<void>((resolvePromise, rejectPromise) => {
+            tapServer.once("error", rejectPromise);
+            tapServer.listen(0, "127.0.0.1", () => resolvePromise());
+          });
+          const tapPort = (tapServer.address() as AddressInfo).port;
+          const localUrl = new URL(targetDatabaseUrl);
+          localUrl.hostname = "127.0.0.1";
+          localUrl.port = String(tapPort);
+          localUrl.searchParams.delete("sslmode");
+
+          return {
+            localDatabaseUrl: localUrl.toString(),
+            findSql(needle: string): string {
+              return (
+                [...parsedQueries]
+                  .reverse()
+                  .find((sql) => sql.includes(needle))
+                  ?.replace(/[\r\n]+/g, " ")
+                  .trim() ?? ""
+              );
+            },
+            async close(): Promise<void> {
+              for (const s of openSockets) s.destroy();
+              await new Promise<void>((resolvePromise) => tapServer.close(() => resolvePromise()));
+            },
+          };
+        };
 
         const assertScopedSqlBypassesHnswAndFalsifiesMutant = (
           boundSql: string,
@@ -3312,46 +3444,51 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         );
         expect(unscopedExplain).toContain("idx_fs_chunks_embedding_hnsw");
 
-        const scopedPg = await BrainFs.open({
-          workspaceId: ws,
-          databaseUrl: scopedPgUrl,
-          withSearch: true,
-          readRoots: ["/projects/a"],
-        });
-        const pgVecHits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
-        expect(pgVecHits.map((h) => h.path)).toEqual([
-          "projects/a/q1.md",
-          "projects/a/q2.md",
-          "projects/a/q3.md",
-        ]);
-        expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
-        const pgVecRawSql = capturePostgresStoreSql("unnest($4::text[])");
-        expect(pgVecRawSql).toContain("unnest($4::text[])");
-        expect(pgVecRawSql.length).toBeLessThan(1024);
-        const pgVecBoundSql = pgVecRawSql
-          .replace(/\$4::text\[\]/g, "ARRAY['projects/a']::text[]")
-          .replace(/\$(\d+)/g, (_, n: string) =>
-            formatSqlLiteral([ws, vecLiteral, 40][Number(n) - 1]),
-          );
-        assertScopedSqlBypassesHnswAndFalsifiesMutant(pgVecBoundSql);
+        const wireTap = await startPgParseWireTap(databaseUrl);
+        try {
+          const scopedPg = await BrainFs.open({
+            workspaceId: ws,
+            databaseUrl: wireTap.localDatabaseUrl,
+            withSearch: true,
+            readRoots: ["/projects/a"],
+          });
+          const pgVecHits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+          expect(pgVecHits.map((h) => h.path)).toEqual([
+            "projects/a/q1.md",
+            "projects/a/q2.md",
+            "projects/a/q3.md",
+          ]);
+          expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
+          const pgVecRawSql = wireTap.findSql("unnest($4::text[])");
+          expect(pgVecRawSql).toContain("unnest($4::text[])");
+          expect(pgVecRawSql.endsWith("LIMIT $3")).toBe(true);
+          const pgVecBoundSql = pgVecRawSql
+            .replace(/\$4::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgVecBoundSql);
 
-        const pgHybridHits = await scopedPg.search("invoice", {
-          embedding: BFS8_QUERY_EMB,
-          limit: 10,
-        });
-        expect(pgHybridHits).toHaveLength(3);
-        expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
-        expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
-        expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
-        const pgHybridRawSql = capturePostgresStoreSql("WITH sf(p,s) AS");
-        expect(pgHybridRawSql).toContain("WITH sf(p,s) AS");
-        expect(pgHybridRawSql.length).toBeLessThan(1024);
-        const pgHybridBoundSql = pgHybridRawSql
-          .replace(/\$5::text\[\]/g, "ARRAY['projects/a']::text[]")
-          .replace(/\$(\d+)/g, (_, n: string) =>
-            formatSqlLiteral([ws, "invoice", vecLiteral, 40][Number(n) - 1]),
-          );
-        assertScopedSqlBypassesHnswAndFalsifiesMutant(pgHybridBoundSql, "WHERE src = 2");
+          const pgHybridHits = await scopedPg.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(pgHybridHits).toHaveLength(3);
+          expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+          expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
+          expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
+          const pgHybridRawSql = wireTap.findSql("WITH scoped_files AS");
+          expect(pgHybridRawSql).toContain("WITH scoped_files AS");
+          expect(pgHybridRawSql.endsWith("ORDER BY src ASC, ord ASC")).toBe(true);
+          const pgHybridBoundSql = pgHybridRawSql
+            .replace(/\$5::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, "invoice", vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgHybridBoundSql, "WHERE src = 2");
+        } finally {
+          await wireTap.close();
+        }
 
         const adapter = createPsqlDbAdapter();
         const scopedAdp = await BrainFs.open({

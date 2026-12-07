@@ -2942,23 +2942,49 @@ impl BrainFsStore for PostgresStore {
                     }
                     Some(roots) => {
                         let stmt = client
-                            .prepare_cached(concat!(
-                                "WITH sf(p,s) AS (",
-                                "SELECT f.path,f.sha256 FROM unnest($5::text[]) r(rt) ",
-                                "JOIN fs_files f ON f.workspace_id=$1 AND f.symlink_target IS NULL ",
-                                "AND (f.path=r.rt OR (f.path~>=~(r.rt||'/') AND f.path~<~(r.rt||'0')))) ",
-                                "SELECT src,p,i,h,t FROM (",
-                                "(SELECT 1::int4 src,row_number() OVER (ORDER BY ts_rank_cd(c.tsv,websearch_to_tsquery('english',$2)) DESC,c.path,c.chunk_index) ord,c.path p,c.chunk_index i,c.sha256 h,c.content t ",
-                                "FROM sf JOIN fs_chunks c ON c.workspace_id=$1 AND c.path=sf.p AND c.sha256=sf.s ",
-                                "WHERE c.tsv@@websearch_to_tsquery('english',$2) ",
-                                "ORDER BY ts_rank_cd(c.tsv,websearch_to_tsquery('english',$2)) DESC,c.path,c.chunk_index LIMIT $4) ",
-                                "UNION ALL ",
-                                "(SELECT 2::int4 src,row_number() OVER (ORDER BY (c.embedding<=>$3::text::vector) + 0 ASC,c.path,c.chunk_index) ord,c.path,c.chunk_index,c.sha256,c.content ",
-                                "FROM sf JOIN fs_chunks c ON c.workspace_id=$1 AND c.path=sf.p AND c.sha256=sf.s ",
-                                "WHERE c.embedding IS NOT NULL ",
-                                "ORDER BY (c.embedding<=>$3::text::vector) + 0 ASC,c.path,c.chunk_index LIMIT $4)",
-                                ") u ORDER BY src,ord",
-                            ))
+                            .prepare_cached(
+                                "WITH scoped_files AS (
+                                   SELECT f.path, f.sha256
+                                   FROM unnest($5::text[]) AS r(root)
+                                   INNER JOIN fs_files f
+                                     ON f.workspace_id = $1
+                                    AND f.symlink_target IS NULL
+                                    AND (
+                                      f.path = r.root
+                                      OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                                    )
+                                 )
+                                 SELECT src, path, chunk_index, sha256, content FROM (
+                                   (
+                                     SELECT 1::int4 AS src,
+                                            row_number() OVER (ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM scoped_files sf
+                                     INNER JOIN fs_chunks c
+                                       ON c.workspace_id = $1
+                                      AND c.path = sf.path
+                                      AND c.sha256 = sf.sha256
+                                     WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                                     ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                   UNION ALL
+                                   (
+                                     SELECT 2::int4 AS src,
+                                            row_number() OVER (ORDER BY (c.embedding <=> $3::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC) AS ord,
+                                            c.path, c.chunk_index, c.sha256, c.content
+                                     FROM scoped_files sf
+                                     INNER JOIN fs_chunks c
+                                       ON c.workspace_id = $1
+                                      AND c.path = sf.path
+                                      AND c.sha256 = sf.sha256
+                                     WHERE c.embedding IS NOT NULL
+                                     ORDER BY (c.embedding <=> $3::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+                                     LIMIT $4
+                                   )
+                                 ) combined
+                                 ORDER BY src ASC, ord ASC",
+                            )
                             .await
                             .map_err(|e| {
                                 BrainFsError::Storage(format!(
