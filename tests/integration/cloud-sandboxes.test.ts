@@ -6,8 +6,10 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import {
@@ -129,18 +131,69 @@ async function runCliAsync(
   return stdout;
 }
 
-function resolveVercelCredentials(): { token: string; teamId: string; projectId: string } {
-  const teamId = process.env.VERCEL_TEAM_ID ?? "team_Rr64yA9mQGjnUajori90Qzed";
-  const projectId = process.env.VERCEL_PROJECT_ID ?? "prj_Hn01BnVNCoIjatp0MmhRj7mevw9d";
-  if (process.env.VERCEL_TOKEN) {
-    return { token: process.env.VERCEL_TOKEN, teamId, projectId };
+async function resolveVercelCredentials(): Promise<{
+  token?: string;
+  teamId?: string;
+  projectId?: string;
+}> {
+  if (
+    process.env.VERCEL_OIDC_TOKEN &&
+    !process.env.VERCEL_TOKEN &&
+    !process.env.VERCEL_TEAM_ID &&
+    !process.env.VERCEL_PROJECT_ID
+  ) {
+    return {};
   }
-  const authPath = join(homedir(), "Library/Application Support/com.vercel.cli/auth.json");
-  const parsed = JSON.parse(readFileSync(authPath, "utf8")) as { token?: string };
-  if (!parsed.token) {
+  const cliDirs = [
+    join(homedir(), "Library/Application Support/com.vercel.cli"),
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "com.vercel.cli"),
+  ];
+  let token = process.env.VERCEL_TOKEN || process.env.VERCEL_OIDC_TOKEN || "";
+  let teamId = process.env.VERCEL_TEAM_ID || "";
+  let projectId = process.env.VERCEL_PROJECT_ID || "";
+
+  const linkedPath = join(REPO_ROOT, ".vercel/project.json");
+  if (existsSync(linkedPath)) {
+    const linked = JSON.parse(readFileSync(linkedPath, "utf8")) as {
+      orgId?: string;
+      projectId?: string;
+    };
+    teamId ||= linked.orgId || "";
+    projectId ||= linked.projectId || "";
+  }
+  for (const dir of cliDirs) {
+    if (!token && existsSync(join(dir, "auth.json"))) {
+      const parsed = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as {
+        token?: string;
+      };
+      token = parsed.token || "";
+    }
+    if (!teamId && existsSync(join(dir, "config.json"))) {
+      const parsed = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as {
+        currentTeam?: string;
+      };
+      teamId = parsed.currentTeam || "";
+    }
+  }
+  if (!token) {
     throw new Error("Missing Vercel token in VERCEL_TOKEN and Vercel CLI auth.json");
   }
-  return { token: parsed.token, teamId, projectId };
+  if (teamId && !projectId) {
+    const res = await fetch(
+      `https://api.vercel.com/v9/projects/vercel-sandbox-default-project?teamId=${encodeURIComponent(teamId)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (res.ok) {
+      const body = (await res.json()) as { id?: string };
+      projectId = body.id || "";
+    }
+  }
+  if (!teamId || !projectId) {
+    throw new Error(
+      "Missing Vercel project scope; set VERCEL_TEAM_ID and VERCEL_PROJECT_ID (or VERCEL_OIDC_TOKEN) or run 'vercel link'",
+    );
+  }
+  return { token, teamId, projectId };
 }
 
 function resolveModalClient(): ModalClient {
@@ -154,9 +207,12 @@ function resolveModalClient(): ModalClient {
   if (existsSync(modalTomlPath)) {
     const raw = readFileSync(modalTomlPath, "utf8");
     const sectionBlocks = raw.split(/\n(?=\[)/g);
+    const wantedProfile = process.env.MODAL_PROFILE ? `[${process.env.MODAL_PROFILE}]` : "";
     const chosen =
+      (wantedProfile
+        ? sectionBlocks.find((b) => b.trimStart().startsWith(wantedProfile))
+        : undefined) ??
       sectionBlocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ??
-      sectionBlocks.find((b) => b.startsWith("[braingrid]")) ??
       sectionBlocks[0] ??
       "";
     const idMatch = chosen.match(/token_id\s*=\s*"([^"]+)"/);
@@ -353,12 +409,38 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
     try {
       execFileSync(
         "docker",
-        ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_cli_test"],
+        [
+          "exec",
+          cid,
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          "5432",
+          "-U",
+          "postgres",
+          "-d",
+          "brainfs_cli_test",
+        ],
         { stdio: "ignore", env: DOCKER_ENV },
       );
       execFileSync(
         "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_cli_test", "-c", "SELECT 1"],
+        [
+          "exec",
+          cid,
+          "psql",
+          "-h",
+          "127.0.0.1",
+          "-p",
+          "5432",
+          "-U",
+          "postgres",
+          "-d",
+          "brainfs_cli_test",
+          "-c",
+          "SELECT 1",
+        ],
         { stdio: "ignore", env: DOCKER_ENV },
       );
       return {
@@ -1179,7 +1261,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       await expect(
         execFileAsync("mv", [join(wsDir, "deep/sub"), join(wsDir, "moved_shallow")]),
       ).rejects.toThrow();
-      rmSync(join(wsDir, "deep"), { recursive: true, force: true });
+      unlinkSync(join(wsDir, "deep/sub/ok_link"));
+      rmdirSync(join(wsDir, "deep/sub"));
+      rmdirSync(join(wsDir, "deep"));
 
       // [Pass 2 H3]: Flushing a > 2 MiB file over the kernel mount streams via PUT /v1/blobs/{sha256} without 413!
       const largeBuf = Buffer.alloc(2_200_000, 0x7a);
@@ -1259,7 +1343,7 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         sessionId: "vercel-sandbox-s1",
       });
 
-      const creds = resolveVercelCredentials();
+      const creds = await resolveVercelCredentials();
       const muslBytes = readFileSync(LINUX_MUSL_BRAINFS_BIN);
 
       if (!tunnel) {
@@ -1462,26 +1546,6 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
   describe("BFS-14 R3: bench-cloud-sandboxes.mjs dry-run and live cloud benchmark cleanup", () => {
     const benchScriptPath = resolve(REPO_ROOT, "scripts/bench-cloud-sandboxes.mjs");
 
-    function hasLiveCloudBenchPrereqs(): boolean {
-      const hasVercelAuth = Boolean(
-        process.env.VERCEL_TOKEN ||
-          process.env.VERCEL_OIDC_TOKEN ||
-          existsSync(join(homedir(), "Library/Application Support/com.vercel.cli/auth.json")) ||
-          existsSync(
-            join(
-              process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
-              "com.vercel.cli/auth.json",
-            ),
-          ),
-      );
-      const hasModalAuth = Boolean(
-        (process.env.MODAL_TOKEN_ID && process.env.MODAL_TOKEN_SECRET) ||
-          existsSync(join(homedir(), ".modal.toml")),
-      );
-      const hasNgrok = existsSync("/opt/homebrew/bin/ngrok") || existsSync("/usr/local/bin/ngrok");
-      return hasVercelAuth && hasModalAuth && hasNgrok && existsSync(LINUX_MUSL_BRAINFS_BIN);
-    }
-
     it("BFS-14 AC3.1: --dry-run, CLI validation, and SIGTERM teardown leave zero leaked containers", async () => {
       const { stdout } = await execFileAsync(process.execPath, [benchScriptPath, "--dry-run"], {
         cwd: REPO_ROOT,
@@ -1572,113 +1636,109 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       expect(leaked).toEqual([]);
     }, 45_000);
 
-    it.skipIf(!hasLiveCloudBenchPrereqs())(
-      "BFS-14 AC3.2: live run reports measured p50 read, write, and Vercel snapshot handoff latencies across all four suites with 0 leaked resources",
-      async () => {
-        const scratch = mkdtempSync(join(tmpdir(), "brainfs-ac3-live-"));
-        const jsonOut = join(scratch, "cloud-bench-out.json");
-        const envWithoutDb: NodeJS.ProcessEnv = { ...DOCKER_ENV, BRAINFS_BENCH_DATABASE_URL: "" };
-        try {
-          await execFileAsync(
-            process.execPath,
-            [
-              benchScriptPath,
-              "--iters",
-              "1",
-              "--warmup",
-              "0",
-              "--batch-iters",
-              "1",
-              "--modal-poll-ms",
-              "1500",
-              "--json-out",
-              jsonOut,
-            ],
-            {
-              cwd: REPO_ROOT,
-              encoding: "utf8",
-              timeout: 260_000,
-              env: envWithoutDb,
-            },
-          );
-          const report = JSON.parse(readFileSync(jsonOut, "utf8")) as {
-            cleanup: {
-              pending: number;
-              failed: number;
-              errors: string[];
-              containersRemoved: number;
-              snapshotsDeleted: number;
-              vercelSandboxesStopped: number;
-              modalSandboxesTerminated: number;
-              modalVolumesClosed: number;
-              modalClientsClosed: number;
-            };
-            brainfsHost: {
-              warmOpenTurnMs: { p50: number };
-              read1_4k: { p50: number };
-              write1_4k: { p50: number };
-              read100_4k: { p50: number };
-              write100_4k: { p50: number };
-            };
-            coLocatedMount: {
-              read1_4k_cold_ms: number;
+    it("BFS-14 AC3.2: live run reports measured p50 read, write, and Vercel snapshot handoff latencies across all four suites with 0 leaked resources", async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "brainfs-ac3-live-"));
+      const jsonOut = join(scratch, "cloud-bench-out.json");
+      const envWithoutDb: NodeJS.ProcessEnv = { ...DOCKER_ENV, BRAINFS_BENCH_DATABASE_URL: "" };
+      try {
+        await execFileAsync(
+          process.execPath,
+          [
+            benchScriptPath,
+            "--iters",
+            "1",
+            "--warmup",
+            "0",
+            "--batch-iters",
+            "1",
+            "--modal-poll-ms",
+            "1500",
+            "--json-out",
+            jsonOut,
+          ],
+          {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+            timeout: 260_000,
+            env: envWithoutDb,
+          },
+        );
+        const report = JSON.parse(readFileSync(jsonOut, "utf8")) as {
+          cleanup: {
+            pending: number;
+            failed: number;
+            errors: string[];
+            containersRemoved: number;
+            snapshotsDeleted: number;
+            vercelSandboxesStopped: number;
+            modalSandboxesTerminated: number;
+            modalVolumesClosed: number;
+            modalClientsClosed: number;
+          };
+          brainfsHost: {
+            warmOpenTurnMs: { p50: number };
+            read1_4k: { p50: number };
+            write1_4k: { p50: number };
+            read100_4k: { p50: number };
+            write100_4k: { p50: number };
+          };
+          coLocatedMount: {
+            read1_4k_cold_ms: number;
+            write1_4k_durable_flush: { p50: number };
+          };
+          vercel: {
+            hostSdk_read1_4k: { p50: number };
+            hostSdk_write1_4k: { p50: number };
+            inVmBrainfsFuse: {
+              read1_4k_warm: { p50: number };
               write1_4k_durable_flush: { p50: number };
             };
-            vercel: {
-              hostSdk_read1_4k: { p50: number };
-              hostSdk_write1_4k: { p50: number };
-              inVmBrainfsFuse: {
-                read1_4k_warm: { p50: number };
-                write1_4k_durable_flush: { p50: number };
-              };
-              nativeCrossSandboxTotalMs: number;
-            };
-            modal: {
-              hostSdk_read1_4k: { p50: number };
-              hostSdk_write1_4k: { p50: number };
-              inSandboxBrainfsAutoSync: {
-                read1_4k_warm: { p50: number };
-                write1_4k_durable_flush: { p50: number };
-              };
+            nativeCrossSandboxTotalMs: number;
+          };
+          modal: {
+            hostSdk_read1_4k: { p50: number };
+            hostSdk_write1_4k: { p50: number };
+            inSandboxBrainfsAutoSync: {
+              read1_4k_warm: { p50: number };
+              write1_4k_durable_flush: { p50: number };
             };
           };
+        };
 
-          expect(report.cleanup.pending).toBe(0);
-          expect(report.cleanup.failed).toBe(0);
-          expect(report.cleanup.errors).toEqual([]);
-          expect(report.cleanup.containersRemoved).toBe(1);
-          expect(report.cleanup.snapshotsDeleted).toBe(1);
-          expect(report.cleanup.vercelSandboxesStopped).toBeGreaterThanOrEqual(2);
-          expect(report.cleanup.modalSandboxesTerminated).toBeGreaterThanOrEqual(2);
-          expect(report.cleanup.modalVolumesClosed).toBe(1);
-          expect(report.cleanup.modalClientsClosed).toBe(1);
+        expect(report.cleanup.pending).toBe(0);
+        expect(report.cleanup.failed).toBe(0);
+        expect(report.cleanup.errors).toEqual([]);
+        expect(report.cleanup.containersRemoved).toBe(1);
+        expect(report.cleanup.snapshotsDeleted).toBe(1);
+        expect(report.cleanup.vercelSandboxesStopped).toBeGreaterThanOrEqual(2);
+        expect(report.cleanup.modalSandboxesTerminated).toBeGreaterThanOrEqual(2);
+        expect(report.cleanup.modalVolumesClosed).toBe(1);
+        expect(report.cleanup.modalClientsClosed).toBe(1);
 
-          expect(report.brainfsHost.warmOpenTurnMs.p50).toBeGreaterThan(0);
-          expect(report.brainfsHost.read1_4k.p50).toBeGreaterThan(0);
-          expect(report.brainfsHost.write1_4k.p50).toBeGreaterThan(0);
-          expect(report.brainfsHost.read100_4k.p50).toBeGreaterThan(0);
-          expect(report.brainfsHost.write100_4k.p50).toBeGreaterThan(0);
+        expect(report.brainfsHost.warmOpenTurnMs.p50).toBeGreaterThan(0);
+        expect(report.brainfsHost.read1_4k.p50).toBeGreaterThan(0);
+        expect(report.brainfsHost.write1_4k.p50).toBeGreaterThan(0);
+        expect(report.brainfsHost.read100_4k.p50).toBeGreaterThan(0);
+        expect(report.brainfsHost.write100_4k.p50).toBeGreaterThan(0);
 
-          expect(report.coLocatedMount.read1_4k_cold_ms).toBeGreaterThan(0);
-          expect(report.coLocatedMount.write1_4k_durable_flush.p50).toBeGreaterThan(0);
+        expect(report.coLocatedMount.read1_4k_cold_ms).toBeGreaterThan(0);
+        expect(report.coLocatedMount.write1_4k_durable_flush.p50).toBeGreaterThan(0);
 
-          expect(report.vercel.hostSdk_read1_4k.p50).toBeGreaterThan(0);
-          expect(report.vercel.hostSdk_write1_4k.p50).toBeGreaterThan(0);
-          expect(report.vercel.inVmBrainfsFuse.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
-          expect(report.vercel.inVmBrainfsFuse.write1_4k_durable_flush.p50).toBeGreaterThan(0);
-          expect(report.vercel.nativeCrossSandboxTotalMs).toBeGreaterThan(0);
+        expect(report.vercel.hostSdk_read1_4k.p50).toBeGreaterThan(0);
+        expect(report.vercel.hostSdk_write1_4k.p50).toBeGreaterThan(0);
+        expect(report.vercel.inVmBrainfsFuse.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
+        expect(report.vercel.inVmBrainfsFuse.write1_4k_durable_flush.p50).toBeGreaterThan(0);
+        expect(report.vercel.nativeCrossSandboxTotalMs).toBeGreaterThan(0);
 
-          expect(report.modal.hostSdk_read1_4k.p50).toBeGreaterThan(0);
-          expect(report.modal.hostSdk_write1_4k.p50).toBeGreaterThan(0);
-          expect(report.modal.inSandboxBrainfsAutoSync.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
-          expect(report.modal.inSandboxBrainfsAutoSync.write1_4k_durable_flush.p50).toBeGreaterThan(
-            0,
-          );
-        } finally {
-          rmSync(scratch, { recursive: true, force: true });
-        }
-      },
-      280_000,
-    );
+        expect(report.modal.hostSdk_read1_4k.p50).toBeGreaterThan(0);
+        expect(report.modal.hostSdk_write1_4k.p50).toBeGreaterThan(0);
+        expect(report.modal.inSandboxBrainfsAutoSync.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
+        expect(report.modal.inSandboxBrainfsAutoSync.write1_4k_durable_flush.p50).toBeGreaterThan(
+          0,
+        );
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }, 280_000);
   });
 });

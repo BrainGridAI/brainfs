@@ -879,8 +879,9 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       ["Durable commit 1 file (`4 KiB`)", "2,273.25 ms", "160.04 ms", "22.42 ms"],
       ["Durable commit 1 file (`256 KiB`)", "2,273.25 ms", "187.94 ms", "29.57 ms"],
       ["Durable commit 100 files (`100 x 4 KiB`)", "2,273.25 ms", "239.82 ms", "336.11 ms"],
-      ["Sandbox A -> Sandbox B handoff", "2,820.86 ms", "561.06 ms", "22.42 ms"],
+      ["Sandbox A -> Sandbox B handoff", "2,820.86 ms", "639.02 ms", "22.42 ms"],
     ];
+    expect(Number((160.04 + 319.99 + 158.99).toFixed(2))).toBe(639.02);
     expect(vercelRows.slice(1)).toHaveLength(expectedVercelRows.length);
     for (const [i, [op, ext4Cell, fuseCell, colocCell]] of expectedVercelRows.entries()) {
       const row = vercelRows[i + 1] ?? [];
@@ -890,6 +891,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       expect(row[2]).toContain(fuseCell);
       expect(row[3]).toContain(colocCell);
     }
+    expect(vercelRows[11]?.[2]).toContain("561.06 ms");
 
     const modalSub = extractHeadingSection(
       cloudSub,
@@ -898,6 +900,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     );
     expect(modalSub).toContain("sync --watch");
     expect(modalSub).toContain("CLONE_NEWUSER");
+    expect(modalSub).toContain("geteuid() != 0");
     expect(modalSub).not.toMatch(/--auto[^\n]*kernel FUSE3/i);
     expect(modalSub).not.toContain("16.5x");
     expect(modalSub).not.toContain("5.9x");
@@ -978,15 +981,36 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     }
 
     const cacheRs = readFileSync(resolve(REPO_ROOT, "crates/brainfs-mount/src/cache.rs"), "utf8");
-    for (const builtIn of ["node_modules", ".next", "target", ".git/objects/pack/tmp_*"]) {
+    for (const builtIn of [
+      "node_modules",
+      ".next",
+      "target",
+      ".git/objects/pack/tmp_*",
+      ".brainfs.tmp.*",
+      "*.brainfs-conflict",
+      "._*",
+    ]) {
       expect(cacheRs).toContain(`"${builtIn}"`);
+      expect(cloudSub).toContain(builtIn);
     }
     expect(cacheRs).not.toContain('".git",');
     expect(cloudSub).not.toMatch(/ignore defaults[^.\n]*`\.git`/i);
 
     const cliDoc = readFileSync(resolve(REPO_ROOT, "docs/cli.md"), "utf8");
     expect(cliDoc).toContain("`.next`");
+    expect(cliDoc).toContain("unmount [--force]");
     expect(cliDoc).not.toMatch(/defaults always ignore `\.git`/i);
+
+    const cloudBenchSrc = readFileSync(
+      resolve(REPO_ROOT, "scripts/bench-cloud-sandboxes.mjs"),
+      "utf8",
+    );
+    const cloudTestSrc = readFileSync(
+      resolve(REPO_ROOT, "tests/integration/cloud-sandboxes.test.ts"),
+      "utf8",
+    );
+    expect(cloudBenchSrc).not.toMatch(/\b(team_[A-Za-z0-9]+|prj_[A-Za-z0-9]+)\b/);
+    expect(cloudTestSrc).not.toMatch(/\b(team_[A-Za-z0-9]+|prj_[A-Za-z0-9]+)\b/);
 
     expect(reproSub).toContain("pnpm bench:sandboxes");
     expect(reproSub).toContain("--dry-run");

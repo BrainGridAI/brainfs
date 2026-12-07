@@ -12,7 +12,15 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -38,6 +46,7 @@ const SUITE_WORKLOADS = {
     "read1_4k_cold_ms",
     "read1_256k_cold_ms",
     "read1_4k_warm",
+    "read1_256k_warm",
     "read100_4k_warm",
     "write1_4k_durable_flush",
     "write1_256k_durable_flush",
@@ -45,6 +54,8 @@ const SUITE_WORKLOADS = {
   ],
   vercel: [
     "coldCreateMs",
+    "brainfsMountAttachMs",
+    "gatewayHttpsRttMs",
     "hostSdk_read1_4k",
     "hostSdk_read1_256k",
     "hostSdk_read100_4k_conc16",
@@ -54,10 +65,14 @@ const SUITE_WORKLOADS = {
     "inVmNativeDisk",
     "inVmBrainfsFuse",
     "hostToMountedSandboxSseMs",
+    "nativeSnapshotCreateMs",
+    "nativeSnapshotBootAndReadMs",
     "nativeCrossSandboxTotalMs",
   ],
   modal: [
     "coldCreateWithVolumeMs",
+    "gatewayHttpsRttMs",
+    "brainfsAutoSyncAttachMs",
     "hostSdk_read1_4k",
     "hostSdk_read1_256k",
     "hostSdk_read100_4k_conc16",
@@ -325,6 +340,15 @@ async function mapLimit(items, limit, fn) {
 }
 
 async function resolveVercelCredentials() {
+  if (
+    process.env.VERCEL_OIDC_TOKEN &&
+    !process.env.VERCEL_TOKEN &&
+    !process.env.VERCEL_TEAM_ID &&
+    !process.env.VERCEL_PROJECT_ID
+  ) {
+    return {};
+  }
+
   const cliDirs = [
     join(homedir(), "Library/Application Support/com.vercel.cli"),
     join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "com.vercel.cli"),
@@ -341,36 +365,30 @@ async function resolveVercelCredentials() {
   }
   for (const dir of cliDirs) {
     if (!token && existsSync(join(dir, "auth.json"))) {
-      token = JSON.parse(readFileSync(dir ? join(dir, "auth.json") : "", "utf8")).token || "";
+      token = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")).token || "";
     }
     if (!teamId && existsSync(join(dir, "config.json"))) {
       teamId = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).currentTeam || "";
     }
   }
   if (!token) {
-    throw new Error("Missing Vercel token; set VERCEL_TOKEN or run 'vercel login'");
-  }
-  const headers = { Authorization: `Bearer ${token}` };
-  if (!teamId) {
-    const res = await fetch("https://api.vercel.com/v2/teams?limit=1", { headers });
-    if (res.ok) {
-      const body = await res.json();
-      teamId = body.teams?.[0]?.id || "";
-    }
+    throw new Error(
+      "Missing Vercel token; set VERCEL_TOKEN (or VERCEL_OIDC_TOKEN) or run 'vercel login'",
+    );
   }
   if (teamId && !projectId) {
     const res = await fetch(
-      `https://api.vercel.com/v9/projects?teamId=${encodeURIComponent(teamId)}&limit=1`,
-      { headers },
+      `https://api.vercel.com/v9/projects/vercel-sandbox-default-project?teamId=${encodeURIComponent(teamId)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
     );
     if (res.ok) {
       const body = await res.json();
-      projectId = body.projects?.[0]?.id || "";
+      projectId = body.id || "";
     }
   }
   if (!teamId || !projectId) {
     throw new Error(
-      "Missing Vercel project scope; set VERCEL_TEAM_ID and VERCEL_PROJECT_ID or run 'vercel link'",
+      "Missing Vercel project scope; set VERCEL_TEAM_ID and VERCEL_PROJECT_ID (or VERCEL_OIDC_TOKEN) or run 'vercel link'",
     );
   }
   return { token, teamId, projectId };
@@ -460,7 +478,7 @@ async function startNgrokHttpsTunnel(localPort) {
     });
   };
 
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 12_000;
   while (!publicUrl && Date.now() < deadline) {
     if (spawnErr) throw spawnErr;
     if (proc.exitCode !== null) break;
@@ -516,7 +534,19 @@ function startPostgresContainer(cleanup) {
       try {
         execFileSync(
           "docker",
-          ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_bench"],
+          [
+            "exec",
+            cid,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+            "-U",
+            "postgres",
+            "-d",
+            "brainfs_bench",
+          ],
           {
             stdio: "ignore",
             env: DOCKER_ENV,
@@ -524,7 +554,21 @@ function startPostgresContainer(cleanup) {
         );
         execFileSync(
           "docker",
-          ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_bench", "-c", "SELECT 1"],
+          [
+            "exec",
+            cid,
+            "psql",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+            "-U",
+            "postgres",
+            "-d",
+            "brainfs_bench",
+            "-c",
+            "SELECT 1",
+          ],
           { stdio: "ignore", env: DOCKER_ENV },
         );
         return {
@@ -537,9 +581,7 @@ function startPostgresContainer(cleanup) {
     }
     throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");
   } catch (err) {
-    try {
-      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore", env: DOCKER_ENV });
-    } catch {}
+    void releasePg();
     throw err;
   }
 }
@@ -781,6 +823,8 @@ async function seedWorkspaceFiles(hostFs, dirName) {
   await turn.commit(`seed ${dirName}`);
 }
 
+let activeCleanup = null;
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -821,10 +865,14 @@ async function main() {
   ]);
 
   const cleanup = createCleanupTracker();
+  activeCleanup = cleanup;
   for (const sig of SIGNAL_HANDLERS) {
     const exitCode = sig === "SIGINT" ? 130 : 143;
     process.on(sig, () => {
       void cleanup.drainAll().finally(() => {
+        if (cleanup.stats.errors.length > 0) {
+          console.error(`Cleanup errors during ${sig}: ${cleanup.stats.errors.join("; ")}`);
+        }
         process.exit(exitCode);
       });
     });
@@ -1007,11 +1055,20 @@ async function main() {
       const releaseMount = cleanup.register(
         "local-mount",
         async () => {
-          if (mounted) {
-            execFileSync(localBin, ["unmount", "--force", mntDir], {
-              env: mountEnv,
-              stdio: "ignore",
-            });
+          if (existsSync(mntDir)) {
+            try {
+              execFileSync(localBin, ["unmount", "--force", mntDir], {
+                env: mountEnv,
+                stdio: "ignore",
+              });
+            } catch (unmountErr) {
+              if (mounted) throw unmountErr;
+            }
+            const realMnt = existsSync(mntDir) ? realpathSync(mntDir) : mntDir;
+            const mountTable = execFileSync("mount", [], { encoding: "utf8" });
+            if (mountTable.includes(` on ${mntDir} `) || mountTable.includes(` on ${realMnt} `)) {
+              throw new Error(`Mountpoint ${mntDir} remained active in kernel mount table`);
+            }
             mounted = false;
           }
           rmSync(parentDir, { recursive: true, force: true });
@@ -1036,6 +1093,7 @@ async function main() {
         results.coLocatedMount.read1_256k_cold_ms = Number((performance.now() - c1).toFixed(2));
 
         readFileSync(join(mntDir, "cold_coloc/warm_4k.txt"));
+        readFileSync(join(mntDir, "cold_coloc/warm_256k.bin"));
         for (let j = 0; j < 100; j += 1) {
           readFileSync(join(mntDir, `cold_coloc/warm_batch_${j}.txt`));
         }
@@ -1045,6 +1103,15 @@ async function main() {
           async () => {
             if (readFileSync(join(mntDir, "cold_coloc/warm_4k.txt")).length !== 4096) {
               throw new Error("short warm 4k read");
+            }
+          },
+        );
+        results.coLocatedMount.read1_256k_warm = await benchAsync(
+          opts.iters,
+          opts.warmup,
+          async () => {
+            if (readFileSync(join(mntDir, "cold_coloc/warm_256k.bin")).length !== 262144) {
+              throw new Error("short warm 256k read");
             }
           },
         );
@@ -1385,7 +1452,7 @@ async function main() {
         releaseVol = cleanup.register(
           "modal-ephemeral-volume",
           async () => {
-            vol.closeEphemeral?.();
+            vol.closeEphemeral();
           },
           "modalVolumesClosed",
         );
@@ -1606,5 +1673,8 @@ async function main() {
 
 main().catch((err) => {
   console.error(err);
+  if (activeCleanup && activeCleanup.stats.errors.length > 0) {
+    console.error(`Cleanup errors: ${activeCleanup.stats.errors.join("; ")}`);
+  }
   process.exit(1);
 });

@@ -61,7 +61,7 @@ Companion lifecycle commands:
 - `brainfs sync <DIR> [--watch] [--daemon]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
 - `brainfs flush [MOUNTPOINT] [--json]`: forces an immediate atomic commit of all dirty local writes and prints `{ ok, headCommitId, dirtyFiles }`.
 - `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes }` over the local Unix control socket.
-- `brainfs unmount <MOUNTPOINT>`: flushes pending writes, unmounts `<MOUNTPOINT>`, and stops the background daemon.
+- `brainfs unmount [--force] <MOUNTPOINT>`: flushes pending writes (`--force` skips the flush failure check when the gateway is unreachable), unmounts `<MOUNTPOINT>`, and stops the background daemon.
 
 ## `.brainfsignore` rules
 
