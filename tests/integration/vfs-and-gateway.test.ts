@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -2668,16 +2668,19 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         return `'${String(p).replace(/'/g, "''")}'`;
       }
 
+      function bindAdapterSql(sql: string, params?: unknown[]): string {
+        return params && params.length > 0
+          ? sql.replace(/\$(\d+)/g, (_, n: string) => formatSqlLiteral(params[Number(n) - 1]))
+          : sql;
+      }
+
       function createPsqlDbAdapter() {
         const log: AdapterQueryRecord[] = [];
         const query = async (
           sql: string,
           params?: unknown[],
         ): Promise<{ rows: Record<string, unknown>[] }> => {
-          const boundSql =
-            params && params.length > 0
-              ? sql.replace(/\$(\d+)/g, (_, n: string) => formatSqlLiteral(params[Number(n) - 1]))
-              : sql;
+          const boundSql = bindAdapterSql(sql, params);
           const trimmed = boundSql.trim().replace(/;$/, "");
           const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
           if (!hasResultRows) {
@@ -2889,11 +2892,20 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(hits[0]?.score).toBe(soloHits[0]?.score);
       });
 
+      interface Ac4StoreModes {
+        fts: string[];
+        vec: string[];
+        hybrid: string[];
+      }
+
       let ac4FixturePromise: Promise<{
         ws: string;
+        sampleScopedFtsSql: string;
+        sampleScopedVecSql: string;
+        sampleVecLit: string;
         directStores: {
-          pg: Record<string, string[]>;
-          mem: Record<string, string[]>;
+          pg: Record<string, Ac4StoreModes>;
+          mem: Record<string, Ac4StoreModes>;
         };
       }> | null = null;
 
@@ -2901,12 +2913,21 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         if (!ac4FixturePromise) {
           ac4FixturePromise = (async () => {
             const ws = `kernos-${randomUUID()}`;
+            const wsBoundary = `kernos-bnd-${randomUUID()}`;
             const ac4Paths = [
               "/projects/a/x.md",
               "/projects/ab/y.md",
               "/p%_a/z.md",
               "/pxxa/w.md",
               "/org/n.md",
+            ];
+            const boundaryPaths = [
+              "/projects/a/x.md",
+              "/projects/a.md",
+              "/projects/a-b/y.md",
+              "/projects/a0/z.md",
+              "/projects/ab/y.md",
+              "/projects/ä/u.md",
             ];
 
             const pgFs = await BrainFs.open({
@@ -2921,46 +2942,100 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
               await pgFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
             }
 
+            const bndFs = await BrainFs.open({
+              workspaceId: wsBoundary,
+              databaseUrl,
+              withSearch: true,
+            });
+            const bndTurn = bndFs.beginTurn({ sessionId: "seed", turnId: "seed-ac4-bnd" });
+            await bndTurn.writeFiles(boundaryPaths.map((path) => ({ path, content: "invoice\n" })));
+            await bndTurn.commit("seed ac4 boundary");
+            for (const p of boundaryPaths) {
+              await bndFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
+            }
+
+            const bndAdapter = createPsqlDbAdapter();
+            const bndAdapterFs = await BrainFs.open({
+              workspaceId: wsBoundary,
+              dbAdapter: { query: bndAdapter.query },
+              withSearch: true,
+              readRoots: ["/projects/a"],
+            });
+            expect(
+              (await bndAdapterFs.search("invoice", { limit: 50 })).map((h) => h.path),
+            ).toEqual(["projects/a/x.md"]);
+            expect(
+              (await bndAdapterFs.search("", { embedding: BFS8_QUERY_EMB, limit: 50 })).map(
+                (h) => h.path,
+              ),
+            ).toEqual(["projects/a/x.md"]);
+            bndAdapter.log.length = 0;
+            expect(
+              (
+                await bndAdapterFs.search("invoice", {
+                  embedding: BFS8_QUERY_EMB,
+                  limit: 50,
+                })
+              ).map((h) => h.path),
+            ).toEqual(["projects/a/x.md"]);
+            expect(bndAdapter.log).toHaveLength(2);
+            const sampleScopedFtsSql = bndAdapter.log[0]?.sql ?? "";
+            const sampleScopedVecSql = bndAdapter.log[1]?.sql ?? "";
+            const sampleVecLit = String(bndAdapter.log[1]?.params[1] ?? "");
+
+            const outFile = join(process.cwd(), ".context", `ac4-direct-${ws}.json`);
             const cargoEnv = {
               ...process.env,
               PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
               BRAINFS_AC4_TEST_DB_URL: databaseUrl,
               BRAINFS_AC4_WS: ws,
+              BRAINFS_AC4_BOUNDARY_WS: wsBoundary,
+              BRAINFS_AC4_OUT_FILE: outFile,
             };
-            const probeOut = execFileSync(
-              "cargo",
-              [
-                "test",
-                "--package",
-                "brainfs-core",
-                "--lib",
-                "tests::ac4_direct_store_scope_probe",
-                "--locked",
-                "--",
-                "--exact",
-                "--nocapture",
-              ],
-              { encoding: "utf8", env: cargoEnv },
-            );
-            const marker = probeOut
-              .split("\n")
-              .find((line) => line.startsWith("BRAINFS_AC4_DIRECT_JSON="));
-            if (!marker) {
-              throw new Error(`missing BRAINFS_AC4_DIRECT_JSON in cargo test output:\n${probeOut}`);
+            try {
+              execFileSync(
+                "cargo",
+                [
+                  "test",
+                  "--package",
+                  "brainfs-core",
+                  "--lib",
+                  "tests::bfs_8_ac4_postgres_store_direct",
+                  "--locked",
+                  "--",
+                  "--exact",
+                  "--ignored",
+                ],
+                { encoding: "utf8", env: cargoEnv, timeout: 180_000 },
+              );
+              const directStores = JSON.parse(readFileSync(outFile, "utf8")) as {
+                pg: Record<string, Ac4StoreModes>;
+                mem: Record<string, Ac4StoreModes>;
+              };
+              return { ws, sampleScopedFtsSql, sampleScopedVecSql, sampleVecLit, directStores };
+            } finally {
+              rmSync(outFile, { force: true });
             }
-            const directStores = JSON.parse(marker.slice("BRAINFS_AC4_DIRECT_JSON=".length)) as {
-              pg: Record<string, string[]>;
-              mem: Record<string, string[]>;
-            };
-
-            return { ws, directStores };
           })();
         }
         return ac4FixturePromise;
       }
 
       async function assertAc4StoreRow(caseKey: string, roots: string[], expectedPaths: string[]) {
-        const { ws, directStores } = await getAc4Fixture();
+        const { ws, sampleScopedFtsSql, sampleScopedVecSql, sampleVecLit, directStores } =
+          await getAc4Fixture();
+        const expectedSorted = [...expectedPaths].sort();
+        expect(directStores.pg[caseKey]).toEqual({
+          fts: expectedSorted,
+          vec: expectedSorted,
+          hybrid: expectedSorted,
+        });
+        expect(directStores.mem[caseKey]).toEqual({
+          fts: expectedSorted,
+          vec: expectedSorted,
+          hybrid: expectedSorted,
+        });
+
         const adapter = createPsqlDbAdapter();
         const adapterFs = await BrainFs.open({
           workspaceId: ws,
@@ -2970,14 +3045,41 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         });
         adapter.log.length = 0;
 
+        if (roots.length === 0) {
+          const adpHits = await adapterFs.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 50,
+          });
+          expect(adpHits).toEqual([]);
+          expect(adapter.log).toHaveLength(0);
+
+          const directEmptyFts = await adapter.query(sampleScopedFtsSql, [
+            ws,
+            "invoice",
+            "200",
+            "[]",
+          ]);
+          const directEmptyVec = await adapter.query(sampleScopedVecSql, [
+            ws,
+            sampleVecLit,
+            "200",
+            "[]",
+          ]);
+          expect(directEmptyFts.rows).toEqual([]);
+          expect(directEmptyVec.rows).toEqual([]);
+          return;
+        }
+
+        const adpFtsHits = await adapterFs.search("invoice", { limit: 50 });
+        expect(adpFtsHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        const adpVecHits = await adapterFs.search("", { embedding: BFS8_QUERY_EMB, limit: 50 });
+        expect(adpVecHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+
+        adapter.log.length = 0;
         const adpHits = await adapterFs.search("invoice", {
           embedding: BFS8_QUERY_EMB,
           limit: 50,
         });
-
-        const expectedSorted = [...expectedPaths].sort();
-        expect(directStores.pg[caseKey]).toEqual(expectedSorted);
-        expect(directStores.mem[caseKey]).toEqual(expectedSorted);
         expect(adpHits.map((h) => h.path).sort()).toEqual(expectedSorted);
         expect(adapter.log).toHaveLength(2);
         expect(adapter.log[0]?.rows.map((r) => String(r.path)).sort()).toEqual(expectedSorted);
@@ -2986,7 +3088,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
       it('BFS-8 AC4.1: directory scope ["/projects/a"] matches only projects/a/x.md across all three stores', async () => {
         await assertAc4StoreRow("ac4_1", ["/projects/a"], ["projects/a/x.md"]);
-      });
+      }, 180_000);
 
       it('BFS-8 AC4.2: file scope ["/projects/a/x.md"] matches only projects/a/x.md across all three stores', async () => {
         await assertAc4StoreRow("ac4_2", ["/projects/a/x.md"], ["projects/a/x.md"]);
@@ -3076,6 +3178,13 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       });
 
       it("BFS-8 AC8: Vector search under a scope is exact when the database uses its vector index", async () => {
+        const storeRsSource = readFileSync(
+          join(process.cwd(), "crates/brainfs-core/src/store.rs"),
+          "utf8",
+        );
+        expect(storeRsSource).toContain("(c.embedding <=> $2::text::vector) + 0 ASC");
+        expect(storeRsSource).toContain("(c.embedding <=> $3::text::vector) + 0 ASC");
+
         const ws = `kernos-${randomUUID()}`;
         const writer = await BrainFs.open({
           workspaceId: ws,
@@ -3086,143 +3195,50 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         const totalB = 5_000;
         const turn = writer.beginTurn({ sessionId: "seed", turnId: "seed-ac8" });
         const items: { path: string; content: string }[] = [];
+        const indexEntries: { path: string; embedding: number[] }[] = [];
         for (let i = 1; i <= totalB; i++) {
           const pad = String(i).padStart(4, "0");
-          items.push({
-            path: `/projects/b/vec-${pad}.md`,
-            content: `invoice b-${pad}\n`,
-          });
+          const path = `/projects/b/vec-${pad}.md`;
+          items.push({ path, content: `invoice b-${pad}\n` });
+          indexEntries.push({ path, embedding: angleEmbedding(0.005 + i * 0.00004) });
         }
         for (let j = 1; j <= 3; j++) {
-          items.push({
-            path: `/projects/a/q${j}.md`,
-            content: `invoice a-${j}\n`,
-          });
+          const path = `/projects/a/q${j}.md`;
+          items.push({ path, content: `invoice a-${j}\n` });
+          indexEntries.push({ path, embedding: angleEmbedding(0.5 + j * 0.02) });
         }
         await turn.writeFiles(items);
         await turn.commit("seed 5003 files for AC8");
-
-        const concurrency = 12;
-        for (let offset = 0; offset < totalB; offset += concurrency) {
-          const batch: Promise<void>[] = [];
-          for (let k = offset + 1; k <= Math.min(totalB, offset + concurrency); k++) {
-            const pad = String(k).padStart(4, "0");
-            batch.push(
-              writer.indexFile(`/projects/b/vec-${pad}.md`, {
-                embedding: angleEmbedding(0.005 + k * 0.00004),
-              }),
-            );
-          }
-          await Promise.all(batch);
-        }
-        for (let j = 1; j <= 3; j++) {
-          await writer.indexFile(`/projects/a/q${j}.md`, {
-            embedding: angleEmbedding(0.5 + j * 0.02),
-          });
-        }
+        await indexInBatches(writer, indexEntries, 8);
 
         runPsql("ANALYZE fs_files, fs_chunks;");
 
-        const vecLit = `[${BFS8_QUERY_EMB.join(",")}]`;
+        const unscopedAdapter = createPsqlDbAdapter();
+        const unscopedAdp = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: unscopedAdapter.query },
+          withSearch: true,
+        });
+        unscopedAdapter.log.length = 0;
+        const unscopedVecHits = await unscopedAdp.search("", {
+          embedding: BFS8_QUERY_EMB,
+          limit: 10,
+        });
+        expect(unscopedVecHits).toHaveLength(10);
+        expect(unscopedVecHits.every((h) => h.path.startsWith("projects/b/"))).toBe(true);
+        expect(unscopedAdapter.log).toHaveLength(1);
+        const unscopedBoundSql = bindAdapterSql(
+          unscopedAdapter.log[0]?.sql ?? "",
+          unscopedAdapter.log[0]?.params,
+        );
         const unscopedExplain = runPsql(
           `BEGIN;
-           SET LOCAL enable_seqscan = off;
-           EXPLAIN (FORMAT TEXT)
-           SELECT c.path
-           FROM fs_chunks c
-           WHERE c.workspace_id = '${ws}' AND c.embedding IS NOT NULL
-           ORDER BY c.embedding <=> '${vecLit}'::vector ASC
-           LIMIT 40;
+           SET LOCAL enable_sort = off;
+           EXPLAIN (FORMAT TEXT) ${unscopedBoundSql};
            COMMIT;`,
           ["-tAq"],
         );
         expect(unscopedExplain).toContain("idx_fs_chunks_embedding_hnsw");
-
-        const hnswMutantExplain = runPsql(
-          `BEGIN;
-           SET LOCAL enable_seqscan = off;
-           EXPLAIN (FORMAT TEXT)
-           SELECT c.path
-           FROM fs_chunks c
-           WHERE (c.workspace_id || '') = '${ws}'
-             AND c.embedding IS NOT NULL
-             AND (SELECT bool_or(starts_with(c.path || '/', r || '/')) FROM unnest(ARRAY['projects/a']::text[]) r)
-           ORDER BY c.embedding <=> '${vecLit}'::vector ASC
-           LIMIT 10;
-           COMMIT;`,
-          ["-tAq"],
-        );
-        expect(hnswMutantExplain).toContain("idx_fs_chunks_embedding_hnsw");
-
-        const hnswMutantCount = Number(
-          runPsql(
-            `BEGIN;
-             SET LOCAL enable_seqscan = off;
-             SELECT count(*)::int
-             FROM (
-               SELECT c.path
-               FROM fs_chunks c
-               WHERE (c.workspace_id || '') = '${ws}'
-                 AND c.embedding IS NOT NULL
-                 AND (SELECT bool_or(starts_with(c.path || '/', r || '/')) FROM unnest(ARRAY['projects/a']::text[]) r)
-               ORDER BY c.embedding <=> '${vecLit}'::vector ASC
-               LIMIT 10
-             ) sub;
-             COMMIT;`,
-            ["-tAq"],
-          )
-            .trim()
-            .split("\n")
-            .filter((line) => /^\d+$/.test(line.trim()))
-            .pop() ?? "-1",
-        );
-        expect(hnswMutantCount).toBe(0);
-
-        const plusZeroRescuedCount = Number(
-          runPsql(
-            `BEGIN;
-             SET LOCAL enable_seqscan = off;
-             SELECT count(*)::int
-             FROM (
-               SELECT c.path
-               FROM fs_chunks c
-               WHERE (c.workspace_id || '') = '${ws}'
-                 AND c.embedding IS NOT NULL
-                 AND (SELECT bool_or(starts_with(c.path || '/', r || '/')) FROM unnest(ARRAY['projects/a']::text[]) r)
-               ORDER BY (c.embedding <=> '${vecLit}'::vector) + 0 ASC
-               LIMIT 10
-             ) sub;
-             COMMIT;`,
-            ["-tAq"],
-          )
-            .trim()
-            .split("\n")
-            .filter((line) => /^\d+$/.test(line.trim()))
-            .pop() ?? "-1",
-        );
-        expect(plusZeroRescuedCount).toBe(3);
-
-        const scopedExplain = runPsql(
-          `BEGIN;
-           SET LOCAL enable_seqscan = off;
-           EXPLAIN (FORMAT TEXT)
-           SELECT c.path
-           FROM unnest(ARRAY['projects/a']::text[]) AS r(root)
-           INNER JOIN fs_files f
-             ON f.workspace_id = '${ws}'
-            AND f.symlink_target IS NULL
-            AND (f.path = r.root OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0')))
-           INNER JOIN fs_chunks c
-             ON c.workspace_id = f.workspace_id
-            AND c.path = f.path
-            AND c.sha256 = f.sha256
-           WHERE c.embedding IS NOT NULL
-           ORDER BY (c.embedding <=> '${vecLit}'::vector) + 0 ASC
-           LIMIT 10;
-           COMMIT;`,
-          ["-tAq"],
-        );
-        expect(scopedExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
 
         const scopedPg = await BrainFs.open({
           workspaceId: ws,
@@ -3231,14 +3247,21 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           readRoots: ["/projects/a"],
         });
         const pgVecHits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
-        expect(pgVecHits).toHaveLength(3);
-        expect(pgVecHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+        expect(pgVecHits.map((h) => h.path)).toEqual([
+          "projects/a/q1.md",
+          "projects/a/q2.md",
+          "projects/a/q3.md",
+        ]);
+        expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
+
         const pgHybridHits = await scopedPg.search("invoice", {
           embedding: BFS8_QUERY_EMB,
           limit: 10,
         });
         expect(pgHybridHits).toHaveLength(3);
         expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+        expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
+        expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
 
         const adapter = createPsqlDbAdapter();
         const scopedAdp = await BrainFs.open({
@@ -3247,16 +3270,90 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           withSearch: true,
           readRoots: ["/projects/a"],
         });
+        adapter.log.length = 0;
         const adpVecHits = await scopedAdp.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
-        expect(adpVecHits).toHaveLength(3);
-        expect(adpVecHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+        expect(adpVecHits.map((h) => h.path)).toEqual([
+          "projects/a/q1.md",
+          "projects/a/q2.md",
+          "projects/a/q3.md",
+        ]);
+        expect(adpVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
+        expect(adapter.log).toHaveLength(1);
+        const scopedVecBoundSql = bindAdapterSql(adapter.log[0]?.sql ?? "", adapter.log[0]?.params);
+        const scopedDefaultExplain = runPsql(`EXPLAIN (FORMAT TEXT) ${scopedVecBoundSql};`, [
+          "-tAq",
+        ]);
+        expect(scopedDefaultExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+        const scopedIndexExplain = runPsql(
+          `BEGIN;
+           SET LOCAL enable_seqscan = off;
+           EXPLAIN (FORMAT TEXT) ${scopedVecBoundSql};
+           COMMIT;`,
+          ["-tAq"],
+        );
+        expect(scopedIndexExplain).toContain("idx_fs_files_ws_path_pattern");
+        expect(scopedIndexExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+        const scopedForcedVecExplain = runPsql(
+          `BEGIN;
+           SET LOCAL enable_sort = off;
+           EXPLAIN (FORMAT TEXT) ${scopedVecBoundSql};
+           COMMIT;`,
+          ["-tAq"],
+        );
+        expect(scopedForcedVecExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+        const scopedForcedVecRows = Number(
+          runPsql(
+            `BEGIN;
+             SET LOCAL enable_sort = off;
+             SELECT count(*)::int FROM (${scopedVecBoundSql}) _prod;
+             COMMIT;`,
+            ["-tAq"],
+          )
+            .trim()
+            .split("\n")
+            .filter((line) => /^\d+$/.test(line.trim()))
+            .pop() ?? "-1",
+        );
+        expect(scopedForcedVecRows).toBe(3);
+
+        const mutantScopedVecSql = scopedVecBoundSql.replace(/\)\s*\+\s*0\s+ASC/g, ") ASC");
+        expect(mutantScopedVecSql).not.toBe(scopedVecBoundSql);
+        const mutantScopedExplain = runPsql(
+          `BEGIN;
+           SET LOCAL enable_sort = off;
+           EXPLAIN (FORMAT TEXT) ${mutantScopedVecSql};
+           COMMIT;`,
+          ["-tAq"],
+        );
+        expect(mutantScopedExplain).toContain("idx_fs_chunks_embedding_hnsw");
+
+        const mutantScopedRows = Number(
+          runPsql(
+            `BEGIN;
+             SET LOCAL enable_sort = off;
+             SELECT count(*)::int FROM (${mutantScopedVecSql}) _mutant;
+             COMMIT;`,
+            ["-tAq"],
+          )
+            .trim()
+            .split("\n")
+            .filter((line) => /^\d+$/.test(line.trim()))
+            .pop() ?? "-1",
+        );
+        expect(mutantScopedRows).toBe(0);
+
         const adpHybridHits = await scopedAdp.search("invoice", {
           embedding: BFS8_QUERY_EMB,
           limit: 10,
         });
         expect(adpHybridHits).toHaveLength(3);
         expect(adpHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
-      }, 60_000);
+        expect(adpHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
+        expect(adpHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
+      }, 180_000);
 
       async function createSymlinkWorkspace(seedKind: "index_via_link" | "raw_link_chunk") {
         const ws = `kernos-${randomUUID()}`;

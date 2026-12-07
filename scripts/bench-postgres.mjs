@@ -732,19 +732,29 @@ async function runAlternatingAb(opts) {
       : `${opts.treeFiles.toLocaleString()} files`;
 
     let searchGateLine = "";
+    let searchGateError = null;
     if (opts.searchBench) {
       const baseS1 = baseMap.get("S1");
       const optS1 = optAgg.find((x) => x.id === "S1");
       const optS2 = optAgg.find((x) => x.id === "S2");
       const optS3 = optAgg.find((x) => x.id === "S3");
-      const unscopedDeltaPct =
+      const unscopedDeltaNum =
         baseS1 && optS1 && baseS1.p50Ms > 0
-          ? (((optS1.p50Ms - baseS1.p50Ms) / baseS1.p50Ms) * 100).toFixed(1)
-          : "0.0";
+          ? ((optS1.p50Ms - baseS1.p50Ms) / baseS1.p50Ms) * 100
+          : 0;
+      const unscopedDeltaPct = unscopedDeltaNum.toFixed(1);
+      const s2Med = optS2?.p50Ms ?? 0;
+      const s3Med = optS3?.p50Ms ?? 0;
+      const gatePassed = unscopedDeltaNum <= 10 && s2Med <= 250 && s3Med <= 250;
       searchGateLine =
-        `- Search speed gate: unscoped delta **${Number(unscopedDeltaPct) >= 0 ? "+" : ""}${unscopedDeltaPct}%** (budget <= +10%), ` +
-        `1-root scoped median **${(optS2?.p50Ms ?? 0).toFixed(2)} ms**, ` +
-        `200-root scoped median **${(optS3?.p50Ms ?? 0).toFixed(2)} ms** (budget <= 250 ms)\n\n`;
+        `- Search speed gate (${gatePassed ? "PASS" : "FAIL"}): unscoped delta **${Number(unscopedDeltaPct) >= 0 ? "+" : ""}${unscopedDeltaPct}%** (budget <= +10%), ` +
+        `1-root scoped median **${s2Med.toFixed(2)} ms**, ` +
+        `200-root scoped median **${s3Med.toFixed(2)} ms** (budget <= 250 ms)\n\n`;
+      if (!gatePassed && !process.argv.includes("--no-search-gate")) {
+        searchGateError = new Error(
+          `Search speed gate failed: unscoped delta ${unscopedDeltaPct}% (budget <= +10%), 1-root ${s2Med.toFixed(2)} ms, 200-root ${s3Med.toFixed(2)} ms (budget <= 250 ms)`,
+        );
+      }
     }
 
     const summaryMd =
@@ -772,6 +782,9 @@ async function runAlternatingAb(opts) {
     if (opts.mdOut) {
       mkdirSync(path.dirname(opts.mdOut), { recursive: true });
       writeFileSync(opts.mdOut, summaryMd, "utf8");
+    }
+    if (searchGateError) {
+      throw searchGateError;
     }
   } finally {
     if (cleanupEphemeral) {

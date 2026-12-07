@@ -614,6 +614,9 @@ impl BrainFsHandle {
             .is_read_restricted()
             .then(|| self.policy().read_roots());
         let scope = SearchScope::from_read_roots(raw_roots);
+        if matches!(&scope, SearchScope::Prefixes(roots) if roots.is_empty()) {
+            return Ok(Vec::new());
+        }
         let hits = self
             .store()
             .search_hybrid(self.workspace_id(), query, embedding, limit, &scope)
@@ -689,7 +692,7 @@ mod tests {
         if let Ok(dir) = std::env::var("KIT_TEST_REPORT_DIR") {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
-                let _ = std::fs::create_dir_all(trimmed);
+                std::fs::create_dir_all(trimmed).expect("create KIT_TEST_REPORT_DIR");
                 let payload = serde_json::json!({
                     "tests": [
                         {
@@ -699,7 +702,7 @@ mod tests {
                     ]
                 });
                 let path = std::path::Path::new(trimmed).join(file_name);
-                let _ = std::fs::write(path, payload.to_string());
+                std::fs::write(&path, payload.to_string()).expect("write KIT_TEST_REPORT_DIR file");
             }
         }
     }
@@ -775,226 +778,57 @@ mod tests {
         search_calls: std::sync::atomic::AtomicUsize,
     }
 
-    #[async_trait::async_trait]
-    impl BrainFsStore for ScopeIgnoringStore {
-        async fn migrate(&self, with_search: bool) -> Result<(), BrainFsError> {
-            self.inner.migrate(with_search).await
-        }
+    macro_rules! impl_scope_ignoring_store {
+        ($(async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty;)+) => {
+            #[async_trait::async_trait]
+            impl BrainFsStore for ScopeIgnoringStore {
+                $(
+                    async fn $name(&self $(, $arg : $ty)*) -> $ret {
+                        self.inner.$name($($arg),*).await
+                    }
+                )+
 
-        async fn ensure_workspace(
-            &self,
-            workspace_id: &str,
-            max_bytes: u64,
-        ) -> Result<WorkspaceStat, BrainFsError> {
-            self.inner.ensure_workspace(workspace_id, max_bytes).await
-        }
+                async fn search_hybrid(
+                    &self,
+                    workspace_id: &str,
+                    query: &str,
+                    embedding: Option<&[f32]>,
+                    limit: usize,
+                    _ignored_scope: &SearchScope,
+                ) -> Result<Vec<SearchHit>, BrainFsError> {
+                    self.search_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.inner
+                        .search_hybrid(workspace_id, query, embedding, limit, &SearchScope::All)
+                        .await
+                }
+            }
+        };
+    }
 
-        async fn get_workspace(
-            &self,
-            workspace_id: &str,
-        ) -> Result<Option<WorkspaceStat>, BrainFsError> {
-            self.inner.get_workspace(workspace_id).await
-        }
-
-        async fn stage_blob(
-            &self,
-            workspace_id: &str,
-            bytes: &[u8],
-            object_store: Option<&dyn ObjectStoreBackend>,
-        ) -> Result<BlobInfo, BrainFsError> {
-            self.inner
-                .stage_blob(workspace_id, bytes, object_store)
-                .await
-        }
-
-        async fn inspect_blob(
-            &self,
-            workspace_id: &str,
-            sha256: &str,
-        ) -> Result<Option<BlobInfo>, BrainFsError> {
-            self.inner.inspect_blob(workspace_id, sha256).await
-        }
-
-        async fn max_checkpoint_seq(
-            &self,
-            workspace_id: &str,
-            session_id: &str,
-            turn_id: &str,
-        ) -> Result<i32, BrainFsError> {
-            self.inner
-                .max_checkpoint_seq(workspace_id, session_id, turn_id)
-                .await
-        }
-
-        async fn read_blob_authorized(
-            &self,
-            workspace_id: &str,
-            sha256: &str,
-            range: Option<(u64, u64)>,
-            object_store: Option<&dyn ObjectStoreBackend>,
-        ) -> Result<Vec<u8>, BrainFsError> {
-            self.inner
-                .read_blob_authorized(workspace_id, sha256, range, object_store)
-                .await
-        }
-
-        async fn get_file(
-            &self,
-            workspace_id: &str,
-            rel_path: &str,
-        ) -> Result<Option<FileEntry>, BrainFsError> {
-            self.inner.get_file(workspace_id, rel_path).await
-        }
-
-        async fn list_files(
-            &self,
-            workspace_id: &str,
-            rel_prefix: Option<&str>,
-        ) -> Result<Vec<FileEntry>, BrainFsError> {
-            self.inner.list_files(workspace_id, rel_prefix).await
-        }
-
-        async fn commit_turn(
-            &self,
-            input: crate::store::CommitTurnInput,
-        ) -> Result<CommitTurnOutcome, BrainFsError> {
-            self.inner.commit_turn(input).await
-        }
-
-        async fn gc_blobs(
-            &self,
-            workspace_id: &str,
-            retain_commits: usize,
-            object_store: Option<&dyn ObjectStoreBackend>,
-        ) -> Result<GcResult, BrainFsError> {
-            self.inner
-                .gc_blobs(workspace_id, retain_commits, object_store)
-                .await
-        }
-
-        async fn acquire_claims(
-            &self,
-            workspace_id: &str,
-            session_id: &str,
-            patterns: &[String],
-            ttl_secs: u64,
-        ) -> Result<Vec<PathClaim>, BrainFsError> {
-            self.inner
-                .acquire_claims(workspace_id, session_id, patterns, ttl_secs)
-                .await
-        }
-
-        async fn release_claim(
-            &self,
-            workspace_id: &str,
-            claim_id: Uuid,
-            session_id: Option<&str>,
-        ) -> Result<bool, BrainFsError> {
-            self.inner
-                .release_claim(workspace_id, claim_id, session_id)
-                .await
-        }
-
-        async fn list_active_claims(
-            &self,
-            workspace_id: &str,
-        ) -> Result<Vec<PathClaim>, BrainFsError> {
-            self.inner.list_active_claims(workspace_id).await
-        }
-
-        async fn list_commits(
-            &self,
-            workspace_id: &str,
-            limit: usize,
-        ) -> Result<Vec<crate::history::CommitSummary>, BrainFsError> {
-            self.inner.list_commits(workspace_id, limit).await
-        }
-
-        async fn file_history(
-            &self,
-            workspace_id: &str,
-            rel_path: &str,
-            limit: usize,
-        ) -> Result<Vec<FileRevision>, BrainFsError> {
-            self.inner.file_history(workspace_id, rel_path, limit).await
-        }
-
-        async fn commit_changes(
-            &self,
-            workspace_id: &str,
-            commit_id: i64,
-        ) -> Result<Vec<crate::history::CommitChange>, BrainFsError> {
-            self.inner.commit_changes(workspace_id, commit_id).await
-        }
-
-        async fn commits_since(
-            &self,
-            workspace_id: &str,
-            since_commit_id: i64,
-            limit: usize,
-        ) -> Result<Vec<crate::history::CommitEvent>, BrainFsError> {
-            self.inner
-                .commits_since(workspace_id, since_commit_id, limit)
-                .await
-        }
-
-        async fn upsert_gateway_session(
-            &self,
-            workspace_id: &str,
-            session_id: &str,
-            max_expires_at: chrono::DateTime<chrono::Utc>,
-        ) -> Result<crate::store::GatewaySessionRecord, BrainFsError> {
-            self.inner
-                .upsert_gateway_session(workspace_id, session_id, max_expires_at)
-                .await
-        }
-
-        async fn get_gateway_session(
-            &self,
-            workspace_id: &str,
-            session_id: &str,
-        ) -> Result<Option<crate::store::GatewaySessionRecord>, BrainFsError> {
-            self.inner
-                .get_gateway_session(workspace_id, session_id)
-                .await
-        }
-
-        async fn revoke_gateway_session(
-            &self,
-            workspace_id: &str,
-            session_id: &str,
-        ) -> Result<bool, BrainFsError> {
-            self.inner
-                .revoke_gateway_session(workspace_id, session_id)
-                .await
-        }
-
-        async fn index_file_chunks(
-            &self,
-            workspace_id: &str,
-            rel_path: &str,
-            sha256: &str,
-            chunks: &[ChunkInput],
-        ) -> Result<(), BrainFsError> {
-            self.inner
-                .index_file_chunks(workspace_id, rel_path, sha256, chunks)
-                .await
-        }
-
-        async fn search_hybrid(
-            &self,
-            workspace_id: &str,
-            query: &str,
-            embedding: Option<&[f32]>,
-            limit: usize,
-            _ignored_scope: &SearchScope,
-        ) -> Result<Vec<SearchHit>, BrainFsError> {
-            self.search_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner
-                .search_hybrid(workspace_id, query, embedding, limit, &SearchScope::All)
-                .await
-        }
+    impl_scope_ignoring_store! {
+        async fn migrate(&self, with_search: bool) -> Result<(), BrainFsError>;
+        async fn ensure_workspace(&self, workspace_id: &str, max_bytes: u64) -> Result<WorkspaceStat, BrainFsError>;
+        async fn get_workspace(&self, workspace_id: &str) -> Result<Option<WorkspaceStat>, BrainFsError>;
+        async fn stage_blob(&self, workspace_id: &str, bytes: &[u8], object_store: Option<&dyn ObjectStoreBackend>) -> Result<BlobInfo, BrainFsError>;
+        async fn inspect_blob(&self, workspace_id: &str, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError>;
+        async fn max_checkpoint_seq(&self, workspace_id: &str, session_id: &str, turn_id: &str) -> Result<i32, BrainFsError>;
+        async fn read_blob_authorized(&self, workspace_id: &str, sha256: &str, range: Option<(u64, u64)>, object_store: Option<&dyn ObjectStoreBackend>) -> Result<Vec<u8>, BrainFsError>;
+        async fn get_file(&self, workspace_id: &str, rel_path: &str) -> Result<Option<FileEntry>, BrainFsError>;
+        async fn list_files(&self, workspace_id: &str, rel_prefix: Option<&str>) -> Result<Vec<FileEntry>, BrainFsError>;
+        async fn commit_turn(&self, input: crate::store::CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError>;
+        async fn gc_blobs(&self, workspace_id: &str, retain_commits: usize, object_store: Option<&dyn ObjectStoreBackend>) -> Result<GcResult, BrainFsError>;
+        async fn acquire_claims(&self, workspace_id: &str, session_id: &str, patterns: &[String], ttl_secs: u64) -> Result<Vec<PathClaim>, BrainFsError>;
+        async fn release_claim(&self, workspace_id: &str, claim_id: Uuid, session_id: Option<&str>) -> Result<bool, BrainFsError>;
+        async fn list_active_claims(&self, workspace_id: &str) -> Result<Vec<PathClaim>, BrainFsError>;
+        async fn list_commits(&self, workspace_id: &str, limit: usize) -> Result<Vec<crate::history::CommitSummary>, BrainFsError>;
+        async fn file_history(&self, workspace_id: &str, rel_path: &str, limit: usize) -> Result<Vec<FileRevision>, BrainFsError>;
+        async fn commit_changes(&self, workspace_id: &str, commit_id: i64) -> Result<Vec<crate::history::CommitChange>, BrainFsError>;
+        async fn commits_since(&self, workspace_id: &str, since_commit_id: i64, limit: usize) -> Result<Vec<crate::history::CommitEvent>, BrainFsError>;
+        async fn upsert_gateway_session(&self, workspace_id: &str, session_id: &str, max_expires_at: chrono::DateTime<chrono::Utc>) -> Result<crate::store::GatewaySessionRecord, BrainFsError>;
+        async fn get_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<Option<crate::store::GatewaySessionRecord>, BrainFsError>;
+        async fn revoke_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<bool, BrainFsError>;
+        async fn index_file_chunks(&self, workspace_id: &str, rel_path: &str, sha256: &str, chunks: &[ChunkInput]) -> Result<(), BrainFsError>;
     }
 
     #[tokio::test]
@@ -1069,8 +903,8 @@ mod tests {
             wrapper
                 .search_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "empty readRoots must still drop every leaked hit via R6 post-filter"
+            1,
+            "empty readRoots must return empty without calling store"
         );
 
         write_kit_test_report(
@@ -1079,37 +913,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ac4_direct_store_scope_probe() {
-        let mut q_emb = vec![0.0_f32; 1536];
-        q_emb[0] = 1.0;
+    const AC4_SEED_PATHS: [&str; 5] = [
+        "projects/a/x.md",
+        "projects/ab/y.md",
+        "p%_a/z.md",
+        "pxxa/w.md",
+        "org/n.md",
+    ];
 
-        let mem_store = MemoryStore::new();
-        let mem_ws = format!("kernos-ac4-mem-{}", uuid::Uuid::new_v4());
-        let ac4_paths = [
-            "projects/a/x.md",
-            "projects/ab/y.md",
-            "p%_a/z.md",
-            "pxxa/w.md",
-            "org/n.md",
-        ];
-        for p in ac4_paths {
-            mem_store
-                .index_file_chunks(
-                    &mem_ws,
-                    p,
-                    "sha-ac4",
-                    &[ChunkInput {
-                        chunk_index: 0,
-                        content: "invoice\n".to_string(),
-                        embedding: Some(q_emb.clone()),
-                    }],
-                )
-                .await
-                .expect("seed mem chunk");
-        }
+    const AC4_BOUNDARY_PATHS: [&str; 6] = [
+        "projects/a/x.md",
+        "projects/a.md",
+        "projects/a-b/y.md",
+        "projects/a0/z.md",
+        "projects/ab/y.md",
+        "projects/ä/u.md",
+    ];
 
-        let cases: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
+    fn ac4_cases() -> Vec<(&'static str, Vec<String>, Vec<&'static str>)> {
+        vec![
             (
                 "ac4_1",
                 vec!["/projects/a".to_string()],
@@ -1146,53 +968,187 @@ mod tests {
                     .collect(),
                 vec!["org/n.md"],
             ),
-        ];
+        ]
+    }
 
-        let mut mem_out: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for (key, roots, expected) in &cases {
+    async fn assert_ac4_store_all_modes<S: BrainFsStore>(
+        store: &S,
+        ws: &str,
+        q_emb: &[f32],
+        label: &str,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let mut out = std::collections::BTreeMap::new();
+        for (key, roots, expected) in ac4_cases() {
             let scope = SearchScope::from_read_roots(Some(roots.as_slice()));
-            let mut paths: Vec<String> = mem_store
-                .search_hybrid(&mem_ws, "invoice", Some(&q_emb), 50, &scope)
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+
+            let mut fts_paths: Vec<String> = store
+                .search_hybrid(ws, "invoice", None, 50, &scope)
                 .await
-                .expect("mem search_hybrid")
+                .unwrap_or_else(|e| panic!("{label} fts failed on {key}: {e}"))
                 .into_iter()
                 .map(|h| h.path)
                 .collect();
-            paths.sort();
-            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(paths, expected_vec, "MemoryStore mismatch on {key}");
-            mem_out.insert((*key).to_string(), paths);
-        }
+            fts_paths.sort();
+            assert_eq!(fts_paths, expected_vec, "{label} FTS mismatch on {key}");
 
-        if let (Ok(db_url), Ok(pg_ws)) = (
-            std::env::var("BRAINFS_AC4_TEST_DB_URL"),
-            std::env::var("BRAINFS_AC4_WS"),
-        ) && !db_url.is_empty()
-            && !pg_ws.is_empty()
-        {
-            let pg_store = crate::store::PostgresStore::connect(&db_url).expect("connect pg_store");
-            let mut pg_out: std::collections::BTreeMap<String, Vec<String>> =
-                std::collections::BTreeMap::new();
-            for (key, roots, expected) in &cases {
-                let scope = SearchScope::from_read_roots(Some(roots.as_slice()));
-                let mut paths: Vec<String> = pg_store
-                    .search_hybrid(&pg_ws, "invoice", Some(&q_emb), 50, &scope)
-                    .await
-                    .expect("pg search_hybrid")
-                    .into_iter()
-                    .map(|h| h.path)
-                    .collect();
-                paths.sort();
-                let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-                assert_eq!(paths, expected_vec, "PostgresStore mismatch on {key}");
-                pg_out.insert((*key).to_string(), paths);
-            }
-            println!(
-                "BRAINFS_AC4_DIRECT_JSON={}",
-                serde_json::json!({ "pg": pg_out, "mem": mem_out })
+            let mut vec_paths: Vec<String> = store
+                .search_hybrid(ws, "", Some(q_emb), 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} vec failed on {key}: {e}"))
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            vec_paths.sort();
+            assert_eq!(vec_paths, expected_vec, "{label} vector mismatch on {key}");
+
+            let mut hyb_paths: Vec<String> = store
+                .search_hybrid(ws, "invoice", Some(q_emb), 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} hybrid failed on {key}: {e}"))
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            hyb_paths.sort();
+            assert_eq!(hyb_paths, expected_vec, "{label} hybrid mismatch on {key}");
+
+            out.insert(
+                key.to_string(),
+                serde_json::json!({
+                    "fts": fts_paths,
+                    "vec": vec_paths,
+                    "hybrid": hyb_paths,
+                }),
             );
         }
+
+        let uncanonical = SearchScope::Prefixes(vec![
+            "projects/a".to_string(),
+            "/projects/a/".to_string(),
+            "projects/a/x.md".to_string(),
+        ]);
+        for (mode, q, emb) in [
+            ("fts", "invoice", None),
+            ("vec", "", Some(q_emb)),
+            ("hybrid", "invoice", Some(q_emb)),
+        ] {
+            let hits = store
+                .search_hybrid(ws, q, emb, 50, &uncanonical)
+                .await
+                .unwrap_or_else(|e| panic!("{label} uncanonical {mode} failed: {e}"));
+            let paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            assert_eq!(
+                paths,
+                vec!["projects/a/x.md".to_string()],
+                "{label} uncanonical SearchScope::Prefixes must deduplicate in {mode}"
+            );
+        }
+
+        out
+    }
+
+    async fn assert_ac4_boundary_bytes<S: BrainFsStore>(
+        store: &S,
+        ws: &str,
+        q_emb: &[f32],
+        label: &str,
+    ) {
+        let scope = SearchScope::from_read_roots(Some(&["/projects/a".to_string()]));
+        for (mode, q, emb) in [
+            ("fts", "invoice", None),
+            ("vec", "", Some(q_emb)),
+            ("hybrid", "invoice", Some(q_emb)),
+        ] {
+            let hits = store
+                .search_hybrid(ws, q, emb, 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} boundary {mode} failed: {e}"));
+            let paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            assert_eq!(
+                paths,
+                vec!["projects/a/x.md".to_string()],
+                "{label} boundary-byte scope must exclude . / - / 0 / UTF-8 siblings in {mode}"
+            );
+        }
+    }
+
+    async fn seed_ac4_memory_store(q_emb: &[f32]) -> (MemoryStore, String, String) {
+        let mem_store = MemoryStore::new();
+        let mem_ws = format!("kernos-ac4-mem-{}", uuid::Uuid::new_v4());
+        for p in AC4_SEED_PATHS {
+            mem_store
+                .index_file_chunks(
+                    &mem_ws,
+                    p,
+                    "sha-ac4",
+                    &[ChunkInput {
+                        chunk_index: 0,
+                        content: "invoice\n".to_string(),
+                        embedding: Some(q_emb.to_vec()),
+                    }],
+                )
+                .await
+                .expect("seed mem chunk");
+        }
+        let boundary_ws = format!("kernos-ac4-mem-bnd-{}", uuid::Uuid::new_v4());
+        for p in AC4_BOUNDARY_PATHS {
+            mem_store
+                .index_file_chunks(
+                    &boundary_ws,
+                    p,
+                    "sha-bnd",
+                    &[ChunkInput {
+                        chunk_index: 0,
+                        content: "invoice\n".to_string(),
+                        embedding: Some(q_emb.to_vec()),
+                    }],
+                )
+                .await
+                .expect("seed mem boundary chunk");
+        }
+        (mem_store, mem_ws, boundary_ws)
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac4_memory_store_direct_all_modes() {
+        let mut q_emb = vec![0.0_f32; 1536];
+        q_emb[0] = 1.0;
+        let (mem_store, mem_ws, boundary_ws) = seed_ac4_memory_store(&q_emb).await;
+        assert_ac4_store_all_modes(&mem_store, &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(&mem_store, &boundary_ws, &q_emb, "MemoryStore").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "driven by vitest integration BFS-8 AC4 with BRAINFS_AC4_TEST_DB_URL"]
+    async fn bfs_8_ac4_postgres_store_direct() {
+        let db_url = std::env::var("BRAINFS_AC4_TEST_DB_URL")
+            .expect("BRAINFS_AC4_TEST_DB_URL must be set for bfs_8_ac4_postgres_store_direct");
+        let pg_ws = std::env::var("BRAINFS_AC4_WS")
+            .expect("BRAINFS_AC4_WS must be set for bfs_8_ac4_postgres_store_direct");
+        let pg_bnd_ws = std::env::var("BRAINFS_AC4_BOUNDARY_WS")
+            .expect("BRAINFS_AC4_BOUNDARY_WS must be set for bfs_8_ac4_postgres_store_direct");
+        let out_file = std::env::var("BRAINFS_AC4_OUT_FILE")
+            .expect("BRAINFS_AC4_OUT_FILE must be set for bfs_8_ac4_postgres_store_direct");
+
+        let mut q_emb = vec![0.0_f32; 1536];
+        q_emb[0] = 1.0;
+
+        let (mem_store, mem_ws, mem_bnd_ws) = seed_ac4_memory_store(&q_emb).await;
+        let mem_out = assert_ac4_store_all_modes(&mem_store, &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(&mem_store, &mem_bnd_ws, &q_emb, "MemoryStore").await;
+
+        let pg_store = crate::store::PostgresStore::connect(&db_url).expect("connect pg_store");
+        let pg_out = assert_ac4_store_all_modes(&pg_store, &pg_ws, &q_emb, "PostgresStore").await;
+        assert_ac4_boundary_bytes(&pg_store, &pg_bnd_ws, &q_emb, "PostgresStore").await;
+
+        if let Some(parent) = std::path::Path::new(&out_file).parent() {
+            std::fs::create_dir_all(parent).expect("create AC4 out parent");
+        }
+        std::fs::write(
+            &out_file,
+            serde_json::json!({ "pg": pg_out, "mem": mem_out }).to_string(),
+        )
+        .expect("write BRAINFS_AC4_OUT_FILE");
     }
 
     #[tokio::test]

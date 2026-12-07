@@ -1498,11 +1498,12 @@ impl BrainFsStore for JsDbAdapterStore {
         scope: &SearchScope,
     ) -> std::result::Result<Vec<SearchHit>, BrainFsError> {
         let candidate_cap = (limit.max(1) * 4).max(20);
+        let canonical_roots = scope.canonical_prefixes();
         let fts_candidates: Vec<(String, i32, String, String)> = if query.trim().is_empty() {
             Vec::new()
         } else {
-            let rows = match scope {
-                SearchScope::All => {
+            let rows = match canonical_roots.as_deref() {
+                None => {
                     self.query_rows(
                         "SELECT c.path, c.chunk_index, c.sha256, c.content
                          FROM fs_chunks c
@@ -1523,7 +1524,7 @@ impl BrainFsStore for JsDbAdapterStore {
                     )
                     .await?
                 }
-                SearchScope::Prefixes(roots) => {
+                Some(roots) => {
                     let roots_json = serde_json::to_string(roots).map_err(|e| {
                         BrainFsError::Storage(format!("serialize search roots failed: {e}"))
                     })?;
@@ -1569,8 +1570,8 @@ impl BrainFsStore for JsDbAdapterStore {
         let vec_candidates: Vec<(String, i32, String, String)> = if let Some(raw_emb) = embedding {
             let norm = normalize_embedding_1536(raw_emb)?;
             let lit = format_pgvector_literal(&norm);
-            let rows = match scope {
-                SearchScope::All => {
+            let rows = match canonical_roots.as_deref() {
+                None => {
                     self.query_rows(
                         "SELECT c.path, c.chunk_index, c.sha256, c.content
                          FROM fs_chunks c
@@ -1591,7 +1592,7 @@ impl BrainFsStore for JsDbAdapterStore {
                     )
                     .await?
                 }
-                SearchScope::Prefixes(roots) => {
+                Some(roots) => {
                     let roots_json = serde_json::to_string(roots).map_err(|e| {
                         BrainFsError::Storage(format!("serialize search roots failed: {e}"))
                     })?;

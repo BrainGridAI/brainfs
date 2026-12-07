@@ -2883,14 +2883,15 @@ impl BrainFsStore for PostgresStore {
             })?;
         let candidate_cap = (limit.max(1) * 4).max(20) as i64;
         let has_query = !query.trim().is_empty();
+        let canonical_roots = scope.canonical_prefixes();
 
         match (has_query, embedding) {
             (false, None) => Ok(Vec::new()),
             (true, Some(raw_emb)) => {
                 let norm = normalize_embedding_1536(raw_emb)?;
                 let lit = format_pgvector_literal(&norm);
-                let rows = match scope {
-                    SearchScope::All => {
+                let rows = match canonical_roots.as_deref() {
+                    None => {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT src, path, chunk_index, sha256, content FROM (
@@ -2939,7 +2940,7 @@ impl BrainFsStore for PostgresStore {
                                 BrainFsError::Storage(format!("hybrid search failed: {e}"))
                             })?
                     }
-                    SearchScope::Prefixes(roots) => {
+                    Some(roots) => {
                         let stmt = client
                             .prepare_cached(
                                 "WITH scoped_files AS (
@@ -3016,8 +3017,8 @@ impl BrainFsStore for PostgresStore {
                 Ok(rrf_fuse(fts_candidates, vec_candidates, limit))
             }
             (true, None) => {
-                let rows = match scope {
-                    SearchScope::All => {
+                let rows = match canonical_roots.as_deref() {
+                    None => {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT c.path, c.chunk_index, c.sha256, c.content
@@ -3041,7 +3042,7 @@ impl BrainFsStore for PostgresStore {
                             .await
                             .map_err(|e| BrainFsError::Storage(format!("fts search failed: {e}")))?
                     }
-                    SearchScope::Prefixes(roots) => {
+                    Some(roots) => {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT c.path, c.chunk_index, c.sha256, c.content
@@ -3084,8 +3085,8 @@ impl BrainFsStore for PostgresStore {
             (false, Some(raw_emb)) => {
                 let norm = normalize_embedding_1536(raw_emb)?;
                 let lit = format_pgvector_literal(&norm);
-                let rows = match scope {
-                    SearchScope::All => {
+                let rows = match canonical_roots.as_deref() {
+                    None => {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT c.path, c.chunk_index, c.sha256, c.content
@@ -3111,7 +3112,7 @@ impl BrainFsStore for PostgresStore {
                                 BrainFsError::Storage(format!("vector search failed: {e}"))
                             })?
                     }
-                    SearchScope::Prefixes(roots) => {
+                    Some(roots) => {
                         let stmt = client
                             .prepare_cached(
                                 "SELECT c.path, c.chunk_index, c.sha256, c.content

@@ -115,35 +115,74 @@ await turn.commit("batch stage index and math modules");
 Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
 
 ```ts
+import { BrainFs, BrainFsSdkError } from "brainfs";
+
 const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
 const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
 
-const fs = await BrainFs.open({
+const admin = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  withSearch: true,
+});
+
+const seed = admin.beginTurn({ sessionId: "admin", turnId: "turn-search-seed" });
+await seed.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
+await seed.writeFile("/secret/audit.md", "Confidential invoice audit\n");
+await seed.writeFile("/projects/a/audit-link.md", "", {
+  symlinkTarget: "../../secret/audit.md",
+});
+await seed.commit("seed project doc and symlink");
+
+// Indexing through a symlink stores chunks under the resolved target ("/secret/audit.md").
+await admin.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
+await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536 });
+
+const scoped = await BrainFs.open({
   workspaceId: "kernos",
   databaseUrl: process.env.DATABASE_URL,
   withSearch: true,
   readRoots: ["/projects/a"],
-  writeRules: [{ prefix: "/projects/a", allow: true }],
+  writeRules: { allow: ["/projects/a/**"] },
 });
 
-const turn = fs.beginTurn({ sessionId: "agent-a", turnId: "turn-search-01" });
-await turn.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
-await turn.commit("add q3 invoice summary");
-
-await fs.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
-
-const hits = await fs.search("invoice", {
+// Returns "/projects/a/q3.md" at rank 1; "/secret/audit.md" is excluded before limit truncation.
+const hits = await scoped.search("invoice", {
   embedding: queryEmbedding1536,
   limit: 10,
 });
+
+try {
+  await scoped.indexFile("/projects/a/audit-link.md");
+} catch (err) {
+  if (err instanceof BrainFsSdkError) {
+    // err.code === "outside_read_roots" (or "not_found" when the path is missing)
+  }
+}
+
+const fullWorkspace = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  withSearch: true,
+  readRoots: ["/"],
+});
+const allHits = await fullWorkspace.search("invoice", { limit: 10 }); // includes both q3.md and audit.md
+
+const emptyScope = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  withSearch: true,
+  readRoots: [],
+});
+const noHits = await emptyScope.search("invoice", { limit: 10 }); // []
 ```
 
 When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation:
 
 - A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files.
-- `readRoots: []` returns no hits, and `readRoots: ["/"]` searches the whole workspace.
+- `readRoots: []` returns `[]` immediately without querying the store, and `readRoots: ["/"]` searches all non-symlink files in the workspace.
 - `fs.indexFile` throws `BrainFsSdkError` with `code === "not_found"` when the path does not exist, and `code === "outside_read_roots"` when the path or a symlink's resolved target is outside `readRoots` (matching `fs.readFile`).
-- Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target. A `readRoots` entry that is itself a symlink to a directory matches nothing.
+- Indexing a symlink stores chunks under the resolved target file's path, so search returns a linked file only to handles allowed to read that target. A `readRoots` entry that points to a symlinked directory matches nothing because chunks are stored under real target paths; pass the real target directory in `readRoots` instead.
 
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 
