@@ -247,6 +247,8 @@ struct PathIoState {
     writer_handles: BTreeMap<u64, String>,
     applying_remote: BTreeSet<String>,
     deferred_remote_sync: BTreeSet<String>,
+    /// The paths with a reconcile task, and whether a later request asks it to apply again.
+    reconcile_running: BTreeMap<String, bool>,
     /// Paths that a save skipped because a process holds them open for writing. The close of
     /// the last writer starts a new save, also when that writer wrote nothing.
     waiting_on_close: BTreeSet<String>,
@@ -354,15 +356,24 @@ impl Drop for OpenWriteGuard<'_> {
 }
 
 struct RemoteApplyGuard<'a> {
-    coord: &'a PathIoCoord,
+    daemon: &'a WorkspaceStagingDaemon,
     rel: String,
 }
 
 impl Drop for RemoteApplyGuard<'_> {
+    /// A remote apply that met this guard marked the path. When no writer holds the path, no
+    /// close will clear that mark, so the drop starts the reconcile.
     fn drop(&mut self) {
-        let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.applying_remote.remove(&self.rel);
-        self.coord.cvar.notify_all();
+        let reconcile = {
+            let coord = &self.daemon.path_io;
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reconcile = WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, &self.rel);
+            coord.cvar.notify_all();
+            reconcile
+        };
+        if reconcile {
+            self.daemon.spawn_deferred_reconcile(std::mem::take(&mut self.rel));
+        }
     }
 }
 
@@ -790,13 +801,53 @@ impl WorkspaceStagingDaemon {
         }
     }
 
-    /// The last close cleared the deferred mark, so this task is the only one that applies the
-    /// remote version of the path: it tries again after a busy tree or a network error until the
-    /// apply ends or the mount stops.
+    /// Ends a remote apply of `rel`. Returns true when a remote version waits on `rel` and no
+    /// writer holds it: no close will clear that mark, so the caller starts the reconcile.
+    fn end_remote_apply_locked(st: &mut PathIoState, rel: &str) -> bool {
+        st.applying_remote.remove(rel);
+        let open = st.open_writers.get(rel).is_some_and(|&c| c > 0);
+        !open && st.deferred_remote_sync.remove(rel)
+    }
+
+    /// Returns true when the caller must start the reconcile task of `rel`; else the running
+    /// task applies again when it ends.
+    fn claim_reconcile_locked(st: &mut PathIoState, rel: &str) -> bool {
+        if let Some(again) = st.reconcile_running.get_mut(rel) {
+            *again = true;
+            return false;
+        }
+        st.reconcile_running.insert(rel.to_string(), false);
+        true
+    }
+
+    /// Ends one apply of the reconcile task of `rel`. Returns true when a request came during
+    /// it, so the task applies again; else the task ends.
+    fn finish_reconcile_locked(st: &mut PathIoState, rel: &str) -> bool {
+        match st.reconcile_running.get_mut(rel) {
+            Some(again) if *again => {
+                *again = false;
+                true
+            }
+            _ => {
+                st.reconcile_running.remove(rel);
+                false
+            }
+        }
+    }
+
+    /// Starts the one reconcile task of `path_owned`, or asks the running one to apply again. The
+    /// mark that led here is cleared, so the task tries again after a busy tree or a network error
+    /// until the apply ends or the mount stops.
     fn spawn_deferred_reconcile(&self, path_owned: String) {
         let Some(weak) = self.self_weak.get().cloned() else {
             return;
         };
+        {
+            let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !Self::claim_reconcile_locked(&mut st, &path_owned) {
+                return;
+            }
+        }
         self.rt_handle.spawn(async move {
             let mut wait = DEFERRED_RECONCILE_RETRY_MIN;
             loop {
@@ -808,7 +859,16 @@ impl WorkspaceStagingDaemon {
                     .await
                     .is_ok()
                 {
-                    return;
+                    let again = {
+                        let mut st =
+                            daemon.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+                        Self::finish_reconcile_locked(&mut st, &path_owned)
+                    };
+                    if !again {
+                        return;
+                    }
+                    wait = DEFERRED_RECONCILE_RETRY_MIN;
+                    continue;
                 }
                 drop(daemon);
                 tokio::time::sleep(wait).await;
@@ -878,7 +938,7 @@ impl WorkspaceStagingDaemon {
         }
         st.applying_remote.insert(cleaned.clone());
         Some(RemoteApplyGuard {
-            coord: &self.path_io,
+            daemon: self,
             rel: cleaned,
         })
     }
@@ -4851,5 +4911,40 @@ mod tests {
         st.open_writers.insert("logs/run.log".to_string(), 1);
         let unwatched = WorkspaceStagingDaemon::release_writer_locked(&mut st, "logs/run.log");
         assert!(!unwatched.wake_save, "no save waits for this close");
+    }
+
+    #[test]
+    fn bfs_17_a_remote_version_that_met_a_busy_apply_reconciles_when_the_apply_ends() {
+        let mut st = PathIoState::default();
+        st.applying_remote.insert("other/x.txt".to_string());
+        // A second apply met the first and marked the path; no writer holds it.
+        st.deferred_remote_sync.insert("other/x.txt".to_string());
+        assert!(WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/x.txt"));
+        assert!(!st.deferred_remote_sync.contains("other/x.txt"));
+        assert!(!st.applying_remote.contains("other/x.txt"));
+
+        // With a writer open, the last close reconciles instead.
+        st.applying_remote.insert("other/x.txt".to_string());
+        st.deferred_remote_sync.insert("other/x.txt".to_string());
+        st.open_writers.insert("other/x.txt".to_string(), 1);
+        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/x.txt"));
+        assert!(st.deferred_remote_sync.contains("other/x.txt"));
+
+        // An apply that nothing met starts nothing.
+        st.applying_remote.insert("other/y.txt".to_string());
+        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/y.txt"));
+    }
+
+    #[test]
+    fn bfs_17_one_path_has_one_reconcile_task() {
+        let mut st = PathIoState::default();
+        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+        // Two more closes while the task runs start no task; they ask it to apply again.
+        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(WorkspaceStagingDaemon::finish_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(!WorkspaceStagingDaemon::finish_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(st.reconcile_running.is_empty());
+        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
     }
 }
