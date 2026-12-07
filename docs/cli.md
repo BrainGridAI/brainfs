@@ -65,7 +65,7 @@ Companion lifecycle commands:
 
 ## `.brainfsignore` rules
 
-When `.brainfsignore` is present at the workspace root, matching paths stay writable on local scratch disk (`mmap` and `rename` work at native filesystem speed for `git`, `cargo`, and package managers) without uploading ephemeral build or index files to Postgres. Built-in defaults always ignore `.git`, `node_modules`, `target`, `.git/objects/pack/tmp_*`, and macOS `._*` AppleDouble sidecars.
+When `.brainfsignore` is present at the workspace root, matching paths stay writable on local scratch disk (`mmap` and `rename` work at native filesystem speed for `git`, `cargo`, and package managers) without uploading ephemeral build or index files to Postgres. Built-in defaults always ignore `node_modules`, `.next`, `target`, `.git/objects/pack/tmp_*`, `.brainfs.tmp.*`, `*.brainfs-conflict`, and macOS `._*` AppleDouble sidecars, while `.git` refs, `HEAD`, and committed packfiles remain part of the versioned workspace.
 
 ## Extended attributes (`user.brainfs.*`)
 

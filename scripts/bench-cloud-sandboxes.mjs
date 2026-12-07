@@ -2,19 +2,12 @@
 /**
  * Live Cloud Sandbox Read/Write & Cross-Sandbox Durability Benchmark.
  *
- * Measures end-to-end p50/p95 read, write, cold-attach, and cross-sandbox
+ * Measures end-to-end p50/p95 read, write, attach, and cross-sandbox
  * handoff latencies across four suites:
  *   1. brainfsHost     Host Node.js N-API SDK against PostgreSQL 17 CAS
  *   2. coLocatedMount  Local brainfs mount against loopback HTTP gateway (< 0.2 ms RTT)
  *   3. vercel          Live Vercel Sandbox (@vercel/sandbox) SDK, ext4, FUSE3, and snapshot()
  *   4. modal           Live Modal Sandbox (modal) SDK, overlayfs, Modal Volume, and mount --auto
- *
- * Usage:
- *   pnpm bench:sandboxes -- --dry-run
- *   pnpm bench:sandboxes
- *   node scripts/bench-cloud-sandboxes.mjs [--dry-run] [--iters 5] [--warmup 1]
- *     [--batch-iters 3] [--only brainfsHost,coLocatedMount,vercel,modal]
- *     [--skip-snapshot] [--db-url <postgres-url>] [--json-out <file>]
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -23,10 +16,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Sandbox as VercelSandbox } from "@vercel/sandbox";
-import { BrainFs } from "brainfs";
-import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
-import { ModalClient } from "modal";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const SANDBOX_TIMEOUT_MS = 180_000;
@@ -87,12 +76,54 @@ const DOCKER_ENV = {
   PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
 };
 
+function printHelp() {
+  process.stdout.write(
+    [
+      "Usage: node scripts/bench-cloud-sandboxes.mjs [options]",
+      "",
+      "Options:",
+      "  --dry-run             Print suite metadata JSON and exit without side effects",
+      "  --iters <N>           Timed single-file iterations per operation (default: 5)",
+      "  --warmup <N>          Untimed warmup iterations per operation (default: 1)",
+      "  --batch-iters <N>     Timed 100-file batch iterations per operation (default: 3)",
+      "  --modal-poll-ms <MS>  Modal Volume cross-sandbox poll window in ms (default: 6000)",
+      "  --only <s1,s2>        Comma-separated subset of brainfsHost,coLocatedMount,vercel,modal",
+      "  --skip-snapshot       Skip Vercel sandbox.snapshot() + restore handoff measurement",
+      "  --db-url <URL>        Use an existing PostgreSQL URL instead of an ephemeral container",
+      "  --json-out <PATH>     Write final JSON report to PATH",
+      "  -h, --help            Show this help text",
+      "",
+    ].join("\n"),
+  );
+}
+
+function readFlagValue(argv, idx, flag) {
+  const val = argv[idx + 1];
+  if (val === undefined || val.startsWith("-")) {
+    throw new Error(`Flag ${flag} requires a value`);
+  }
+  return val;
+}
+
+function parseIntFlag(raw, flag, min) {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Flag ${flag} requires an integer >= ${min}, got '${raw}'`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new Error(`Flag ${flag} requires an integer >= ${min}, got '${raw}'`);
+  }
+  return parsed;
+}
+
 function parseArgs(argv) {
   const opts = {
+    help: false,
     dryRun: false,
     iters: 5,
     warmup: 1,
     batchIters: 3,
+    modalPollMs: 6_000,
     skipSnapshot: false,
     only: [...ALL_SUITES],
     dbUrl: process.env.BRAINFS_BENCH_DATABASE_URL ?? "",
@@ -101,31 +132,48 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--") continue;
-    if (arg === "--dry-run") {
+    if (arg === "-h" || arg === "--help") {
+      opts.help = true;
+    } else if (arg === "--dry-run") {
       opts.dryRun = true;
     } else if (arg === "--skip-snapshot") {
       opts.skipSnapshot = true;
-    } else if (arg === "--iters" && argv[i + 1]) {
-      opts.iters = Math.max(1, Number.parseInt(argv[++i], 10));
-    } else if (arg === "--warmup" && argv[i + 1]) {
-      opts.warmup = Math.max(0, Number.parseInt(argv[++i], 10));
-    } else if (arg === "--batch-iters" && argv[i + 1]) {
-      opts.batchIters = Math.max(1, Number.parseInt(argv[++i], 10));
-    } else if (arg === "--only" && argv[i + 1]) {
-      opts.only = argv[++i]
+    } else if (arg === "--iters") {
+      opts.iters = parseIntFlag(readFlagValue(argv, i, arg), arg, 1);
+      i += 1;
+    } else if (arg === "--warmup") {
+      opts.warmup = parseIntFlag(readFlagValue(argv, i, arg), arg, 0);
+      i += 1;
+    } else if (arg === "--batch-iters") {
+      opts.batchIters = parseIntFlag(readFlagValue(argv, i, arg), arg, 1);
+      i += 1;
+    } else if (arg === "--modal-poll-ms") {
+      opts.modalPollMs = parseIntFlag(readFlagValue(argv, i, arg), arg, 100);
+      i += 1;
+    } else if (arg === "--only") {
+      const requested = readFlagValue(argv, i, arg)
         .split(",")
         .map((s) => s.trim())
-        .filter((s) => ALL_SUITES.includes(s));
-    } else if (arg === "--db-url" && argv[i + 1]) {
-      opts.dbUrl = argv[++i];
-    } else if (arg === "--json-out" && argv[i + 1]) {
-      opts.jsonOut = resolve(process.cwd(), argv[++i]);
+        .filter(Boolean);
+      if (requested.length === 0) {
+        throw new Error(`--only must name at least one of: ${ALL_SUITES.join(", ")}`);
+      }
+      for (const name of requested) {
+        if (!ALL_SUITES.includes(name)) {
+          throw new Error(`Unknown suite '${name}' in --only (valid: ${ALL_SUITES.join(", ")})`);
+        }
+      }
+      opts.only = requested;
+      i += 1;
+    } else if (arg === "--db-url") {
+      opts.dbUrl = readFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === "--json-out") {
+      opts.jsonOut = resolve(process.cwd(), readFlagValue(argv, i, arg));
+      i += 1;
     } else {
       throw new Error(`Unknown or incomplete flag: ${arg}`);
     }
-  }
-  if (opts.only.length === 0) {
-    throw new Error(`--only must name at least one of: ${ALL_SUITES.join(", ")}`);
   }
   return opts;
 }
@@ -143,50 +191,32 @@ function resolveCommonRepoRoot() {
   }
 }
 
-function resolveLocalBrainfsBin() {
+function resolveBinary(envVar, relPaths, hint) {
   const commonRoot = resolveCommonRepoRoot();
   const candidates = [
-    process.env.BRAINFS_BIN,
-    join(REPO_ROOT, "target/release/brainfs"),
-    join(commonRoot, "target/release/brainfs"),
-    join(REPO_ROOT, "target/debug/brainfs"),
-    join(commonRoot, "target/debug/brainfs"),
+    process.env[envVar],
+    ...relPaths.flatMap((rel) => [join(REPO_ROOT, rel), join(commonRoot, rel)]),
   ].filter(Boolean);
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
+    if (existsSync(candidate)) return candidate;
   }
-  throw new Error(
-    `Missing local brainfs CLI binary (checked ${candidates.join(", ")}); run pnpm build first`,
-  );
-}
-
-function resolveLinuxMuslBrainfsBin() {
-  const commonRoot = resolveCommonRepoRoot();
-  const candidates = [
-    process.env.BRAINFS_LINUX_MUSL_BIN,
-    join(REPO_ROOT, "target/x86_64-unknown-linux-musl/release/brainfs"),
-    join(commonRoot, "target/x86_64-unknown-linux-musl/release/brainfs"),
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Missing static Linux musl binary (checked ${candidates.join(", ")}); run cargo zigbuild --release --target x86_64-unknown-linux-musl -p brainfs-cli`,
-  );
+  throw new Error(`Missing binary (checked ${candidates.join(", ")}); ${hint}`);
 }
 
 function createCleanupTracker() {
   const active = new Map();
+  const inFlight = new Set();
   let nextId = 1;
+  let shuttingDown = false;
+  let drainPromise = null;
   const stats = {
     pending: 0,
+    failed: 0,
+    errors: [],
     snapshotsDeleted: 0,
     vercelSandboxesStopped: 0,
     modalSandboxesTerminated: 0,
+    modalVolumesClosed: 0,
     modalClientsClosed: 0,
     containersRemoved: 0,
     tunnelsStopped: 0,
@@ -194,33 +224,63 @@ function createCleanupTracker() {
     localMountsUnmounted: 0,
   };
 
-  function register(label, fn) {
+  function assertAlive() {
+    if (shuttingDown) throw new Error("Benchmark interrupted by signal");
+  }
+
+  async function trackInFlight(factory) {
+    assertAlive();
+    const p = Promise.resolve().then(factory);
+    inFlight.add(p);
+    try {
+      return await p;
+    } finally {
+      inFlight.delete(p);
+    }
+  }
+
+  function register(label, fn, counterKey = null) {
     const id = nextId++;
-    active.set(id, { label, fn });
+    active.set(id, { label, fn, counterKey });
     stats.pending = active.size;
     return async () => {
       const entry = active.get(id);
       if (!entry) return;
-      active.delete(id);
-      stats.pending = active.size;
-      await entry.fn();
+      try {
+        await entry.fn();
+        active.delete(id);
+        stats.pending = active.size;
+        if (entry.counterKey) stats[entry.counterKey] += 1;
+      } catch (err) {
+        stats.failed += 1;
+        stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     };
   }
 
   async function drainAll() {
-    const entries = [...active.entries()].reverse();
-    active.clear();
-    stats.pending = 0;
-    for (const [, entry] of entries) {
-      try {
-        await entry.fn();
-      } catch {
-        // best-effort teardown during unwind
+    if (drainPromise) return drainPromise;
+    shuttingDown = true;
+    drainPromise = (async () => {
+      if (inFlight.size > 0) {
+        await Promise.race([Promise.allSettled([...inFlight]), sleep(15_000)]);
       }
-    }
+      for (const [id, entry] of [...active.entries()].reverse()) {
+        try {
+          await entry.fn();
+          active.delete(id);
+          stats.pending = active.size;
+          if (entry.counterKey) stats[entry.counterKey] += 1;
+        } catch (err) {
+          stats.failed += 1;
+          stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    })();
+    return drainPromise;
   }
 
-  return { register, drainAll, stats };
+  return { register, drainAll, trackInFlight, assertAlive, stats };
 }
 
 function sleep(ms) {
@@ -235,12 +295,12 @@ function pct(sorted, p) {
 
 async function benchAsync(iters, warmup, fn) {
   for (let i = 0; i < warmup; i += 1) {
-    await fn(-1 - i);
+    await fn(i, `warmup-${i}`);
   }
   const samples = [];
   for (let i = 0; i < iters; i += 1) {
     const t0 = performance.now();
-    await fn(i);
+    await fn(i, `run-${i}`);
     samples.push(performance.now() - t0);
   }
   samples.sort((a, b) => a - b);
@@ -264,21 +324,59 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-function resolveVercelCredentials() {
-  const teamId = process.env.VERCEL_TEAM_ID ?? "team_Rr64yA9mQGjnUajori90Qzed";
-  const projectId = process.env.VERCEL_PROJECT_ID ?? "prj_Hn01BnVNCoIjatp0MmhRj7mevw9d";
-  if (process.env.VERCEL_TOKEN) {
-    return { token: process.env.VERCEL_TOKEN, teamId, projectId };
+async function resolveVercelCredentials() {
+  const cliDirs = [
+    join(homedir(), "Library/Application Support/com.vercel.cli"),
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "com.vercel.cli"),
+  ];
+  let token = process.env.VERCEL_TOKEN || process.env.VERCEL_OIDC_TOKEN || "";
+  let teamId = process.env.VERCEL_TEAM_ID || "";
+  let projectId = process.env.VERCEL_PROJECT_ID || "";
+
+  const linkedPath = join(REPO_ROOT, ".vercel/project.json");
+  if (existsSync(linkedPath)) {
+    const linked = JSON.parse(readFileSync(linkedPath, "utf8"));
+    teamId ||= linked.orgId || "";
+    projectId ||= linked.projectId || "";
   }
-  const authPath = join(homedir(), "Library/Application Support/com.vercel.cli/auth.json");
-  const parsed = JSON.parse(readFileSync(authPath, "utf8"));
-  if (!parsed.token) {
-    throw new Error("Missing Vercel token in VERCEL_TOKEN and Vercel CLI auth.json");
+  for (const dir of cliDirs) {
+    if (!token && existsSync(join(dir, "auth.json"))) {
+      token = JSON.parse(readFileSync(dir ? join(dir, "auth.json") : "", "utf8")).token || "";
+    }
+    if (!teamId && existsSync(join(dir, "config.json"))) {
+      teamId = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).currentTeam || "";
+    }
   }
-  return { token: parsed.token, teamId, projectId };
+  if (!token) {
+    throw new Error("Missing Vercel token; set VERCEL_TOKEN or run 'vercel login'");
+  }
+  const headers = { Authorization: `Bearer ${token}` };
+  if (!teamId) {
+    const res = await fetch("https://api.vercel.com/v2/teams?limit=1", { headers });
+    if (res.ok) {
+      const body = await res.json();
+      teamId = body.teams?.[0]?.id || "";
+    }
+  }
+  if (teamId && !projectId) {
+    const res = await fetch(
+      `https://api.vercel.com/v9/projects?teamId=${encodeURIComponent(teamId)}&limit=1`,
+      { headers },
+    );
+    if (res.ok) {
+      const body = await res.json();
+      projectId = body.projects?.[0]?.id || "";
+    }
+  }
+  if (!teamId || !projectId) {
+    throw new Error(
+      "Missing Vercel project scope; set VERCEL_TEAM_ID and VERCEL_PROJECT_ID or run 'vercel link'",
+    );
+  }
+  return { token, teamId, projectId };
 }
 
-function resolveModalClient() {
+function resolveModalClient(ModalClient) {
   if (process.env.MODAL_TOKEN_ID && process.env.MODAL_TOKEN_SECRET) {
     return new ModalClient({
       tokenId: process.env.MODAL_TOKEN_ID,
@@ -289,10 +387,11 @@ function resolveModalClient() {
   if (existsSync(modalTomlPath)) {
     const raw = readFileSync(modalTomlPath, "utf8");
     const blocks = raw.split(/\n(?=\[)/g);
+    const wantedProfile = process.env.MODAL_PROFILE ? `[${process.env.MODAL_PROFILE}]` : "";
     const chosen =
-      blocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ??
-      blocks.find((b) => b.startsWith("[braingrid]")) ??
-      blocks[0] ??
+      (wantedProfile && blocks.find((b) => b.trimStart().startsWith(wantedProfile))) ||
+      blocks.find((b) => /\bactive\s*=\s*true\b/.test(b)) ||
+      blocks[0] ||
       "";
     const idMatch = chosen.match(/token_id\s*=\s*"([^"]+)"/);
     const secretMatch = chosen.match(/token_secret\s*=\s*"([^"]+)"/);
@@ -309,10 +408,15 @@ async function startNgrokHttpsTunnel(localPort) {
     : existsSync("/usr/local/bin/ngrok")
       ? "/usr/local/bin/ngrok"
       : "ngrok";
+  let spawnErr = null;
   const proc = spawn(ngrokBin, ["http", String(localPort), "--log=stdout", "--log-format=json"], {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}` },
   });
+  proc.once("error", (err) => {
+    spawnErr = err;
+  });
+
   let publicUrl = null;
   let logs = "";
   proc.stdout.on("data", (chunk) => {
@@ -333,31 +437,43 @@ async function startNgrokHttpsTunnel(localPort) {
   proc.stderr.on("data", (c) => {
     logs += c.toString("utf8");
   });
-  const deadline = Date.now() + 20_000;
-  while (!publicUrl && Date.now() < deadline) {
-    await sleep(100);
-  }
-  if (!publicUrl) {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // already exited
-    }
-    throw new Error(`ngrok failed to establish HTTPS tunnel:\n${logs}`);
-  }
-  return {
-    url: publicUrl,
-    stop: () => {
+
+  const stopProc = async () => {
+    if (proc.exitCode !== null || proc.killed) return;
+    await new Promise((resolveExit) => {
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        resolveExit();
+      }, 2_000);
+      proc.once("exit", () => {
+        clearTimeout(timer);
+        resolveExit();
+      });
       try {
         proc.kill("SIGTERM");
       } catch {
-        // already exited
+        clearTimeout(timer);
+        resolveExit();
       }
-    },
+    });
   };
+
+  const deadline = Date.now() + 20_000;
+  while (!publicUrl && Date.now() < deadline) {
+    if (spawnErr) throw spawnErr;
+    if (proc.exitCode !== null) break;
+    await sleep(100);
+  }
+  if (!publicUrl) {
+    await stopProc();
+    throw new Error(`ngrok failed to establish HTTPS tunnel:\n${logs}`);
+  }
+  return { url: publicUrl, stop: stopProc };
 }
 
-function startPostgresContainer() {
+function startPostgresContainer(cleanup) {
   const name = `brainfs-cloud-bench-${randomUUID().slice(0, 8)}`;
   const cid = execFileSync(
     "docker",
@@ -379,35 +495,53 @@ function startPostgresContainer() {
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop().trim();
-  const deadline = Date.now() + 25_000;
-  const sb = new Int32Array(new SharedArrayBuffer(4));
-  while (Date.now() < deadline) {
-    try {
-      execFileSync("docker", ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_bench"], {
-        stdio: "ignore",
-        env: DOCKER_ENV,
-      });
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_bench", "-c", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return { cid, url: `postgres://postgres:postgres@127.0.0.1:${hostPort}/brainfs_bench` };
-    } catch {
-      Atomics.wait(sb, 0, 0, 200);
-    }
-  }
+
+  const releasePg = cleanup.register(
+    "docker-postgres",
+    async () => {
+      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore", env: DOCKER_ENV });
+    },
+    "containersRemoved",
+  );
+
   try {
-    execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore", env: DOCKER_ENV });
-  } catch {
-    // ignore
+    const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
+      encoding: "utf8",
+      env: DOCKER_ENV,
+    }).trim();
+    const hostPort = portLine.split(":").pop().trim();
+    const deadline = Date.now() + 25_000;
+    const sb = new Int32Array(new SharedArrayBuffer(4));
+    while (Date.now() < deadline) {
+      try {
+        execFileSync(
+          "docker",
+          ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_bench"],
+          {
+            stdio: "ignore",
+            env: DOCKER_ENV,
+          },
+        );
+        execFileSync(
+          "docker",
+          ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_bench", "-c", "SELECT 1"],
+          { stdio: "ignore", env: DOCKER_ENV },
+        );
+        return {
+          releasePg,
+          url: `postgres://postgres:postgres@127.0.0.1:${hostPort}/brainfs_bench`,
+        };
+      } catch {
+        Atomics.wait(sb, 0, 0, 200);
+      }
+    }
+    throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");
+  } catch (err) {
+    try {
+      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore", env: DOCKER_ENV });
+    } catch {}
+    throw err;
   }
-  throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");
 }
 
 function buildInGuestNodeBench(iters, warmup, batchIters) {
@@ -430,7 +564,7 @@ function pct(arr, p) {
 }
 
 function runTimed(n, w, fn) {
-  for (let i = 0; i < w; i++) fn(-1 - i);
+  for (let i = 0; i < w; i++) fn(i);
   const samples = [];
   for (let i = 0; i < n; i++) {
     const t0 = performance.now();
@@ -457,49 +591,24 @@ if (mode === 'brainfs' && coldDir) {
   if (b2.length !== 262144) throw new Error('bad cold 256k len ' + b2.length);
 }
 
+const warmDir = (mode === 'brainfs' && coldDir) ? path.join(targetDir, coldDir) : targetDir;
+
 out.write1_4k_local = runTimed(ITERS, WARMUP, (i) => {
   const p = path.join(targetDir, 'single_4k.txt');
   const fd = fs.openSync(p, 'w');
-  buf4k[0] = 65 + ((i + 10) % 26);
+  buf4k[0] = 65 + (i % 26);
   fs.writeSync(fd, buf4k);
   if (mode === 'local') fs.fsyncSync(fd);
   fs.closeSync(fd);
 });
 
-if (mode === 'brainfs') {
-  out.write1_4k_durable_flush = runTimed(ITERS, WARMUP, (i) => {
-    const p = path.join(targetDir, 'single_4k_flush.txt');
-    buf4k[1] = 65 + ((i + 10) % 26);
-    fs.writeFileSync(p, buf4k);
-    execFileSync('/usr/local/bin/brainfs', ['flush', targetDir], { stdio: 'ignore' });
-  });
-}
-
 out.write1_256k_local = runTimed(ITERS, WARMUP, (i) => {
   const p = path.join(targetDir, 'single_256k.bin');
   const fd = fs.openSync(p, 'w');
-  buf256k[0] = 65 + ((i + 10) % 26);
+  buf256k[0] = 65 + (i % 26);
   fs.writeSync(fd, buf256k);
   if (mode === 'local') fs.fsyncSync(fd);
   fs.closeSync(fd);
-});
-
-if (mode === 'brainfs') {
-  out.write1_256k_durable_flush = runTimed(ITERS, WARMUP, (i) => {
-    const p = path.join(targetDir, 'single_256k_flush.bin');
-    buf256k[1] = 65 + ((i + 10) % 26);
-    fs.writeFileSync(p, buf256k);
-    execFileSync('/usr/local/bin/brainfs', ['flush', targetDir], { stdio: 'ignore' });
-  });
-}
-
-out.read1_4k_warm = runTimed(ITERS, WARMUP, () => {
-  const b = fs.readFileSync(path.join(targetDir, 'single_4k.txt'));
-  if (b.length !== 4096) throw new Error('short read');
-});
-out.read1_256k_warm = runTimed(ITERS, WARMUP, () => {
-  const b = fs.readFileSync(path.join(targetDir, 'single_256k.bin'));
-  if (b.length !== 262144) throw new Error('short read 256k');
 });
 
 out.write100_4k_local = runTimed(BATCH_ITERS, WARMUP, (i) => {
@@ -514,6 +623,19 @@ out.write100_4k_local = runTimed(BATCH_ITERS, WARMUP, (i) => {
 });
 
 if (mode === 'brainfs') {
+  execFileSync('/usr/local/bin/brainfs', ['flush', targetDir], { stdio: 'ignore' });
+  out.write1_4k_durable_flush = runTimed(ITERS, WARMUP, (i) => {
+    const p = path.join(targetDir, 'single_4k_flush.txt');
+    buf4k[1] = 65 + (i % 26);
+    fs.writeFileSync(p, buf4k);
+    execFileSync('/usr/local/bin/brainfs', ['flush', targetDir], { stdio: 'ignore' });
+  });
+  out.write1_256k_durable_flush = runTimed(ITERS, WARMUP, (i) => {
+    const p = path.join(targetDir, 'single_256k_flush.bin');
+    buf256k[1] = 65 + (i % 26);
+    fs.writeFileSync(p, buf256k);
+    execFileSync('/usr/local/bin/brainfs', ['flush', targetDir], { stdio: 'ignore' });
+  });
   out.write100_4k_durable_flush = runTimed(BATCH_ITERS, WARMUP, (i) => {
     for (let j = 0; j < 100; j++) {
       const p = path.join(targetDir, 'bench100', 'd_' + j + '.txt');
@@ -524,10 +646,23 @@ if (mode === 'brainfs') {
   });
 }
 
+const warm4kPath = mode === 'brainfs' ? path.join(warmDir, 'warm_4k.txt') : path.join(targetDir, 'single_4k.txt');
+const warm256kPath = mode === 'brainfs' ? path.join(warmDir, 'warm_256k.bin') : path.join(targetDir, 'single_256k.bin');
+const warmBatchPrefix = mode === 'brainfs' ? path.join(warmDir, 'warm_batch_') : path.join(targetDir, 'bench100', 'f_');
+if (mode === 'brainfs') {
+  fs.readFileSync(warm4kPath);
+  fs.readFileSync(warm256kPath);
+  for (let j = 0; j < 100; j++) fs.readFileSync(warmBatchPrefix + j + '.txt');
+}
+out.read1_4k_warm = runTimed(ITERS, WARMUP, () => {
+  if (fs.readFileSync(warm4kPath).length !== 4096) throw new Error('short read');
+});
+out.read1_256k_warm = runTimed(ITERS, WARMUP, () => {
+  if (fs.readFileSync(warm256kPath).length !== 262144) throw new Error('short read 256k');
+});
 out.read100_4k_warm = runTimed(ITERS, WARMUP, () => {
   for (let j = 0; j < 100; j++) {
-    const b = fs.readFileSync(path.join(targetDir, 'bench100', 'f_' + j + '.txt'));
-    if (b.length !== 4096) throw new Error('short 100 read');
+    if (fs.readFileSync(warmBatchPrefix + j + '.txt').length !== 4096) throw new Error('short 100 read');
   }
 });
 
@@ -541,6 +676,7 @@ import json, os, subprocess, sys, time
 
 target_dir = sys.argv[1]
 mode = sys.argv[2]
+seed_dir = sys.argv[3] if len(sys.argv) > 3 else ''
 ITERS = ${iters}
 WARMUP = ${warmup}
 BATCH_ITERS = ${batchIters}
@@ -551,8 +687,7 @@ def pct(arr, p):
     return round(s[idx], 2)
 
 def run_timed(n, w, fn):
-    for i in range(w):
-        fn(-1 - i)
+    for i in range(w): fn(i)
     samples = []
     for i in range(n):
         t0 = time.perf_counter_ns()
@@ -565,60 +700,18 @@ buf4k = bytearray(b'a' * 4096)
 buf256k = bytearray(b'b' * 262144)
 out = {}
 
-def w1_4k(i):
-    p = os.path.join(target_dir, 'single_4k.txt')
-    buf4k[0] = 65 + ((i + 10) % 26)
+def write_one(p, buf, idx):
+    buf[0] = 65 + (idx % 26)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
-        os.write(fd, buf4k)
+        os.write(fd, buf)
         if mode in ('local', 'volume'):
             os.fsync(fd)
     finally:
         os.close(fd)
 
-out['write1_4k_local'] = run_timed(ITERS, WARMUP, w1_4k)
-
-if mode == 'brainfs':
-    def w1_4k_flush(i):
-        p = os.path.join(target_dir, 'single_4k_flush.txt')
-        buf4k[1] = 65 + ((i + 10) % 26)
-        with open(p, 'wb') as f:
-            f.write(buf4k)
-        subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    out['write1_4k_durable_flush'] = run_timed(ITERS, WARMUP, w1_4k_flush)
-
-def w1_256k(i):
-    p = os.path.join(target_dir, 'single_256k.bin')
-    buf256k[0] = 65 + ((i + 10) % 26)
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    try:
-        os.write(fd, buf256k)
-        if mode in ('local', 'volume'):
-            os.fsync(fd)
-    finally:
-        os.close(fd)
-
-out['write1_256k_local'] = run_timed(ITERS, WARMUP, w1_256k)
-
-if mode == 'brainfs':
-    def w1_256k_flush(i):
-        p = os.path.join(target_dir, 'single_256k_flush.bin')
-        buf256k[1] = 65 + ((i + 10) % 26)
-        with open(p, 'wb') as f:
-            f.write(buf256k)
-        subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    out['write1_256k_durable_flush'] = run_timed(ITERS, WARMUP, w1_256k_flush)
-
-def r1_4k(_):
-    with open(os.path.join(target_dir, 'single_4k.txt'), 'rb') as f:
-        assert len(f.read()) == 4096
-
-def r1_256k(_):
-    with open(os.path.join(target_dir, 'single_256k.bin'), 'rb') as f:
-        assert len(f.read()) == 262144
-
-out['read1_4k_warm'] = run_timed(ITERS, WARMUP, r1_4k)
-out['read1_256k_warm'] = run_timed(ITERS, WARMUP, r1_256k)
+out['write1_4k_local'] = run_timed(ITERS, WARMUP, lambda i: write_one(os.path.join(target_dir, 'single_4k.txt'), buf4k, i))
+out['write1_256k_local'] = run_timed(ITERS, WARMUP, lambda i: write_one(os.path.join(target_dir, 'single_256k.bin'), buf256k, i))
 
 def w100_4k(i):
     for j in range(100):
@@ -632,38 +725,55 @@ def w100_4k(i):
         finally:
             os.close(fd)
     if mode == 'volume':
-        subprocess.run(['sync', '-f', target_dir], check=False)
+        subprocess.run(['sync', '-f', target_dir], check=True)
 
 out['write100_4k_local'] = run_timed(BATCH_ITERS, WARMUP, w100_4k)
 
 if mode == 'brainfs':
+    subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def w1_4k_flush(i):
+        buf4k[1] = 65 + (i % 26)
+        with open(os.path.join(target_dir, 'single_4k_flush.txt'), 'wb') as f: f.write(buf4k)
+        subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def w1_256k_flush(i):
+        buf256k[1] = 65 + (i % 26)
+        with open(os.path.join(target_dir, 'single_256k_flush.bin'), 'wb') as f: f.write(buf256k)
+        subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def w100_4k_flush(i):
         for j in range(100):
-            p = os.path.join(target_dir, 'bench100', f'd_{j}.txt')
             buf4k[2] = (i + j + 30) & 0x7f
-            with open(p, 'wb') as f:
-                f.write(buf4k)
+            with open(os.path.join(target_dir, 'bench100', f'd_{j}.txt'), 'wb') as f: f.write(buf4k)
         subprocess.run(['/usr/local/bin/brainfs', 'flush', target_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out['write1_4k_durable_flush'] = run_timed(ITERS, WARMUP, w1_4k_flush)
+    out['write1_256k_durable_flush'] = run_timed(ITERS, WARMUP, w1_256k_flush)
     out['write100_4k_durable_flush'] = run_timed(BATCH_ITERS, WARMUP, w100_4k_flush)
 
-def r100_4k(_):
-    for j in range(100):
-        with open(os.path.join(target_dir, 'bench100', f'f_{j}.txt'), 'rb') as f:
-            assert len(f.read()) == 4096
+warm_4k = os.path.join(target_dir, seed_dir, 'warm_4k.txt') if (mode == 'brainfs' and seed_dir) else os.path.join(target_dir, 'single_4k.txt')
+warm_256k = os.path.join(target_dir, seed_dir, 'warm_256k.bin') if (mode == 'brainfs' and seed_dir) else os.path.join(target_dir, 'single_256k.bin')
+warm_prefix = os.path.join(target_dir, seed_dir, 'warm_batch_') if (mode == 'brainfs' and seed_dir) else os.path.join(target_dir, 'bench100', 'f_')
 
-out['read100_4k_warm'] = run_timed(ITERS, WARMUP, r100_4k)
+def read_len(p, expected):
+    with open(p, 'rb') as f:
+        assert len(f.read()) == expected
+
+out['read1_4k_warm'] = run_timed(ITERS, WARMUP, lambda _: read_len(warm_4k, 4096))
+out['read1_256k_warm'] = run_timed(ITERS, WARMUP, lambda _: read_len(warm_256k, 262144))
+out['read100_4k_warm'] = run_timed(ITERS, WARMUP, lambda _: [read_len(f'{warm_prefix}{j}.txt', 4096) for j in range(100)])
 print(json.dumps(out))
 `;
 }
 
-async function seedColdFiles(hostFs, dirName) {
+async function seedWorkspaceFiles(hostFs, dirName) {
   const turn = hostFs.beginTurn({ sessionId: "seed-cold", turnId: `seed-${dirName}` });
-  await turn.writeFile(`${dirName}/cold_4k.txt`, Buffer.alloc(4096, 0x78));
-  await turn.writeFile(`${dirName}/cold_256k.bin`, Buffer.alloc(262144, 0x79));
-  const items = [];
-  for (let j = 0; j < 10; j += 1) {
+  const items = [
+    { path: `${dirName}/cold_4k.txt`, content: Buffer.alloc(4096, 0x78) },
+    { path: `${dirName}/cold_256k.bin`, content: Buffer.alloc(262144, 0x79) },
+    { path: `${dirName}/warm_4k.txt`, content: Buffer.alloc(4096, 0x77) },
+    { path: `${dirName}/warm_256k.bin`, content: Buffer.alloc(262144, 0x76) },
+  ];
+  for (let j = 0; j < 100; j += 1) {
     items.push({
-      path: `${dirName}/batch_${j}.txt`,
+      path: `${dirName}/warm_batch_${j}.txt`,
       content: Buffer.alloc(4096, 0x41 + (j % 26)),
     });
   }
@@ -673,6 +783,11 @@ async function seedColdFiles(hostFs, dirName) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
   const selectedSuites = {};
   for (const name of opts.only) {
     selectedSuites[name] = SUITE_WORKLOADS[name];
@@ -685,6 +800,7 @@ async function main() {
           dryRun: true,
           sandboxTimeoutMs: SANDBOX_TIMEOUT_MS,
           snapshotExpirationMs: SNAPSHOT_EXPIRATION_MS,
+          modalPollMs: opts.modalPollMs,
           signalHandlers: SIGNAL_HANDLERS,
           iters: opts.iters,
           warmup: opts.warmup,
@@ -699,11 +815,17 @@ async function main() {
     return;
   }
 
+  const [{ BrainFs }, { createGatewayHandler, mintGatewayToken }] = await Promise.all([
+    import("brainfs"),
+    import("brainfs/gateway"),
+  ]);
+
   const cleanup = createCleanupTracker();
   for (const sig of SIGNAL_HANDLERS) {
-    process.once(sig, () => {
+    const exitCode = sig === "SIGINT" ? 130 : 143;
+    process.on(sig, () => {
       void cleanup.drainAll().finally(() => {
-        process.exit(130);
+        process.exit(exitCode);
       });
     });
   }
@@ -714,6 +836,7 @@ async function main() {
       iters: opts.iters,
       warmup: opts.warmup,
       batchIters: opts.batchIters,
+      modalPollMs: opts.modalPollMs,
       skipSnapshot: opts.skipSnapshot,
       sandboxTimeoutMs: SANDBOX_TIMEOUT_MS,
       only: opts.only,
@@ -738,27 +861,23 @@ async function main() {
 
   try {
     if (!databaseUrl) {
-      const pg = startPostgresContainer();
+      const pg = await cleanup.trackInFlight(() => startPostgresContainer(cleanup));
       databaseUrl = pg.url;
-      releasePg = cleanup.register("docker-postgres", async () => {
-        execFileSync("docker", ["rm", "-f", pg.cid], { stdio: "ignore", env: DOCKER_ENV });
-        cleanup.stats.containersRemoved += 1;
+      releasePg = pg.releasePg;
+      await BrainFs.open({
+        workspaceId: `kernos-bench-init-${randomUUID().slice(0, 6)}`,
+        databaseUrl,
+        migrate: true,
+        maxBytes: 1024 * 1024 * 1024,
       });
     }
-
-    const migrateFs = await BrainFs.open({
-      workspaceId: `kernos-bench-init-${randomUUID().slice(0, 6)}`,
-      databaseUrl,
-      migrate: true,
-      maxBytes: 1024 * 1024 * 1024,
-    });
-    void migrateFs;
 
     const buf4k = Buffer.alloc(4096, 0x61);
     const buf256k = Buffer.alloc(262144, 0x62);
     const cloudSecret = `cloud-fs-bench-secret-${randomUUID()}`;
 
     if (opts.only.includes("brainfsHost")) {
+      cleanup.assertAlive();
       const hostWs = `kernos-host-bench-${randomUUID().slice(0, 6)}`;
       const hostFs = await BrainFs.open({
         workspaceId: hostWs,
@@ -766,29 +885,37 @@ async function main() {
         maxBytes: 1024 * 1024 * 1024,
       });
 
-      results.brainfsHost.warmOpenTurnMs = await benchAsync(opts.iters, opts.warmup, async (i) => {
-        const h = await BrainFs.open({
-          workspaceId: `${hostWs}-open-${i}`,
-          databaseUrl,
-        });
-        h.beginTurn({ sessionId: "s", turnId: "t" });
-      });
+      results.brainfsHost.warmOpenTurnMs = await benchAsync(
+        opts.iters,
+        opts.warmup,
+        async (_i, tag) => {
+          const h = await BrainFs.open({
+            workspaceId: `${hostWs}-open-${tag}`,
+            databaseUrl,
+          });
+          h.beginTurn({ sessionId: "s", turnId: "t" });
+        },
+      );
 
-      results.brainfsHost.write1_4k = await benchAsync(opts.iters, opts.warmup, async (i) => {
+      results.brainfsHost.write1_4k = await benchAsync(opts.iters, opts.warmup, async (i, tag) => {
         const b = Buffer.from(buf4k);
-        b[0] = 65 + ((i + 10) % 26);
-        const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w1-4k-${i}` });
+        b[0] = 65 + (i % 26);
+        const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w1-4k-${tag}` });
         await t.writeFile("bench/single_4k.txt", b);
         await t.commit("w1 4k");
       });
 
-      results.brainfsHost.write1_256k = await benchAsync(opts.iters, opts.warmup, async (i) => {
-        const b = Buffer.from(buf256k);
-        b[0] = 65 + ((i + 10) % 26);
-        const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w1-256k-${i}` });
-        await t.writeFile("bench/single_256k.bin", b);
-        await t.commit("w1 256k");
-      });
+      results.brainfsHost.write1_256k = await benchAsync(
+        opts.iters,
+        opts.warmup,
+        async (i, tag) => {
+          const b = Buffer.from(buf256k);
+          b[0] = 65 + (i % 26);
+          const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w1-256k-${tag}` });
+          await t.writeFile("bench/single_256k.bin", b);
+          await t.commit("w1 256k");
+        },
+      );
 
       results.brainfsHost.read1_4k = await benchAsync(opts.iters, opts.warmup, async () => {
         const b = await hostFs.readFile("bench/single_4k.txt");
@@ -803,14 +930,13 @@ async function main() {
       results.brainfsHost.write100_4k = await benchAsync(
         opts.batchIters,
         opts.warmup,
-        async (i) => {
-          const items = [];
-          for (let j = 0; j < 100; j += 1) {
+        async (i, tag) => {
+          const items = Array.from({ length: 100 }, (_, j) => {
             const b = Buffer.from(buf4k);
             b[0] = (i + j + 20) & 0x7f;
-            items.push({ path: `bench100/f_${j}.txt`, content: b });
-          }
-          const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w100-4k-${i}` });
+            return { path: `bench100/f_${j}.txt`, content: b };
+          });
+          const t = hostFs.beginTurn({ sessionId: "bench", turnId: `w100-4k-${tag}` });
           await t.writeFiles(items);
           await t.commit("w100 4k");
         },
@@ -828,26 +954,37 @@ async function main() {
 
     if (needsGateway) {
       const gateway = createGatewayHandler({ databaseUrl, signingSecret: cloudSecret });
-      gatewayServer = await gateway.listen();
-      releaseGateway = cleanup.register("gateway-server", async () => {
-        gatewayServer.close();
-        cleanup.stats.gatewaysClosed += 1;
-      });
+      gatewayServer = await cleanup.trackInFlight(() => gateway.listen());
+      releaseGateway = cleanup.register(
+        "gateway-server",
+        async () => {
+          gatewayServer.close();
+        },
+        "gatewaysClosed",
+      );
     }
 
     if (needsTunnel && gatewayServer) {
-      tunnel = await startNgrokHttpsTunnel(gatewayServer.port);
-      releaseTunnel = cleanup.register("ngrok-tunnel", async () => {
-        tunnel.stop();
-        cleanup.stats.tunnelsStopped += 1;
-      });
+      tunnel = await cleanup.trackInFlight(() => startNgrokHttpsTunnel(gatewayServer.port));
+      releaseTunnel = cleanup.register(
+        "ngrok-tunnel",
+        async () => {
+          await tunnel.stop();
+        },
+        "tunnelsStopped",
+      );
     }
 
     if (opts.only.includes("coLocatedMount") && gatewayServer) {
-      const localBin = resolveLocalBrainfsBin();
+      cleanup.assertAlive();
+      const localBin = resolveBinary(
+        "BRAINFS_BIN",
+        ["target/release/brainfs", "target/debug/brainfs"],
+        "run pnpm build first",
+      );
       const localWs = `kernos-coloc-${randomUUID().slice(0, 6)}`;
       const localFs = await BrainFs.open({ workspaceId: localWs, databaseUrl });
-      await seedColdFiles(localFs, "cold_coloc");
+      await seedWorkspaceFiles(localFs, "cold_coloc");
       const localTok = await mintGatewayToken({
         databaseUrl,
         signingSecret: cloudSecret,
@@ -866,22 +1003,26 @@ async function main() {
         BRAINFS_REFRESH_TOKEN: localTok.refreshToken,
       };
 
-      const releaseMount = cleanup.register("local-mount", async () => {
-        try {
-          execFileSync(localBin, ["unmount", "--force", mntDir], {
-            env: mountEnv,
-            stdio: "ignore",
-          });
-        } catch {
-          // already unmounted
-        }
-        rmSync(parentDir, { recursive: true, force: true });
-        cleanup.stats.localMountsUnmounted += 1;
-      });
+      let mounted = false;
+      const releaseMount = cleanup.register(
+        "local-mount",
+        async () => {
+          if (mounted) {
+            execFileSync(localBin, ["unmount", "--force", mntDir], {
+              env: mountEnv,
+              stdio: "ignore",
+            });
+            mounted = false;
+          }
+          rmSync(parentDir, { recursive: true, force: true });
+        },
+        "localMountsUnmounted",
+      );
 
       try {
         const mt0 = performance.now();
         execFileSync(localBin, ["mount", "--daemon", mntDir], { env: mountEnv });
+        mounted = true;
         results.coLocatedMount.mountAttachMs = Number((performance.now() - mt0).toFixed(2));
 
         const c0 = performance.now();
@@ -894,11 +1035,36 @@ async function main() {
         if (cold256k.length !== 262144) throw new Error("bad co-located cold 256k read");
         results.coLocatedMount.read1_256k_cold_ms = Number((performance.now() - c1).toFixed(2));
 
+        readFileSync(join(mntDir, "cold_coloc/warm_4k.txt"));
+        for (let j = 0; j < 100; j += 1) {
+          readFileSync(join(mntDir, `cold_coloc/warm_batch_${j}.txt`));
+        }
+        results.coLocatedMount.read1_4k_warm = await benchAsync(
+          opts.iters,
+          opts.warmup,
+          async () => {
+            if (readFileSync(join(mntDir, "cold_coloc/warm_4k.txt")).length !== 4096) {
+              throw new Error("short warm 4k read");
+            }
+          },
+        );
+        results.coLocatedMount.read100_4k_warm = await benchAsync(
+          opts.iters,
+          opts.warmup,
+          async () => {
+            for (let j = 0; j < 100; j += 1) {
+              if (readFileSync(join(mntDir, `cold_coloc/warm_batch_${j}.txt`)).length !== 4096) {
+                throw new Error("short warm 100 read");
+              }
+            }
+          },
+        );
+
         results.coLocatedMount.write1_4k_durable_flush = await benchAsync(
           opts.iters,
           opts.warmup,
           async (i) => {
-            buf4k[0] = 65 + ((i + 10) % 26);
+            buf4k[0] = 65 + (i % 26);
             writeFileSync(join(mntDir, "s4k.txt"), buf4k);
             execFileSync(localBin, ["flush", mntDir], { env: mountEnv, stdio: "ignore" });
           },
@@ -907,7 +1073,7 @@ async function main() {
           opts.iters,
           opts.warmup,
           async (i) => {
-            buf256k[0] = 65 + ((i + 10) % 26);
+            buf256k[0] = 65 + (i % 26);
             writeFileSync(join(mntDir, "s256k.bin"), buf256k);
             execFileSync(localBin, ["flush", mntDir], { env: mountEnv, stdio: "ignore" });
           },
@@ -924,36 +1090,26 @@ async function main() {
             execFileSync(localBin, ["flush", mntDir], { env: mountEnv, stdio: "ignore" });
           },
         );
-        results.coLocatedMount.read1_4k_warm = await benchAsync(
-          opts.iters,
-          opts.warmup,
-          async () => {
-            readFileSync(join(mntDir, "s4k.txt"));
-          },
-        );
-        results.coLocatedMount.read100_4k_warm = await benchAsync(
-          opts.iters,
-          opts.warmup,
-          async () => {
-            for (let j = 0; j < 100; j += 1) {
-              readFileSync(join(mntDir, "b100", `f_${j}.txt`));
-            }
-          },
-        );
       } finally {
         await releaseMount();
       }
     }
 
     if (opts.only.includes("vercel") && tunnel) {
-      const linuxMuslBin = resolveLinuxMuslBrainfsBin();
+      cleanup.assertAlive();
+      const { Sandbox: VercelSandbox } = await import("@vercel/sandbox");
+      const linuxMuslBin = resolveBinary(
+        "BRAINFS_LINUX_MUSL_BIN",
+        ["target/x86_64-unknown-linux-musl/release/brainfs"],
+        "run cargo zigbuild --release --target x86_64-unknown-linux-musl -p brainfs-cli",
+      );
       const vercelWs = `kernos-vercel-bench-${randomUUID().slice(0, 6)}`;
       const vercelHostFs = await BrainFs.open({
         workspaceId: vercelWs,
         databaseUrl,
         maxBytes: 1024 * 1024 * 1024,
       });
-      await seedColdFiles(vercelHostFs, "cold_vercel");
+      await seedWorkspaceFiles(vercelHostFs, "cold_vercel");
       const vercelToken = await mintGatewayToken({
         databaseUrl,
         signingSecret: cloudSecret,
@@ -961,30 +1117,34 @@ async function main() {
         sessionId: "vercel-bench-s1",
       });
 
-      const vercelCreds = resolveVercelCredentials();
+      const vercelCreds = await resolveVercelCredentials();
       const muslBytes = readFileSync(linuxMuslBin);
       const guestNodeScript = buildInGuestNodeBench(opts.iters, opts.warmup, opts.batchIters);
 
       const vBootT0 = performance.now();
-      const vsb = await VercelSandbox.create({
-        ...vercelCreds,
-        timeout: SANDBOX_TIMEOUT_MS,
-        env: {
-          BRAINFS_GATEWAY_URL: tunnel.url,
-          BRAINFS_TOKEN: vercelToken.accessToken,
-          BRAINFS_REFRESH_TOKEN: vercelToken.refreshToken,
-        },
-      });
+      const vsb = await cleanup.trackInFlight(() =>
+        VercelSandbox.create({
+          ...vercelCreds,
+          timeout: SANDBOX_TIMEOUT_MS,
+          env: {
+            BRAINFS_GATEWAY_URL: tunnel.url,
+            BRAINFS_TOKEN: vercelToken.accessToken,
+            BRAINFS_REFRESH_TOKEN: vercelToken.refreshToken,
+          },
+        }),
+      );
       results.vercel.coldCreateMs = Number((performance.now() - vBootT0).toFixed(2));
 
-      const releaseVsb = cleanup.register("vercel-sandbox-a", async () => {
-        try {
-          await vsb.stop({ blocking: true });
-        } catch {
-          // snapshot() or timeout may have already stopped vsb
-        }
-        cleanup.stats.vercelSandboxesStopped += 1;
-      });
+      let vsbStoppedBySnapshot = false;
+      const releaseVsb = cleanup.register(
+        "vercel-sandbox-a",
+        async () => {
+          if (!vsbStoppedBySnapshot) {
+            await vsb.stop({ blocking: true });
+          }
+        },
+        "vercelSandboxesStopped",
+      );
 
       let releaseSnapshot = async () => {};
       let releaseVsbFromSnap = async () => {};
@@ -993,7 +1153,7 @@ async function main() {
         await vsb.mkDir("/vercel/sandbox/bench100");
         results.vercel.hostSdk_write1_4k = await benchAsync(opts.iters, opts.warmup, async (i) => {
           const b = Buffer.from(buf4k);
-          b[0] = 65 + ((i + 10) % 26);
+          b[0] = 65 + (i % 26);
           await vsb.fs.writeFile("/vercel/sandbox/single_4k.txt", b);
         });
         results.vercel.hostSdk_write1_256k = await benchAsync(
@@ -1001,7 +1161,7 @@ async function main() {
           opts.warmup,
           async (i) => {
             const b = Buffer.from(buf256k);
-            b[0] = 65 + ((i + 10) % 26);
+            b[0] = 65 + (i % 26);
             await vsb.fs.writeFile("/vercel/sandbox/single_256k.bin", b);
           },
         );
@@ -1112,41 +1272,56 @@ async function main() {
         }
         results.vercel.hostToMountedSandboxSseMs = Number((performance.now() - sseT0).toFixed(2));
 
-        await vsb.runCommand({
+        const vUnmountRes = await vsb.runCommand({
           cmd: "/usr/local/bin/brainfs",
           args: ["unmount", "--force", "/workspace"],
           sudo: true,
         });
+        if (vUnmountRes.exitCode !== 0) {
+          throw new Error(`Vercel FUSE unmount failed: ${await vUnmountRes.stderr()}`);
+        }
 
         const vHealthRun = await vsb.runCommand("node", [
           "-e",
-          `const {performance}=require('node:perf_hooks');(async()=>{const s=[];for(let i=0;i<6;i++){const t=performance.now();const r=await fetch(process.env.BRAINFS_GATEWAY_URL+'/healthz');await r.text();if(i>0)s.push(Number((performance.now()-t).toFixed(2)));}s.sort((a,b)=>a-b);console.log(JSON.stringify({p50:s[2],samples:s}));})()`,
+          `const {performance}=require('node:perf_hooks');(async()=>{const s=[];for(let i=0;i<6;i++){const t=performance.now();const r=await fetch(process.env.BRAINFS_GATEWAY_URL+'/healthz');if(!r.ok)throw new Error('healthz '+r.status);await r.text();if(i>0)s.push(Number((performance.now()-t).toFixed(2)));}s.sort((a,b)=>a-b);console.log(JSON.stringify({p50:s[2],samples:s}));})()`,
         ]);
-        if (vHealthRun.exitCode === 0) {
-          results.vercel.gatewayHttpsRttMs = JSON.parse((await vHealthRun.stdout()).trim());
+        if (vHealthRun.exitCode !== 0) {
+          throw new Error(`Vercel healthz RTT probe failed: ${await vHealthRun.stderr()}`);
         }
+        results.vercel.gatewayHttpsRttMs = JSON.parse((await vHealthRun.stdout()).trim());
 
         if (!opts.skipSnapshot) {
           await vsb.fs.writeFile("/vercel/sandbox/handoff.txt", "persisted-via-snapshot\n");
           const snapT0 = performance.now();
-          const vercelSnapshot = await vsb.snapshot({ expiration: SNAPSHOT_EXPIRATION_MS });
+          const vercelSnapshot = await cleanup.trackInFlight(() =>
+            vsb.snapshot({ expiration: SNAPSHOT_EXPIRATION_MS }),
+          );
+          vsbStoppedBySnapshot = true;
           results.vercel.nativeSnapshotCreateMs = Number((performance.now() - snapT0).toFixed(2));
 
-          releaseSnapshot = cleanup.register("vercel-snapshot", async () => {
-            await vercelSnapshot.delete();
-            cleanup.stats.snapshotsDeleted += 1;
-          });
+          releaseSnapshot = cleanup.register(
+            "vercel-snapshot",
+            async () => {
+              await vercelSnapshot.delete();
+            },
+            "snapshotsDeleted",
+          );
 
           const restoreT0 = performance.now();
-          const vsbFromSnap = await VercelSandbox.create({
-            ...vercelCreds,
-            timeout: SANDBOX_TIMEOUT_MS,
-            source: { type: "snapshot", snapshotId: vercelSnapshot.snapshotId },
-          });
-          releaseVsbFromSnap = cleanup.register("vercel-sandbox-b", async () => {
-            await vsbFromSnap.stop({ blocking: true });
-            cleanup.stats.vercelSandboxesStopped += 1;
-          });
+          const vsbFromSnap = await cleanup.trackInFlight(() =>
+            VercelSandbox.create({
+              ...vercelCreds,
+              timeout: SANDBOX_TIMEOUT_MS,
+              source: { type: "snapshot", snapshotId: vercelSnapshot.snapshotId },
+            }),
+          );
+          releaseVsbFromSnap = cleanup.register(
+            "vercel-sandbox-b",
+            async () => {
+              await vsbFromSnap.stop({ blocking: true });
+            },
+            "vercelSandboxesStopped",
+          );
 
           const snapRead = await vsbFromSnap.fs.readFile("/vercel/sandbox/handoff.txt", "utf8");
           if (snapRead !== "persisted-via-snapshot\n") {
@@ -1169,14 +1344,20 @@ async function main() {
     }
 
     if (opts.only.includes("modal") && tunnel) {
-      const linuxMuslBin = resolveLinuxMuslBrainfsBin();
+      cleanup.assertAlive();
+      const { ModalClient } = await import("modal");
+      const linuxMuslBin = resolveBinary(
+        "BRAINFS_LINUX_MUSL_BIN",
+        ["target/x86_64-unknown-linux-musl/release/brainfs"],
+        "run cargo zigbuild --release --target x86_64-unknown-linux-musl -p brainfs-cli",
+      );
       const modalWs = `kernos-modal-bench-${randomUUID().slice(0, 6)}`;
       const modalHostFs = await BrainFs.open({
         workspaceId: modalWs,
         databaseUrl,
         maxBytes: 1024 * 1024 * 1024,
       });
-      await seedColdFiles(modalHostFs, "cold_modal");
+      await seedWorkspaceFiles(modalHostFs, "cold_modal");
       const modalToken = await mintGatewayToken({
         databaseUrl,
         signingSecret: cloudSecret,
@@ -1184,47 +1365,64 @@ async function main() {
         sessionId: "modal-bench-s1",
       });
 
-      const modal = resolveModalClient();
-      const releaseModalClient = cleanup.register("modal-client", async () => {
-        modal.close();
-        cleanup.stats.modalClientsClosed += 1;
-      });
+      const modal = resolveModalClient(ModalClient);
+      const releaseModalClient = cleanup.register(
+        "modal-client",
+        async () => {
+          modal.close();
+        },
+        "modalClientsClosed",
+      );
 
+      let releaseVol = async () => {};
       let releaseMsb = async () => {};
       let releaseMsb2 = async () => {};
 
       try {
         const app = await modal.apps.fromName("brainfs-ci-sandboxes", { createIfMissing: true });
         const image = modal.images.fromRegistry("python:3.12-slim");
-        const vol = await modal.volumes.ephemeral();
+        const vol = await cleanup.trackInFlight(() => modal.volumes.ephemeral());
+        releaseVol = cleanup.register(
+          "modal-ephemeral-volume",
+          async () => {
+            vol.closeEphemeral?.();
+          },
+          "modalVolumesClosed",
+        );
+
         const guestPyScript = buildInGuestPythonBench(opts.iters, opts.warmup, opts.batchIters);
 
         const mBootT0 = performance.now();
-        const msb = await modal.sandboxes.create(app, image, {
-          timeoutMs: SANDBOX_TIMEOUT_MS,
-          volumes: { "/mnt/vol": vol },
-          env: {
-            BRAINFS_GATEWAY_URL: tunnel.url,
-            BRAINFS_TOKEN: modalToken.accessToken,
-            BRAINFS_REFRESH_TOKEN: modalToken.refreshToken,
-          },
-        });
+        const msb = await cleanup.trackInFlight(() =>
+          modal.sandboxes.create(app, image, {
+            timeoutMs: SANDBOX_TIMEOUT_MS,
+            volumes: { "/mnt/vol": vol },
+            env: {
+              BRAINFS_GATEWAY_URL: tunnel.url,
+              BRAINFS_TOKEN: modalToken.accessToken,
+              BRAINFS_REFRESH_TOKEN: modalToken.refreshToken,
+            },
+          }),
+        );
         results.modal.coldCreateWithVolumeMs = Number((performance.now() - mBootT0).toFixed(2));
 
-        releaseMsb = cleanup.register("modal-sandbox-a", async () => {
-          await msb.terminate();
-          cleanup.stats.modalSandboxesTerminated += 1;
-        });
+        releaseMsb = cleanup.register(
+          "modal-sandbox-a",
+          async () => {
+            await msb.terminate();
+          },
+          "modalSandboxesTerminated",
+        );
 
         await msb.filesystem.makeDirectory("/mnt/vol/host_bench100", { createParents: true });
         results.modal.hostSdk_write1_4k = await benchAsync(opts.iters, opts.warmup, async (i) => {
           const b = Buffer.from(buf4k);
-          b[0] = 65 + ((i + 10) % 26);
+          b[0] = 65 + (i % 26);
           await msb.filesystem.writeBytes(b, "/mnt/vol/host_single_4k.txt");
         });
         results.modal.hostSdk_write1_256k = await benchAsync(opts.iters, opts.warmup, async (i) => {
           const b = Buffer.from(buf256k);
-          b[0] = 65 + ((i + 10) % 26);
+          b[0] = 65 + (i % 26);
           await msb.filesystem.writeBytes(b, "/mnt/vol/host_single_256k.bin");
         });
         results.modal.hostSdk_read1_4k = await benchAsync(opts.iters, opts.warmup, async () => {
@@ -1268,16 +1466,19 @@ async function main() {
         await msb.filesystem.writeText(guestPyScript, "/tmp/bench_guest.py");
         await msb.filesystem.copyFromLocal(linuxMuslBin, "/usr/local/bin/brainfs");
         const chmodP = await msb.exec(["chmod", "0755", "/usr/local/bin/brainfs"]);
-        await chmodP.wait();
+        if ((await chmodP.wait()) !== 0) {
+          throw new Error(`Modal chmod failed: ${await chmodP.stderr.readText()}`);
+        }
 
         const mHealthP = await msb.exec([
           "python3",
           "-c",
           "import json,os,time,urllib.request; u=os.environ['BRAINFS_GATEWAY_URL']+'/healthz'; s=[]\nfor i in range(6):\n t=time.perf_counter_ns(); urllib.request.urlopen(u).read()\n if i>0: s.append(round((time.perf_counter_ns()-t)/1e6,2))\ns.sort(); print(json.dumps({'p50':s[2],'samples':s}))",
         ]);
-        if ((await mHealthP.wait()) === 0) {
-          results.modal.gatewayHttpsRttMs = JSON.parse((await mHealthP.stdout.readText()).trim());
+        if ((await mHealthP.wait()) !== 0) {
+          throw new Error(`Modal healthz RTT probe failed: ${await mHealthP.stderr.readText()}`);
         }
+        results.modal.gatewayHttpsRttMs = JSON.parse((await mHealthP.stdout.readText()).trim());
 
         const pLocal = await msb.exec([
           "python3",
@@ -1319,6 +1520,7 @@ async function main() {
           "/tmp/bench_guest.py",
           "/workspace",
           "brainfs",
+          "cold_modal",
         ]);
         if ((await pSyncBench.wait()) !== 0) {
           throw new Error(await pSyncBench.stderr.readText());
@@ -1333,23 +1535,30 @@ async function main() {
           "-lc",
           "printf 'modal-vol-handoff\\n' > /mnt/vol/handoff.txt && sync /mnt/vol/handoff.txt && sync -f /mnt/vol",
         ]);
-        await pVolWrite.wait();
+        if ((await pVolWrite.wait()) !== 0) {
+          throw new Error(await pVolWrite.stderr.readText());
+        }
         const syncWriteMs = Number((performance.now() - handoffT0).toFixed(2));
 
         const sb2BootT0 = performance.now();
-        const msb2 = await modal.sandboxes.create(app, image, {
-          timeoutMs: SANDBOX_TIMEOUT_MS,
-          volumes: { "/mnt/vol": vol },
-        });
+        const msb2 = await cleanup.trackInFlight(() =>
+          modal.sandboxes.create(app, image, {
+            timeoutMs: SANDBOX_TIMEOUT_MS,
+            volumes: { "/mnt/vol": vol },
+          }),
+        );
         const secondSandboxBootMs = Number((performance.now() - sb2BootT0).toFixed(2));
-        releaseMsb2 = cleanup.register("modal-sandbox-b", async () => {
-          await msb2.terminate();
-          cleanup.stats.modalSandboxesTerminated += 1;
-        });
+        releaseMsb2 = cleanup.register(
+          "modal-sandbox-b",
+          async () => {
+            await msb2.terminate();
+          },
+          "modalSandboxesTerminated",
+        );
 
         let visibleWhileAlive = false;
         const pollStart = performance.now();
-        while (performance.now() - pollStart < 3_000) {
+        while (performance.now() - pollStart < opts.modalPollMs) {
           const chk = await msb2.exec([
             "sh",
             "-lc",
@@ -1370,6 +1579,7 @@ async function main() {
       } finally {
         await releaseMsb2();
         await releaseMsb();
+        await releaseVol();
         await releaseModalClient();
       }
     }
@@ -1380,10 +1590,16 @@ async function main() {
     await cleanup.drainAll();
   }
 
+  if (cleanup.stats.pending > 0 || cleanup.stats.failed > 0) {
+    throw new Error(
+      `Resource cleanup incomplete (pending=${cleanup.stats.pending}, failed=${cleanup.stats.failed}): ${cleanup.stats.errors.join("; ")}`,
+    );
+  }
+
   const outJson = JSON.stringify(results, null, 2);
   if (opts.jsonOut) {
     mkdirSync(dirname(opts.jsonOut), { recursive: true });
-    writeFileSync(opts.jsonOut, outJson);
+    writeFileSync(opts.jsonOut, `${outJson}\n`);
   }
   console.log(outJson);
 }

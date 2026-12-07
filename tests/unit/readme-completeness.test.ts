@@ -53,9 +53,11 @@ function extractRelativeLinks(markdown: string): string[] {
   return links;
 }
 
-function extractH2Section(markdown: string, headingText: string): string {
+function extractHeadingSection(markdown: string, level: 2 | 3 | 4, headingText: string): string {
   const lines = markdown.split(/\r?\n/);
-  const target = `## ${headingText}`.toLowerCase();
+  const hashes = "#".repeat(level);
+  const target = `${hashes} ${headingText}`.toLowerCase();
+  const stopRe = new RegExp(`^#{2,${level}}\\s+`);
   let startIdx = -1;
   let inFence = false;
   for (let i = 0; i < lines.length; i += 1) {
@@ -79,77 +81,20 @@ function extractH2Section(markdown: string, headingText: string): string {
       inFence = !inFence;
       continue;
     }
-    if (!inFence && /^##\s+/.test(line)) {
+    if (!inFence && stopRe.test(line)) {
       return lines.slice(startIdx, i).join("\n");
     }
   }
   return lines.slice(startIdx).join("\n");
 }
 
-function extractH3Subsection(sectionMarkdown: string, headingText: string): string {
-  const lines = sectionMarkdown.split(/\r?\n/);
-  const target = `### ${headingText}`.toLowerCase();
-  let startIdx = -1;
-  let inFence = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (line.trimStart().startsWith("```")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence && line.trim().toLowerCase() === target) {
-      startIdx = i;
-      break;
-    }
-  }
-  if (startIdx === -1) {
-    return "";
-  }
-  inFence = false;
-  for (let i = startIdx + 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (line.trimStart().startsWith("```")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence && /^#{2,3}\s+/.test(line)) {
-      return lines.slice(startIdx, i).join("\n");
-    }
-  }
-  return lines.slice(startIdx).join("\n");
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function extractH4Subsection(sectionMarkdown: string, headingText: string): string {
-  const lines = sectionMarkdown.split(/\r?\n/);
-  const target = `#### ${headingText}`.toLowerCase();
-  let startIdx = -1;
-  let inFence = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (line.trimStart().startsWith("```")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence && line.trim().toLowerCase() === target) {
-      startIdx = i;
-      break;
-    }
-  }
-  if (startIdx === -1) {
-    return "";
-  }
-  inFence = false;
-  for (let i = startIdx + 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (line.trimStart().startsWith("```")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence && /^#{2,4}\s+/.test(line)) {
-      return lines.slice(startIdx, i).join("\n");
-    }
-  }
-  return lines.slice(startIdx).join("\n");
+function expectExactMetricToken(cell: string, token: string): void {
+  const re = new RegExp(`(^|[^\\d.])${escapeRegExp(token)}(?![\\d.])`);
+  expect(cell, `expected exact token '${token}' in cell '${cell}'`).toMatch(re);
 }
 
 function parseMarkdownTableRows(markdown: string): string[][] {
@@ -540,7 +485,7 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
       "'## Performance and scale benchmarks' must appear before '## TypeScript SDK, AI tools, and Mount Gateway'",
     ).toBeGreaterThan(perfIdx);
 
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
     const perfIntro = perfSection.slice(0, perfSection.indexOf("### "));
     for (const headlineFigure of [
       "180,728.3 ms -> 3,295.1 ms",
@@ -600,10 +545,12 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
       expect(nowRttSum).toBe(expectedNowRttSum);
     };
 
-    const ab25k = extractH3Subsection(
+    const ab25k = extractHeadingSection(
       perfSection,
+      3,
       "25,000-file workspace (same-window alternating A/B, 2 rounds)",
     );
+    expect(ab25k).toContain("7317cd4");
     expect(ab25k).toContain("7,587 files/s");
     expect(Math.round((25000 * 1000) / 3295.1)).toBe(7587);
     const ab25kRows = parseMarkdownTableRows(ab25k);
@@ -620,10 +567,12 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     expect(ab25kRows.slice(1)).toEqual(EXPECTED_25K_AB_ROWS);
     assertAbArithmetic(ab25kRows.slice(1), 240);
 
-    const ab5k = extractH3Subsection(
+    const ab5k = extractHeadingSection(
       perfSection,
+      3,
       "5,000-file workspace (same-window alternating A/B, 2 rounds)",
     );
+    expect(ab5k).toContain("7317cd4");
     expect(ab5k).toContain("4,963 files/s");
     expect(Math.round((5000 * 1000) / 1007.5)).toBe(4963);
     const ab5kRows = parseMarkdownTableRows(ab5k);
@@ -643,11 +592,11 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
 
   it("BFS-14 AC1.2: 1,000 -> 5,000 -> 25,000 multi-scale latency and SQL round-trip table (W1..B3)", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
 
     expect(perfSection).toContain("docs/sdk.md#batch-reads-and-writes-readfiles-and-writefiles");
 
-    const scaleSub = extractH3Subsection(perfSection, "Scaling from 1,000 to 25,000 files");
+    const scaleSub = extractHeadingSection(perfSection, 3, "Scaling from 1,000 to 25,000 files");
     expect(scaleSub).toContain("250.8 ms");
     expect(scaleSub).toContain("3,987 files/s");
     expect(Math.round((1000 * 1000) / 250.8)).toBe(3987);
@@ -696,7 +645,7 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
 
   it("BFS-14 AC1.3: testbed methodology and reproducible benchmark commands", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
 
     expect(perfSection).toContain("pgvector/pgvector:pg17");
     expect(perfSection).toContain("--release");
@@ -704,7 +653,7 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
     expect(perfSection).toContain("Sync");
     expect(perfSection).toContain("SHA-256");
 
-    const reproSub = extractH3Subsection(perfSection, "Reproduce these numbers locally");
+    const reproSub = extractHeadingSection(perfSection, 3, "Reproduce these numbers locally");
     expect(reproSub).toMatch(/^pnpm bench$/m);
     expect(reproSub).toMatch(/^pnpm bench:scale$/m);
     expect(reproSub).toMatch(/^pnpm bench:ab$/m);
@@ -742,7 +691,7 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
 
   it("BFS-14 AC1.4: prose hygiene and relative markdown link integrity across README.md and docs/", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
     expect(readme, "README.md must contain zero em dashes").not.toContain("\u2014");
     expect(readme, "never call workspace_id a sandbox tenant").not.toMatch(/sandbox_id/i);
     expect(perfSection).not.toMatch(/sandbox[ -](workspace|tenant)/i);
@@ -782,11 +731,12 @@ describe("BFS-14 R1: README.md performance and scale benchmarks", () => {
 describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sandbox", () => {
   const readmePath = resolve(REPO_ROOT, "README.md");
 
-  it("BFS-14 AC2.1: host SDK cold attach, single-file, and 100-file R/W", () => {
+  it("BFS-14 AC2.1: host SDK attach, single-file, and 100-file R/W", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
-    const cloudSub = extractH3Subsection(
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
+    const cloudSub = extractHeadingSection(
       perfSection,
+      3,
       "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
     );
     expect(
@@ -794,7 +744,14 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "missing '### Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox'",
     ).toBeGreaterThan(0);
 
-    const hostSub = extractH4Subsection(cloudSub, "1. Host orchestrator / AI turn read and write");
+    const hostSub = extractHeadingSection(
+      cloudSub,
+      4,
+      "1. Host orchestrator / AI turn read and write",
+    );
+    expect(hostSub).toContain("loopback TCP");
+    expect(hostSub).toContain("WAN");
+
     const hostRows = parseMarkdownTableRows(hostSub);
     expect(hostRows[0]).toEqual([
       "Operation",
@@ -806,7 +763,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
 
     const expectedHostMetrics = [
       {
-        op: "Cold open / workspace attach",
+        op: "Workspace attach + `beginTurn`",
         brainfsMs: 4.64,
         vercelMs: 361.06,
         modalMs: 647.88,
@@ -864,109 +821,141 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     ];
 
     expect(hostRows.slice(1)).toHaveLength(expectedHostMetrics.length);
+    expect(hostRows[1]?.[1]).toContain("warm pool");
     for (const [i, exp] of expectedHostMetrics.entries()) {
       const row = hostRows[i + 1] ?? [];
       expect(row[0]).toBe(exp.op);
-      expect(row[1]).toContain(`${exp.brainfsMs.toFixed(2)} ms`);
-      expect(row[2]).toContain(
+      expectExactMetricToken(row[1] ?? "", `${exp.brainfsMs.toFixed(2)} ms`);
+      expectExactMetricToken(
+        row[2] ?? "",
         exp.vercelMs >= 1000
           ? `${exp.vercelMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
           : `${exp.vercelMs.toFixed(2)} ms`,
       );
-      expect(row[3]).toContain(
+      expectExactMetricToken(
+        row[3] ?? "",
         exp.modalMs >= 1000
           ? `${exp.modalMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
           : `${exp.modalMs.toFixed(2)} ms`,
       );
       expect(`${(exp.vercelMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsVercel);
       expect(`${(exp.modalMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsModal);
-      expect(row[4]).toContain(exp.vsVercel);
-      expect(row[4]).toContain(exp.vsModal);
+      expectExactMetricToken(row[4] ?? "", exp.vsVercel);
+      expectExactMetricToken(row[4] ?? "", exp.vsModal);
     }
   });
 
   it("BFS-14 AC2.2: in-sandbox Vercel FUSE3 and Modal sync --watch vs native", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
-    const cloudSub = extractH3Subsection(
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
+    const cloudSub = extractHeadingSection(
       perfSection,
+      3,
       "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
     );
 
-    const vercelSub = extractH4Subsection(
+    const vercelSub = extractHeadingSection(
       cloudSub,
+      4,
       "2. Inside live Vercel Sandbox (Firecracker microVM)",
     );
-    expect(vercelSub.length).toBeGreaterThan(0);
-    for (const token of [
-      "0.02 ms",
-      "0.25 ms",
-      "1.03 ms",
-      "0.33 ms",
-      "22.00 ms",
-      "0.12 ms",
-      "0.27 ms",
-      "11.87 ms",
-      "FOPEN_KEEP_CACHE",
-      "158.99 ms",
-      "0.21 ms",
-      "0.41 ms",
-      "20.07 ms",
-      "160.04 ms",
-      "187.94 ms",
-      "239.82 ms",
-      "2,273.25 ms",
-      "2,820.86 ms",
-      "561.06 ms",
-      "319.99 ms",
-    ]) {
-      expect(vercelSub, `missing Vercel benchmark figure '${token}'`).toContain(token);
+    expect(vercelSub).toContain("319.99 ms");
+    expect(vercelSub).toContain("write-back cache");
+    const vercelRows = parseMarkdownTableRows(vercelSub);
+    expect(vercelRows[0]).toEqual([
+      "In-VM Operation (`node:fs`)",
+      "Native Vercel `/tmp` ext4",
+      "`brainfs` FUSE3 (`75.81 ms` WAN tunnel)",
+      "`brainfs` Co-located Gateway (`< 0.2 ms` macOS `NFSv3`)",
+    ]);
+    const expectedVercelRows: ReadonlyArray<readonly [string, string, string, string]> = [
+      ["Warm read 1 file (`4 KiB`)", "0.02 ms", "0.12 ms", "0.65 ms"],
+      ["Warm read 1 file (`256 KiB`)", "0.25 ms", "0.27 ms", "cached locally"],
+      ["Warm read 100 files (`100 x 4 KiB`)", "1.03 ms", "11.87 ms", "88.11 ms"],
+      ["Cold first-open read (`4 KiB`)", "requires pre-upload", "158.99 ms", "45.64 ms"],
+      ["Local write 1 file (`4 KiB`)", "0.25 ms", "0.21 ms", "local write-back cache"],
+      ["Local write 1 file (`256 KiB`)", "0.33 ms", "0.41 ms", "local write-back cache"],
+      ["Local write 100 files (`100 x 4 KiB`)", "22.00 ms", "20.07 ms", "local write-back cache"],
+      ["Durable commit 1 file (`4 KiB`)", "2,273.25 ms", "160.04 ms", "22.42 ms"],
+      ["Durable commit 1 file (`256 KiB`)", "2,273.25 ms", "187.94 ms", "29.57 ms"],
+      ["Durable commit 100 files (`100 x 4 KiB`)", "2,273.25 ms", "239.82 ms", "336.11 ms"],
+      ["Sandbox A -> Sandbox B handoff", "2,820.86 ms", "561.06 ms", "22.42 ms"],
+    ];
+    expect(vercelRows.slice(1)).toHaveLength(expectedVercelRows.length);
+    for (const [i, [op, ext4Cell, fuseCell, colocCell]] of expectedVercelRows.entries()) {
+      const row = vercelRows[i + 1] ?? [];
+      expect(row).toHaveLength(4);
+      expect(row[0]).toBe(op);
+      expect(row[1]).toContain(ext4Cell);
+      expect(row[2]).toContain(fuseCell);
+      expect(row[3]).toContain(colocCell);
     }
 
-    const modalSub = extractH4Subsection(
+    const modalSub = extractHeadingSection(
       cloudSub,
+      4,
       "3. Inside live Modal Sandbox (gVisor + Modal Volume)",
     );
-    expect(modalSub.length).toBeGreaterThan(0);
-    for (const token of [
-      "sync --watch",
-      "1,333.98 ms",
-      "0.02 ms",
-      "0.03 ms",
-      "1.93 ms",
-      "0.09 ms",
-      "3.13 ms",
-      "0.11 ms",
-      "0.13 ms",
-      "11.57 ms",
-      "25.84 ms",
-      "1.80 ms",
-      "0.15 ms",
-      "4.39 ms",
-      "6.4x",
-      "5.9x",
-      "> 6,000 ms",
-      "allowBackgroundCommits",
-      "179.84 ms",
-      "216.50 ms",
-      "262.31 ms",
-      "CLONE_NEWUSER",
-    ]) {
-      expect(modalSub, `missing Modal benchmark figure '${token}'`).toContain(token);
-    }
-    expect(`${(11.57 / 1.8).toFixed(1)}x`).toBe("6.4x");
-    expect(`${(25.84 / 4.39).toFixed(1)}x`).toBe("5.9x");
+    expect(modalSub).toContain("sync --watch");
+    expect(modalSub).toContain("CLONE_NEWUSER");
     expect(modalSub).not.toMatch(/--auto[^\n]*kernel FUSE3/i);
+    expect(modalSub).not.toContain("16.5x");
+    expect(modalSub).not.toContain("5.9x");
+
+    const modalRows = parseMarkdownTableRows(modalSub);
+    expect(modalRows[0]).toEqual([
+      "In-Sandbox Operation (`python3`)",
+      "Modal `/tmp` OverlayFS (ephemeral)",
+      "Modal `Volume` (`/mnt/vol`, persistent)",
+      "`brainfs mount --auto` (`sync --watch`)",
+    ]);
+    const expectedModalRows: ReadonlyArray<readonly [string, string, string, string]> = [
+      ["Initial attach / hydration", "0 ms", "647.88 ms", "1,333.98 ms"],
+      ["Warm read 1 file (`4 KiB`)", "0.02 ms", "0.11 ms", "0.03 ms"],
+      ["Warm read 1 file (`256 KiB`)", "0.03 ms", "0.13 ms", "0.02 ms"],
+      ["Warm read 100 files (`100 x 4 KiB`)", "1.93 ms", "11.57 ms", "1.80 ms"],
+      ["Local write 1 file (`4 KiB`)", "0.02 ms", "0.33 ms", "0.02 ms"],
+      ["Local write 1 file (`256 KiB`)", "0.09 ms", "0.55 ms", "0.15 ms"],
+      ["Local write 100 files (`100 x 4 KiB`)", "3.13 ms", "25.84 ms", "4.39 ms"],
+      ["Durable commit 1 file (`4 KiB`)", "lost when sandbox exits", "> 6,000 ms", "179.84 ms"],
+      ["Durable commit 1 file (`256 KiB`)", "lost when sandbox exits", "> 6,000 ms", "216.50 ms"],
+      [
+        "Durable commit 100 files (`100 x 4 KiB`)",
+        "lost when sandbox exits",
+        "> 6,000 ms",
+        "262.31 ms",
+      ],
+    ];
+    expect(modalRows.slice(1)).toHaveLength(expectedModalRows.length);
+    for (const [i, [op, overlayCell, volCell, autoCell]] of expectedModalRows.entries()) {
+      const row = modalRows[i + 1] ?? [];
+      expect(row).toHaveLength(4);
+      expect(row[0]).toBe(op);
+      expect(row[1]).toContain(overlayCell);
+      expect(row[2]).toContain(volCell);
+      expect(row[3]).toContain(autoCell);
+    }
+    expect(`${(0.11 / 0.03).toFixed(1)}x`).toBe("3.7x");
+    expect(`${(0.13 / 0.02).toFixed(1)}x`).toBe("6.5x");
+    expect(`${(11.57 / 1.8).toFixed(1)}x`).toBe("6.4x");
+    expect(modalRows[2]?.[3]).toContain("3.7x");
+    expect(modalRows[3]?.[3]).toContain("6.5x");
+    expect(modalRows[4]?.[3]).toContain("6.4x");
+    expect(modalRows[5]?.[3]).toContain("staged write");
+    expect(modalRows[6]?.[3]).toContain("staged write");
+    expect(modalRows[7]?.[3]).toContain("staged write");
+    expect(modalRows[8]?.[2]).toContain("allowBackgroundCommits");
   });
 
   it("BFS-14 AC2.3: testbed RTT disclosures, trade-offs, and script wiring", () => {
     const readme = readFileSync(readmePath, "utf8");
-    const perfSection = extractH2Section(readme, "Performance and scale benchmarks");
-    const cloudSub = extractH3Subsection(
+    const perfSection = extractHeadingSection(readme, 2, "Performance and scale benchmarks");
+    const cloudSub = extractHeadingSection(
       perfSection,
+      3,
       "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
     );
-    const reproSub = extractH3Subsection(perfSection, "Reproduce these numbers locally");
+    const reproSub = extractHeadingSection(perfSection, 3, "Reproduce these numbers locally");
 
     for (const disclosure of [
       "@vercel/sandbox@1.10.2",
@@ -981,12 +970,23 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "336.11 ms",
       ".brainfsignore",
       "node_modules",
-      "target",
-      ".git",
       ".next",
+      "target",
+      ".git/objects/pack/tmp_*",
     ]) {
       expect(cloudSub, `missing cloud disclosure '${disclosure}'`).toContain(disclosure);
     }
+
+    const cacheRs = readFileSync(resolve(REPO_ROOT, "crates/brainfs-mount/src/cache.rs"), "utf8");
+    for (const builtIn of ["node_modules", ".next", "target", ".git/objects/pack/tmp_*"]) {
+      expect(cacheRs).toContain(`"${builtIn}"`);
+    }
+    expect(cacheRs).not.toContain('".git",');
+    expect(cloudSub).not.toMatch(/ignore defaults[^.\n]*`\.git`/i);
+
+    const cliDoc = readFileSync(resolve(REPO_ROOT, "docs/cli.md"), "utf8");
+    expect(cliDoc).toContain("`.next`");
+    expect(cliDoc).not.toMatch(/defaults always ignore `\.git`/i);
 
     expect(reproSub).toContain("pnpm bench:sandboxes");
     expect(reproSub).toContain("--dry-run");
