@@ -7,8 +7,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use brainfs_core::claims::{PathClaim, normalize_claim_pattern};
 use brainfs_core::history::{CommitChange, CommitEvent, CommitSummary, FileRevision};
 use brainfs_core::pins::{
-    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_count, parse_pin_result,
-    parse_pinned_list, validate_batch, validate_digest, validate_list_args, validate_scope,
+    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_before, envelope_count,
+    parse_pin_result, parse_pinned_list, validate_batch, validate_digest, validate_list_args,
+    validate_scope,
 };
 use brainfs_core::projection::{
     ExecutableToolProjection, InMemoryMapProjection, ProjectionEntry, ProjectionInvokeOutcome,
@@ -18,10 +19,9 @@ use brainfs_core::search::{
     ChunkInput, SearchHit, format_pgvector_literal, normalize_embedding_1536, rrf_fuse,
 };
 use brainfs_core::store::{
-    BlobInfo, BrainFsStore, CORE_MIGRATION_SQL, CommitTurnInput, CommitTurnOutcome, FileEntry,
-    GatewaySessionRecord, GcResult, LocalDirObjectStore, MemoryObjectStore, ObjectStoreBackend,
-    PERF_MIGRATION_SQL, PINS_MIGRATION_SQL, PINS_MIGRATION_VERSION, PostgresStore,
-    SEARCH_MIGRATION_SQL, WorkspaceStat, parse_commit_rpc_result, read_pinned_bytes,
+    BlobInfo, BrainFsStore, CommitTurnInput, CommitTurnOutcome, FileEntry, GatewaySessionRecord,
+    GcResult, LocalDirObjectStore, MIGRATIONS, MemoryObjectStore, Migration, ObjectStoreBackend,
+    PostgresStore, WorkspaceStat, migration_steps, parse_commit_rpc_result, read_pinned_bytes,
 };
 use brainfs_core::turn::{BrainFsTurn, WriteFileOptions};
 use brainfs_core::vfs::{WriteRules, sha256_hex};
@@ -347,17 +347,6 @@ impl JsDbAdapterStore {
     }
 }
 
-/// The migrations of this package in apply order, with their version names.
-fn adapter_migration_steps(with_search: bool) -> Vec<(&'static str, &'static str)> {
-    let mut steps = vec![("20261206060000_brainfs_core", CORE_MIGRATION_SQL)];
-    if with_search {
-        steps.push(("20261206060001_brainfs_search", SEARCH_MIGRATION_SQL));
-    }
-    steps.push(("20261206221023_perf_bulk_ops", PERF_MIGRATION_SQL));
-    steps.push((PINS_MIGRATION_VERSION, PINS_MIGRATION_SQL));
-    steps
-}
-
 fn row_str(row: &Value, col: &str) -> String {
     row.get(col)
         .and_then(|v| match v {
@@ -491,22 +480,26 @@ impl BrainFsStore for JsDbAdapterStore {
         if applied.is_empty() {
             // A 0.1.0 dbAdapter database ran its migrations with no version table: record the
             // ones whose objects exist, so their SQL is not sent again.
+            // The versions and probes are compile-time constants of MIGRATIONS, never input.
+            let present = MIGRATIONS
+                .iter()
+                .map(|m| format!("('{}', {})", m.version, m.present_probe))
+                .collect::<Vec<_>>()
+                .join(", ");
             self.execute(
-                "INSERT INTO fs_schema_migrations (version)
-                 SELECT v FROM (VALUES
-                   ('20261206060000_brainfs_core', to_regclass('fs_blobs') IS NOT NULL),
-                   ('20261206060001_brainfs_search', to_regclass('fs_chunks') IS NOT NULL),
-                   ('20261206221023_perf_bulk_ops', to_regprocedure('app_ancestor_prefixes(text[])') IS NOT NULL)
-                 ) AS present(v, ok)
-                 WHERE ok
-                 ON CONFLICT (version) DO NOTHING
-                 RETURNING version",
+                &format!(
+                    "INSERT INTO fs_schema_migrations (version)
+                     SELECT v FROM (VALUES {present}) AS present(v, ok)
+                     WHERE ok
+                     ON CONFLICT (version) DO NOTHING
+                     RETURNING version"
+                ),
                 Vec::new(),
             )
             .await?;
             applied = read_applied().await?;
         }
-        for (version, sql) in adapter_migration_steps(with_search) {
+        for &Migration { version, sql, .. } in migration_steps(with_search) {
             if applied.contains(version) {
                 continue;
             }
@@ -950,12 +943,19 @@ impl BrainFsStore for JsDbAdapterStore {
 
     async fn unpin_scope(&self, scope_id: &str) -> std::result::Result<u64, BrainFsError> {
         validate_scope(scope_id)?;
+        // The first call fixes the cutoff; later calls pass it back, so the loop removes only
+        // the pins the scope held when it started and ends (R5).
         let mut total = 0u64;
+        let mut before: Option<String> = None;
         loop {
             let res = self
                 .pin_rpc(
-                    "SELECT app_unpin_scope($1, $2::int4) AS res",
-                    vec![json!(scope_id), json!(UNPIN_SCOPE_BATCH.to_string())],
+                    "SELECT app_unpin_scope($1, $2::int4, $3::text) AS res",
+                    vec![
+                        json!(scope_id),
+                        json!(UNPIN_SCOPE_BATCH.to_string()),
+                        json!(before),
+                    ],
                 )
                 .await?;
             let removed = envelope_count(&res, "unpinned")?;
@@ -963,6 +963,7 @@ impl BrainFsStore for JsDbAdapterStore {
                 return Ok(total);
             }
             total += removed;
+            before = Some(envelope_before(&res)?);
         }
     }
 

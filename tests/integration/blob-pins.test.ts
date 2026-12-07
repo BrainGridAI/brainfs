@@ -657,7 +657,11 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         const ctx: Ac5Ctx = { p1, p2, z1, z2, claimed, staged };
         const scope = `braingit:kernos-repo-${id}`;
         await r.expect(kernos.pinBlobs(r.scope ?? scope, r.digests(ctx)), ctx);
-        expect(await scopePins(scope)).toEqual(r.pinsAfter(ctx));
+        expect(await scopePins(r.scope ?? scope)).toEqual(r.pinsAfter(ctx));
+        const written = await q("SELECT 1 FROM fs_blob_pins WHERE sha256 = ANY($1)", [
+          [p1, p2, z1, z2, claimed],
+        ]);
+        expect(written).toHaveLength(r.pinsAfter(ctx).filter((s) => s === p1 || s === p2).length);
       });
     }
   });
@@ -911,6 +915,39 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         }
       });
     }
+
+    it("listPinnedBlobs accepts the largest page, limit 10000", async () => {
+      const id = uid();
+      const kernos = await openFs("databaseUrl", `kernos-${id}`);
+      const scope = `braingit:a-${id}`;
+      const d = await commitBlob(kernos, "src/d.bin", randomBytes(64));
+      await kernos.pinBlobs(scope, [d]);
+      const pins = await kernos.listPinnedBlobs(scope, { limit: 10_000 });
+      expect(pins.map((p) => p.sha256)).toEqual([d]);
+    });
+  });
+
+  describe("R5 unpinScope removes the pins the scope held when the call started", () => {
+    for (const kind of ["databaseUrl", "dbAdapter"] as const) {
+      it(`${kind} unpinScope keeps a pin created after the call started`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const scope = `braingit:a-${id}`;
+        const staged = await seedStagedInline(kernos.workspaceId, 10_002);
+        await kernos.pinBlobs(scope, staged.slice(0, 10_000));
+        await kernos.pinBlobs(scope, staged.slice(10_000));
+        // A pin whose created_at lies after the call's start stands for one added while the
+        // batches run: the call must leave it, and must still end.
+        const late = staged[10_001] as string;
+        await q(
+          "UPDATE fs_blob_pins SET created_at = now() + interval '1 hour' WHERE scope_id = $1 AND sha256 = $2",
+          [scope, late],
+        );
+        expect(await kernos.unpinScope(scope)).toEqual({ unpinned: 10_001 });
+        expect(await scopePins(scope)).toEqual([late]);
+        await expectRefFormula(late, 1);
+      });
+    }
   });
 
   describe("R7 A pin and a GC run never lose bytes between them", () => {
@@ -956,9 +993,10 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
           );
         }
         expect(outcomes).toHaveLength(200);
-        process.stderr.write(
-          `AC10.${row} outcomes: pinned ${outcomes.filter((o) => o === "pinned").length}, refused ${outcomes.filter((o) => o === "blob_not_found").length}\n`,
-        );
+        // The race must happen: some pins win and some lose to a GC claim. Observed runs gave
+        // 2 to 28 refusals of 200; 0 refusals means the GC claim never raced a pin.
+        expect(outcomes.filter((o) => o === "pinned").length).toBeGreaterThan(0);
+        expect(outcomes.filter((o) => o === "blob_not_found").length).toBeGreaterThan(0);
         for (const o of outcomes) {
           expect(["pinned", "blob_not_found"]).toContain(o);
         }
@@ -1034,6 +1072,41 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         }),
       );
       expect(res.status).toBe(404);
+    });
+
+    it('a rival token with readRoots ["/src"] gets 404 for a digest another workspace pins', async () => {
+      const id = uid();
+      const kernos = await openFs("databaseUrl", `kernos-${id}`);
+      const rival = await openFs("databaseUrl", `rival-${id}`);
+      const x = await commitBlob(kernos, "src/a.bin", randomBytes(1024));
+      await kernos.pinBlobs(`braingit:kernos-repo-${id}`, [x]);
+      const gw = gatewayFor(kernos, [rival]);
+      const token = await tokenFor(gw, rival.workspaceId, ["/src"]);
+      const res = await gw(
+        new Request(`http://gw.local/v1/blobs/${x}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(res.status).toBe(404);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("not_found");
+    });
+
+    it('a token with readRoots ["/src"] keeps 403 for its own staged blob that no file names', async () => {
+      const id = uid();
+      const kernos = await openFs("databaseUrl", `kernos-${id}`);
+      const gw = gatewayFor(kernos);
+      const writer = await tokenFor(gw, kernos.workspaceId);
+      const y = await putBlob(gw, writer, randomBytes(1024));
+      const reader = await tokenFor(gw, kernos.workspaceId, ["/src"]);
+      const res = await gw(
+        new Request(`http://gw.local/v1/blobs/${y}`, {
+          headers: { Authorization: `Bearer ${reader}` },
+        }),
+      );
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+        "outside_read_roots",
+      );
     });
   });
 
@@ -1501,12 +1574,17 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
             );
           }
         };
+        // Every worker also pins and unpins in one shared scope, so the scope advisory lock is
+        // contended across workers, not only the fs_blobs rows.
+        const sharedScope = `braingit:ac11-${id}-shared`;
         const worker = async (w: number): Promise<void> => {
           const scope = `braingit:ac11-${id}-w${w}`;
           for (let r = 0; r < 25; r += 1) {
             const file = blobs[(w * 7 + r) % 50] as Buffer;
             await Promise.all([
               run(kernos.pinBlobs(scope, reversed)),
+              run(rival.pinBlobs(sharedScope, reversed.slice(w, w + 20))),
+              run(kernos.unpinBlobs(sharedScope, reversed.slice(30 - w, 40 - w))),
               run(commitFiles(kernos, { [`w${w}/r${r}.bin`]: file })),
               run(rival.gcBlobs({ retainCommits: 0 })),
             ]);

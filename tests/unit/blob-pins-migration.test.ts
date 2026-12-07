@@ -45,6 +45,31 @@ describe("BFS-15 blob pins migration and review bar", () => {
     expect(normalize(recreated)).toBe(normalize(original));
   });
 
+  it("states the scope and batch rules once in SQL, with the limits of pins.rs", () => {
+    const pinsFile = readdirSync(MIGRATIONS).find((f) => /^\d{14}_blob_pins\.sql$/.test(f));
+    const sql = readFileSync(resolve(MIGRATIONS, pinsFile as string), "utf8");
+    const rust = readFileSync(resolve(REPO_ROOT, "crates/brainfs-core/src/pins.rs"), "utf8");
+    const rustConst = (name: string): number => {
+      const m = new RegExp(`pub const ${name}: \\w+ = ([\\d_]+);`).exec(rust);
+      expect(m, `${name} in pins.rs`).not.toBeNull();
+      return Number((m?.[1] ?? "").replaceAll("_", ""));
+    };
+
+    // The white-space rule: once in the table CHECK, once in app_pin_scope_error.
+    expect(sql.split("'^[[:space:]]*$'").length - 1).toBe(2);
+    // The digest rule of a batch: once, in app_pin_batch_error.
+    expect(
+      sql.split("unnest(p_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$'").length - 1,
+    ).toBe(1);
+    const scopeHelper = /FUNCTION app_pin_scope_error[\s\S]*?\$\$;/.exec(sql)?.[0] ?? "";
+    expect(scopeHelper).toContain(`char_length(p_scope_id) > ${rustConst("MAX_SCOPE_CHARS")}`);
+    expect(sql).toContain(`char_length(scope_id) <= ${rustConst("MAX_SCOPE_CHARS")}`);
+    const batchHelper = /FUNCTION app_pin_batch_error[\s\S]*?\$\$;/.exec(sql)?.[0] ?? "";
+    expect(batchHelper).toContain(`cardinality(p_shas) > ${rustConst("MAX_PIN_BATCH")}`);
+    expect(sql).toContain(`p_limit > ${rustConst("MAX_PIN_LIST_LIMIT")}`);
+    expect(sql).toContain(`p_batch > ${rustConst("UNPIN_SCOPE_BATCH")}`);
+  });
+
   it("BFS-15 AC19: The package and crates keep the bar", () => {
     const pkg = JSON.parse(
       readFileSync(resolve(REPO_ROOT, "packages/brainfs/package.json"), "utf8"),

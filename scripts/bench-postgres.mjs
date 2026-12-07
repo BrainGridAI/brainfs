@@ -45,6 +45,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
+/** Largest W1 (100-file commit) median of this tree, as a share of the A/B baseline median. */
+const W1_MAX_RATIO = 1.05;
 
 function parseArgs(argv) {
   const opts = {
@@ -747,6 +749,19 @@ async function runAlternatingAb(opts) {
     if (opts.mdOut) {
       mkdirSync(path.dirname(opts.mdOut), { recursive: true });
       writeFileSync(opts.mdOut, summaryMd, "utf8");
+    }
+
+    // BFS-15 AC20: the median 100-file commit (W1) of this tree is at most 105% of the
+    // baseline median. A slower tree fails the run.
+    const w1Base = baseMap.get("W1");
+    const w1Opt = optAgg.find((r) => r.id === "W1");
+    if (w1Base && w1Opt) {
+      const ratio = w1Opt.p50Ms / w1Base.p50Ms;
+      const verdict = ratio <= W1_MAX_RATIO ? "PASS" : "FAIL";
+      process.stdout.write(
+        `W1 commit median: ${w1Base.p50Ms.toFixed(2)} ms baseline -> ${w1Opt.p50Ms.toFixed(2)} ms (${(ratio * 100).toFixed(1)}% of baseline, limit ${(W1_MAX_RATIO * 100).toFixed(0)}%): ${verdict}\n`,
+      );
+      if (verdict === "FAIL") process.exitCode = 1;
     }
   } finally {
     if (cleanupEphemeral) {

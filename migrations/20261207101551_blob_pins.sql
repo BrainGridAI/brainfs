@@ -56,6 +56,37 @@ BEGIN
 END;
 $$;
 
+-- The one SQL statement of K5 (scope id) and of the batch rules (K2 digests, at most 10000
+-- digests counted before duplicates are removed). Each returns NULL when the input is valid,
+-- else the invalid_argument envelope. crates/brainfs-core/src/pins.rs holds the same limits;
+-- tests/unit/blob-pins-migration.test.ts checks that the two agree.
+CREATE OR REPLACE FUNCTION app_pin_scope_error(p_scope_id text)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT CASE
+    WHEN p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512
+    THEN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space')
+  END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_pin_batch_error(p_shas text[])
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT CASE
+    WHEN cardinality(p_shas) > 10000
+    THEN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', format('a batch holds at most 10000 digests, got %s', cardinality(p_shas)))
+    WHEN EXISTS (SELECT 1 FROM unnest(p_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$')
+    THEN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', 'every sha256 must be 64 lowercase hexadecimal characters')
+  END;
+$$;
+
 -- Pin p_shas under p_scope_id for the workspace p_workspace_id. All or nothing: every digest
 -- must name a blob with no GC claim that the workspace may read (a file, a change or an
 -- unexpired staging authorization of the workspace) or that the scope already pins.
@@ -66,21 +97,14 @@ VOLATILE
 AS $$
 DECLARE
   v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
   v_sorted text[];
   v_missing text[];
   v_pinned bigint;
 BEGIN
-  IF p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space');
-  END IF;
-  IF cardinality(v_shas) > 10000 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', format('a batch holds at most 10000 digests, got %s', cardinality(v_shas)));
-  END IF;
-  IF EXISTS (SELECT 1 FROM unnest(v_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$') THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'every sha256 must be 64 lowercase hexadecimal characters');
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
   END IF;
   SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
   FROM unnest(v_shas) AS s;
@@ -142,20 +166,13 @@ VOLATILE
 AS $$
 DECLARE
   v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
   v_sorted text[];
   v_removed text[];
 BEGIN
-  IF p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space');
-  END IF;
-  IF cardinality(v_shas) > 10000 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', format('a batch holds at most 10000 digests, got %s', cardinality(v_shas)));
-  END IF;
-  IF EXISTS (SELECT 1 FROM unnest(v_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$') THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'every sha256 must be 64 lowercase hexadecimal characters');
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
   END IF;
   SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
   FROM unnest(v_shas) AS s;
@@ -178,9 +195,13 @@ BEGIN
 END;
 $$;
 
--- Remove up to p_batch pins of p_scope_id (the lowest digests). The store calls it until it
--- removes 0, one transaction per batch.
-CREATE OR REPLACE FUNCTION app_unpin_scope(p_scope_id text, p_batch integer)
+-- Remove up to p_batch pins of p_scope_id (the lowest digests) created at or before p_before.
+-- The first call passes NULL and gets back `before` (its own transaction time); the store passes
+-- that value on every later call until a call removes 0, one transaction per batch. So the
+-- calls remove the pins the scope held when the first call started, and a pin added during the
+-- loop stays and cannot keep the loop running (R5).
+DROP FUNCTION IF EXISTS app_unpin_scope(text, integer);
+CREATE OR REPLACE FUNCTION app_unpin_scope(p_scope_id text, p_batch integer, p_before text)
 RETURNS jsonb
 LANGUAGE plpgsql
 VOLATILE
@@ -188,40 +209,43 @@ AS $$
 DECLARE
   v_sorted text[];
   v_removed text[];
+  v_before timestamptz;
 BEGIN
-  IF p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space');
+  IF app_pin_scope_error(p_scope_id) IS NOT NULL THEN
+    RETURN app_pin_scope_error(p_scope_id);
   END IF;
   IF p_batch IS NULL OR p_batch < 1 OR p_batch > 10000 THEN
     RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
       'message', 'p_batch must be from 1 to 10000');
   END IF;
+  v_before := COALESCE(p_before::timestamptz, now());
 
   PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
 
   SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_sorted
   FROM (
     SELECT p.sha256 FROM fs_blob_pins p
-    WHERE p.scope_id = p_scope_id
+    WHERE p.scope_id = p_scope_id AND p.created_at <= v_before
     ORDER BY p.sha256
     LIMIT p_batch
   ) AS page;
   IF cardinality(v_sorted) = 0 THEN
-    RETURN jsonb_build_object('ok', true, 'unpinned', 0);
+    RETURN jsonb_build_object('ok', true, 'unpinned', 0,
+      'before', to_char(v_before AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
   END IF;
 
   PERFORM 1 FROM fs_blobs WHERE sha256 = ANY(v_sorted) ORDER BY sha256 FOR NO KEY UPDATE;
 
   WITH del AS (
     DELETE FROM fs_blob_pins
-    WHERE scope_id = p_scope_id AND sha256 = ANY(v_sorted)
+    WHERE scope_id = p_scope_id AND sha256 = ANY(v_sorted) AND created_at <= v_before
     RETURNING sha256
   )
   SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_removed FROM del;
 
   PERFORM app_reconcile_blob_refs(v_removed);
-  RETURN jsonb_build_object('ok', true, 'unpinned', cardinality(v_removed));
+  RETURN jsonb_build_object('ok', true, 'unpinned', cardinality(v_removed),
+    'before', to_char(v_before AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
 END;
 $$;
 
@@ -232,9 +256,8 @@ LANGUAGE plpgsql
 VOLATILE
 AS $$
 BEGIN
-  IF p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space');
+  IF app_pin_scope_error(p_scope_id) IS NOT NULL THEN
+    RETURN app_pin_scope_error(p_scope_id);
   END IF;
   IF p_limit IS NULL OR p_limit < 1 OR p_limit > 10000 THEN
     RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
@@ -273,20 +296,13 @@ VOLATILE
 AS $$
 DECLARE
   v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
   v_sorted text[];
   v_missing text[];
 BEGIN
-  IF p_scope_id IS NULL OR p_scope_id ~ '^[[:space:]]*$' OR char_length(p_scope_id) > 512 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'scope_id must hold 1 to 512 characters and at least one that is not white space');
-  END IF;
-  IF cardinality(v_shas) > 10000 THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', format('a batch holds at most 10000 digests, got %s', cardinality(v_shas)));
-  END IF;
-  IF EXISTS (SELECT 1 FROM unnest(v_shas) AS s WHERE s IS NULL OR s !~ '^[0-9a-f]{64}$') THEN
-    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
-      'message', 'every sha256 must be 64 lowercase hexadecimal characters');
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
   END IF;
   SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
   FROM unnest(v_shas) AS s;

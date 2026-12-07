@@ -82,7 +82,7 @@ pub enum BrainFsError {
     #[error("storage_error: {0}")]
     Storage(String),
 
-    #[error("blob_not_found: {}", .sha256s.join(", "))]
+    #[error("blob_not_found: {}", pins::summarize_digests(.sha256s))]
     BlobNotFound { sha256s: Vec<String> },
 }
 

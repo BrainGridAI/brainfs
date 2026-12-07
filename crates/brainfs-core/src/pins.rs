@@ -98,6 +98,24 @@ pub fn validate_list_args(after: Option<&str>, limit: Option<u32>) -> Result<u32
     Ok(limit)
 }
 
+/// Most digests a `blob_not_found` message names; the full list is in `sha256s`.
+pub const MAX_DIGESTS_IN_MESSAGE: usize = 10;
+
+/// The digests of a `blob_not_found` message: the first 10, then "and N more", so a refused
+/// batch of 10,000 does not put 650 KB into the message.
+pub fn summarize_digests(sha256s: &[String]) -> String {
+    let shown = sha256s
+        .iter()
+        .take(MAX_DIGESTS_IN_MESSAGE)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match sha256s.len().saturating_sub(MAX_DIGESTS_IN_MESSAGE) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// `blob_not_found` with the digests sorted ascending and deduplicated.
 pub fn blob_not_found(mut sha256s: Vec<String>) -> BrainFsError {
     sha256s.sort();
@@ -147,6 +165,15 @@ pub fn envelope_count(value: &Value, field: &str) -> Result<u64, BrainFsError> {
         .get(field)
         .and_then(Value::as_u64)
         .ok_or_else(|| BrainFsError::Storage(format!("pin call returned no '{field}' count")))
+}
+
+/// The `before` cutoff that `app_unpin_scope` returns, passed back on the next call.
+pub fn envelope_before(value: &Value) -> Result<String, BrainFsError> {
+    parse_envelope(value)?
+        .get("before")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| BrainFsError::Storage("unpin call returned no 'before' cutoff".to_string()))
 }
 
 pub fn parse_pin_result(value: &Value) -> Result<PinResult, BrainFsError> {
@@ -217,6 +244,27 @@ mod tests {
         assert!(validate_list_args(None, Some(10_001)).is_err());
         assert_eq!(validate_list_args(None, Some(10_000)).unwrap(), 10_000);
         assert!(validate_list_args(Some("zz"), None).is_err());
+    }
+
+    #[test]
+    fn blob_not_found_message_names_at_most_ten_digests() {
+        let shas: Vec<String> = (0..10_000).map(|i| format!("{i:064x}")).collect();
+        let err = blob_not_found(shas.clone());
+        let message = err.to_string();
+        assert!(
+            message.len() < 1_000,
+            "message holds {} bytes",
+            message.len()
+        );
+        assert!(message.ends_with("and 9990 more"));
+        match err {
+            BrainFsError::BlobNotFound { sha256s } => assert_eq!(sha256s.len(), 10_000),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            blob_not_found(vec!["b".repeat(64), "a".repeat(64)]).to_string(),
+            format!("blob_not_found: {}, {}", "a".repeat(64), "b".repeat(64))
+        );
     }
 
     #[test]

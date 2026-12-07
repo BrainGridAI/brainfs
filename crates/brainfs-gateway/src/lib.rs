@@ -942,15 +942,22 @@ async fn handle_get_blob(
             Ok(p) => p,
             Err(err) => return brainfs_error_response(err),
         };
-        // No path of this workspace names the digest: the blob does not exist for this
-        // workspace. Answer 404, as for an absent digest, so a digest that another workspace
-        // holds or pins is never revealed (BFS-15 R9).
+        // No path of this workspace names the digest. When the workspace cannot read the blob
+        // at all (absent, or held or pinned only by another workspace), answer 404 as for an
+        // absent digest, so nothing is revealed (BFS-15 R9). A blob the workspace holds only
+        // staged or in history keeps the 403 below.
         if paths.is_empty() {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                &format!("blob '{sha256}' not found"),
-            );
+            match svc.store.inspect_blob(&claims.workspace_id, &sha256).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        &format!("blob '{sha256}' not found"),
+                    );
+                }
+                Err(err) => return brainfs_error_response(err),
+            }
         }
         let allowed = paths
             .iter()

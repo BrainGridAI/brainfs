@@ -18,9 +18,9 @@ use crate::claims::{
 };
 use crate::history::{CommitChange, CommitEvent, CommitSummary, FileRevision};
 use crate::pins::{
-    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_count, parse_pin_result,
-    parse_pinned_list, validate_batch, validate_digest, validate_list_args, validate_scope,
-    verify_pinned_bytes,
+    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_before, envelope_count,
+    parse_pin_result, parse_pinned_list, validate_batch, validate_digest, validate_list_args,
+    validate_scope, verify_pinned_bytes,
 };
 use crate::search::{
     ChunkInput, SearchHit, cosine_similarity, format_pgvector_literal, normalize_embedding_1536,
@@ -29,15 +29,55 @@ use crate::search::{
 use crate::vfs::{MODE_FILE_DEFAULT, sha256_hex};
 use crate::{BrainFsError, K1_INLINE_BLOB_THRESHOLD};
 
-pub const CORE_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206060000_brainfs_core.sql");
-pub const SEARCH_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206060001_brainfs_search.sql");
-pub const PERF_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206221023_perf_bulk_ops.sql");
-pub const PINS_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261207101551_blob_pins.sql");
-pub const PINS_MIGRATION_VERSION: &str = "20261207101551_blob_pins";
+/// One schema migration of `migrations/`, in apply order.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    /// The file name without `.sql`, recorded in `fs_schema_migrations`.
+    pub version: &'static str,
+    pub sql: &'static str,
+    /// Applied only when the host asks for search (`withSearch`).
+    pub search_only: bool,
+    /// A SQL expression that is true when a database migrated before `fs_schema_migrations`
+    /// existed already holds this migration's objects.
+    pub present_probe: &'static str,
+}
+
+/// Names a migration once: the version is the file name, so the two cannot disagree.
+macro_rules! migration {
+    ($version:literal, search_only: $search:expr, present_probe: $probe:literal) => {
+        Migration {
+            version: $version,
+            sql: include_str!(concat!("../../../migrations/", $version, ".sql")),
+            search_only: $search,
+            present_probe: $probe,
+        }
+    };
+}
+
+/// Every migration in apply order: the one list both migrate paths read.
+pub const MIGRATIONS: &[Migration] = &[
+    migration!("20261206060000_brainfs_core", search_only: false,
+        present_probe: "to_regclass('fs_blobs') IS NOT NULL"),
+    migration!("20261206060001_brainfs_search", search_only: true,
+        present_probe: "to_regclass('fs_chunks') IS NOT NULL"),
+    migration!("20261206221023_perf_bulk_ops", search_only: false,
+        present_probe: "to_regprocedure('app_ancestor_prefixes(text[])') IS NOT NULL"),
+    migration!("20261207101551_blob_pins", search_only: false,
+        present_probe: "to_regclass('fs_blob_pins') IS NOT NULL"),
+];
+
+/// The migrations a host applies, in order.
+pub fn migration_steps(with_search: bool) -> impl Iterator<Item = &'static Migration> {
+    MIGRATIONS
+        .iter()
+        .filter(move |m| with_search || !m.search_only)
+}
+
+pub const CORE_MIGRATION_SQL: &str = MIGRATIONS[0].sql;
+pub const SEARCH_MIGRATION_SQL: &str = MIGRATIONS[1].sql;
+pub const PERF_MIGRATION_SQL: &str = MIGRATIONS[2].sql;
+pub const PINS_MIGRATION_SQL: &str = MIGRATIONS[3].sql;
+pub const PINS_MIGRATION_VERSION: &str = MIGRATIONS[3].version;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -788,8 +828,15 @@ pub async fn read_pinned_bytes(
             None => return Err(blob_not_found(vec![sha256.to_string()])),
         }
     };
-    verify_pinned_bytes(sha256, byte_size, &bytes)?;
-    Ok(bytes)
+    // Hashing up to 50 MiB takes 100 ms or more: run it on the blocking pool, not on an async
+    // worker thread that other calls share.
+    let digest = sha256.to_string();
+    tokio::task::spawn_blocking(move || {
+        verify_pinned_bytes(&digest, byte_size, &bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| BrainFsError::Storage(format!("pinned blob check failed: {e}")))?
 }
 
 fn pg_err(context: &str, err: tokio_postgres::Error) -> BrainFsError {
@@ -840,15 +887,7 @@ impl BrainFsStore for PostgresStore {
         let applied: std::collections::HashSet<String> =
             applied_rows.into_iter().map(|r| r.get(0)).collect();
 
-        let mut steps: Vec<(&str, &str)> =
-            vec![("20261206060000_brainfs_core", CORE_MIGRATION_SQL)];
-        if with_search {
-            steps.push(("20261206060001_brainfs_search", SEARCH_MIGRATION_SQL));
-        }
-        steps.push(("20261206221023_perf_bulk_ops", PERF_MIGRATION_SQL));
-        steps.push((PINS_MIGRATION_VERSION, PINS_MIGRATION_SQL));
-
-        for (version, sql) in steps {
+        for &Migration { version, sql, .. } in migration_steps(with_search) {
             if !applied.contains(version) {
                 tx.batch_execute(sql)
                     .await
@@ -2223,12 +2262,15 @@ impl BrainFsStore for PostgresStore {
 
     async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError> {
         validate_scope(scope_id)?;
+        // The first call fixes the cutoff; later calls pass it back, so the loop removes only
+        // the pins the scope held when it started and ends (R5).
         let mut total = 0u64;
+        let mut before: Option<String> = None;
         loop {
             let res = self
                 .pin_rpc(
-                    "SELECT app_unpin_scope($1, $2)",
-                    &[&scope_id, &UNPIN_SCOPE_BATCH],
+                    "SELECT app_unpin_scope($1, $2, $3)",
+                    &[&scope_id, &UNPIN_SCOPE_BATCH, &before],
                 )
                 .await?;
             let removed = envelope_count(&res, "unpinned")?;
@@ -2236,6 +2278,7 @@ impl BrainFsStore for PostgresStore {
                 return Ok(total);
             }
             total += removed;
+            before = Some(envelope_before(&res)?);
         }
     }
 
@@ -2246,7 +2289,8 @@ impl BrainFsStore for PostgresStore {
         limit: Option<u32>,
     ) -> Result<Vec<PinnedBlob>, BrainFsError> {
         validate_scope(scope_id)?;
-        let limit = i32::try_from(validate_list_args(after, limit)?).unwrap_or(i32::MAX);
+        let limit = i32::try_from(validate_list_args(after, limit)?)
+            .map_err(|_| BrainFsError::InvalidArgument("limit is out of range".to_string()))?;
         let res = self
             .pin_rpc(
                 "SELECT app_list_pinned_blobs($1, $2, $3)",
@@ -2307,7 +2351,9 @@ impl BrainFsStore for PostgresStore {
         let storage_key: Option<String> = row.get(2);
         read_pinned_bytes(
             sha256,
-            u64::try_from(byte_size).unwrap_or(0),
+            u64::try_from(byte_size).map_err(|_| {
+                BrainFsError::Storage(format!("blob '{sha256}' has a negative byte_size"))
+            })?,
             content,
             storage_key,
             object_store,
@@ -4302,17 +4348,22 @@ impl BrainFsStore for MemoryStore {
         validate_scope(scope_id)?;
         let limit = validate_list_args(after, limit)? as usize;
         let st = self.state.lock().await;
-        Ok(st
-            .pins
+        st.pins
             .iter()
             .filter(|((scope, sha), _)| scope == scope_id && after.is_none_or(|a| sha.as_str() > a))
             .take(limit)
-            .map(|((_, sha), created_at)| PinnedBlob {
-                sha256: sha.clone(),
-                byte_size: st.blobs.get(sha).map_or(0, |b| b.byte_size),
-                created_at: *created_at,
+            .map(|((_, sha), created_at)| {
+                // A pin always names a stored blob; a missing one is a broken store.
+                let blob = st.blobs.get(sha).ok_or_else(|| {
+                    BrainFsError::Storage(format!("pin of '{sha}' names no stored blob"))
+                })?;
+                Ok(PinnedBlob {
+                    sha256: sha.clone(),
+                    byte_size: blob.byte_size,
+                    created_at: *created_at,
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn stage_pinned_blobs(
@@ -5061,47 +5112,45 @@ mod pin_tests {
     }
 
     async fn ac1_case(size: usize, remove_workspace: bool) {
-        {
-            let fx = Fixture::new();
-            let bytes = bytes_of(size, 7);
-            let x = fx.commit_file("kernos", "src/a.bin", bytes.clone()).await;
-            let kernos = fx.handle("kernos").await;
-            let res = kernos
-                .pin_blobs("braingit:kernos-repo", std::slice::from_ref(&x))
-                .await
-                .expect("pin");
-            assert_eq!(res.pinned, 1);
-            if remove_workspace {
-                fx.remove_workspace("kernos").await;
-            } else {
-                fx.delete_file("kernos", "src/a.bin").await;
-            }
-            let deleted = fx.gc("kernos").await;
-            assert!(
-                !deleted.contains(&x),
-                "size {size}: gc deleted a pinned blob"
-            );
-            let blob = fx.raw_blob(&x).await.expect("blob row kept");
-            match blob.inline {
-                Some(inline) => assert_eq!(inline, bytes),
-                None => {
-                    let key = blob.storage_key.expect("storage key");
-                    let got = fx
-                        .objects
-                        .get(&key, None)
-                        .await
-                        .unwrap()
-                        .expect("object kept");
-                    assert_eq!(got, bytes);
-                }
-            }
-            let read = fx
-                .store
-                .read_blob_authorized("kernos", &x, None, Some(fx.objects.as_ref()))
-                .await
-                .unwrap_err();
-            assert!(matches!(read, BrainFsError::NotFound { .. }), "{read:?}");
+        let fx = Fixture::new();
+        let bytes = bytes_of(size, 7);
+        let x = fx.commit_file("kernos", "src/a.bin", bytes.clone()).await;
+        let kernos = fx.handle("kernos").await;
+        let res = kernos
+            .pin_blobs("braingit:kernos-repo", std::slice::from_ref(&x))
+            .await
+            .expect("pin");
+        assert_eq!(res.pinned, 1);
+        if remove_workspace {
+            fx.remove_workspace("kernos").await;
+        } else {
+            fx.delete_file("kernos", "src/a.bin").await;
         }
+        let deleted = fx.gc("kernos").await;
+        assert!(
+            !deleted.contains(&x),
+            "size {size}: gc deleted a pinned blob"
+        );
+        let blob = fx.raw_blob(&x).await.expect("blob row kept");
+        match blob.inline {
+            Some(inline) => assert_eq!(inline, bytes),
+            None => {
+                let key = blob.storage_key.expect("storage key");
+                let got = fx
+                    .objects
+                    .get(&key, None)
+                    .await
+                    .unwrap()
+                    .expect("object kept");
+                assert_eq!(got, bytes);
+            }
+        }
+        let read = fx
+            .store
+            .read_blob_authorized("kernos", &x, None, Some(fx.objects.as_ref()))
+            .await
+            .unwrap_err();
+        assert!(matches!(read, BrainFsError::NotFound { .. }), "{read:?}");
     }
 
     #[tokio::test]
@@ -5419,71 +5468,69 @@ mod pin_tests {
     }
 
     async fn ac30_case(mixed: bool) {
-        {
-            let fx = Fixture::new();
-            let a_bytes = bytes_of(INLINE, 41);
-            let a = fx.commit_file("ws_1", "src/a.txt", a_bytes).await;
-            let c = fx
-                .commit_file("ws_3", "src/c.txt", bytes_of(INLINE, 42))
-                .await;
-            fx.store
-                .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&a))
-                .await
-                .unwrap();
-            fx.store
-                .pin_blobs("ws_3", "braingit:b", std::slice::from_ref(&c))
-                .await
-                .unwrap();
-            fx.remove_workspace("ws_1").await;
+        let fx = Fixture::new();
+        let a_bytes = bytes_of(INLINE, 41);
+        let a = fx.commit_file("ws_1", "src/a.txt", a_bytes).await;
+        let c = fx
+            .commit_file("ws_3", "src/c.txt", bytes_of(INLINE, 42))
+            .await;
+        fx.store
+            .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        fx.store
+            .pin_blobs("ws_3", "braingit:b", std::slice::from_ref(&c))
+            .await
+            .unwrap();
+        fx.remove_workspace("ws_1").await;
 
-            if mixed {
-                let err = fx
-                    .store
-                    .stage_pinned_blobs("ws_2", "braingit:a", &[a.clone(), c.clone()])
-                    .await
-                    .unwrap_err();
-                assert_eq!(not_found_shas(err), vec![c.clone()]);
-                let st = fx.store.state.lock().await;
-                assert!(!st.workspace_blobs.iter().any(|(w, _)| w == "ws_2"));
-                return;
-            }
-
-            let staged = fx
+        if mixed {
+            let err = fx
                 .store
-                .stage_pinned_blobs("ws_2", "braingit:a", std::slice::from_ref(&a))
+                .stage_pinned_blobs("ws_2", "braingit:a", &[a.clone(), c.clone()])
                 .await
-                .unwrap();
-            assert_eq!(staged, 1);
-            let outcome = fx
-                .store
-                .commit_turn(CommitTurnInput {
-                    workspace_id: "ws_2".to_string(),
-                    session_id: "s2".to_string(),
-                    turn_id: "restore".to_string(),
-                    checkpoint_seq: 0,
-                    is_checkpoint: false,
-                    message: "restore".to_string(),
-                    default_max_bytes: crate::DEFAULT_WORKSPACE_MAX_BYTES,
-                    mutations: vec![RawMutation {
-                        op: "write".to_string(),
-                        path: "src/a.txt".to_string(),
-                        from_path: None,
-                        copy_source: false,
-                        check_expected: false,
-                        expected_sha256: None,
-                        check_source_expected: false,
-                        source_expected_sha256: None,
-                        sha256: Some(a.clone()),
-                        byte_size: Some(INLINE as u64),
-                        mode: None,
-                        symlink_target: None,
-                    }],
-                    base_commit_id: None,
-                })
-                .await
-                .expect("ws_2 commit naming A by digest");
-            assert!(outcome.commit_id > 0);
+                .unwrap_err();
+            assert_eq!(not_found_shas(err), vec![c.clone()]);
+            let st = fx.store.state.lock().await;
+            assert!(!st.workspace_blobs.iter().any(|(w, _)| w == "ws_2"));
+            return;
         }
+
+        let staged = fx
+            .store
+            .stage_pinned_blobs("ws_2", "braingit:a", std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        assert_eq!(staged, 1);
+        let outcome = fx
+            .store
+            .commit_turn(CommitTurnInput {
+                workspace_id: "ws_2".to_string(),
+                session_id: "s2".to_string(),
+                turn_id: "restore".to_string(),
+                checkpoint_seq: 0,
+                is_checkpoint: false,
+                message: "restore".to_string(),
+                default_max_bytes: crate::DEFAULT_WORKSPACE_MAX_BYTES,
+                mutations: vec![RawMutation {
+                    op: "write".to_string(),
+                    path: "src/a.txt".to_string(),
+                    from_path: None,
+                    copy_source: false,
+                    check_expected: false,
+                    expected_sha256: None,
+                    check_source_expected: false,
+                    source_expected_sha256: None,
+                    sha256: Some(a.clone()),
+                    byte_size: Some(INLINE as u64),
+                    mode: None,
+                    symlink_target: None,
+                }],
+                base_commit_id: None,
+            })
+            .await
+            .expect("ws_2 commit naming A by digest");
+        assert!(outcome.commit_id > 0);
     }
 
     #[tokio::test]
@@ -5502,24 +5549,22 @@ mod pin_tests {
     }
 
     async fn ac33_case(size: usize, scope: &str, ok: bool) {
-        {
-            let fx = Fixture::new();
-            let bytes = bytes_of(size, 51);
-            let x = fx.commit_file("ws_1", "src/x.bin", bytes.clone()).await;
-            fx.store
-                .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&x))
-                .await
-                .unwrap();
-            fx.remove_workspace("ws_1").await;
-            let res = fx
-                .store
-                .read_pinned_blob(scope, &x, Some(fx.objects.as_ref()))
-                .await;
-            if ok {
-                assert_eq!(res.unwrap(), bytes, "size {size}");
-            } else {
-                assert_eq!(not_found_shas(res.unwrap_err()), vec![x]);
-            }
+        let fx = Fixture::new();
+        let bytes = bytes_of(size, 51);
+        let x = fx.commit_file("ws_1", "src/x.bin", bytes.clone()).await;
+        fx.store
+            .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        fx.remove_workspace("ws_1").await;
+        let res = fx
+            .store
+            .read_pinned_blob(scope, &x, Some(fx.objects.as_ref()))
+            .await;
+        if ok {
+            assert_eq!(res.unwrap(), bytes, "size {size}");
+        } else {
+            assert_eq!(not_found_shas(res.unwrap_err()), vec![x]);
         }
     }
 
@@ -5584,5 +5629,30 @@ mod pin_tests {
             ));
         }
         assert_eq!(open_root.pin_blobs("s", shas).await.unwrap().pinned, 1);
+    }
+}
+
+#[cfg(test)]
+mod migration_list_tests {
+    use super::MIGRATIONS;
+
+    /// MIGRATIONS names every file of `migrations/`, once, in file-name order, and each SQL is
+    /// that file's text.
+    #[test]
+    fn migrations_list_matches_the_migrations_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read migrations/")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sql"))
+            .map(|n| n.trim_end_matches(".sql").to_string())
+            .collect();
+        files.sort();
+        let listed: Vec<String> = MIGRATIONS.iter().map(|m| m.version.to_string()).collect();
+        assert_eq!(listed, files);
+        for m in MIGRATIONS {
+            let text = std::fs::read_to_string(dir.join(format!("{}.sql", m.version))).unwrap();
+            assert_eq!(m.sql, text, "{}", m.version);
+        }
     }
 }
