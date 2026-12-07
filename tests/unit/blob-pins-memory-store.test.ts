@@ -137,4 +137,12 @@ describe("BFS-15 MemoryStore pin scenarios", () => {
   it("a handle with restricted readRoots or writeRules is refused every pin call", () => {
     expectRustCase("bfs15_restricted_handle_refuses_every_pin_call");
   });
+
+  it("a staging row whose window a commit cleared does not authorize a pin", () => {
+    expectRustCase("bfs15_r9_a_cleared_staging_row_does_not_authorize_a_pin");
+  });
+
+  it("read_pinned_blob needs no Tokio runtime", () => {
+    expectRustCase("bfs15_read_pinned_blob_needs_no_tokio_runtime");
+  });
 });
