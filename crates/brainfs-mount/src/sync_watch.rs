@@ -76,6 +76,9 @@ const AUTO_SYNC_BUSY_RETRY_MIN: Duration = Duration::from_millis(50);
 const AUTO_SYNC_RETRY_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 /// The runtime file that lists the conflict backups on the mount, one path per line.
 const CONFLICT_BACKUPS_FILE: &str = "conflict_backups";
+/// The first and the longest wait before a deferred remote path that failed to apply tries again.
+const DEFERRED_RECONCILE_RETRY_MIN: Duration = Duration::from_millis(100);
+const DEFERRED_RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
 const FLUSH_BUSY_ERROR: &str =
     "concurrent rename or hydration modified workspace during flush; retry flush";
 
@@ -787,14 +790,31 @@ impl WorkspaceStagingDaemon {
         }
     }
 
+    /// The last close cleared the deferred mark, so this task is the only one that applies the
+    /// remote version of the path: it tries again after a busy tree or a network error until the
+    /// apply ends or the mount stops.
     fn spawn_deferred_reconcile(&self, path_owned: String) {
-        if let Some(weak) = self.self_weak.get()
-            && let Some(daemon) = weak.upgrade()
-        {
-            self.rt_handle.spawn(async move {
-                let _ = daemon.reconcile_deferred_remote_path(&path_owned).await;
-            });
-        }
+        let Some(weak) = self.self_weak.get().cloned() else {
+            return;
+        };
+        self.rt_handle.spawn(async move {
+            let mut wait = DEFERRED_RECONCILE_RETRY_MIN;
+            loop {
+                let Some(daemon) = weak.upgrade() else {
+                    return;
+                };
+                if daemon
+                    .reconcile_deferred_remote_path(&path_owned)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                drop(daemon);
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(DEFERRED_RECONCILE_RETRY_MAX);
+            }
+        });
     }
 
     /// After a rename of `from` to `to`, move the open-writer counts, the writer handles and the
@@ -863,16 +883,20 @@ impl WorkspaceStagingDaemon {
         })
     }
 
-    fn defer_remote_sync_for_open_writer(&self, rel_path: &str) {
-        let cleaned = rel_path.trim_matches('/').to_string();
-        if !cleaned.is_empty() {
-            self.path_io
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .deferred_remote_sync
-                .insert(cleaned);
+    /// When a writer holds `rel_path` open, mark the remote version for the last close and return
+    /// true. The check and the mark hold one lock, so a close cannot fall between them and leave
+    /// a mark that no close clears.
+    fn defer_remote_sync_for_open_writer(&self, rel_path: &str) -> bool {
+        let cleaned = rel_path.trim_matches('/');
+        if cleaned.is_empty() {
+            return false;
         }
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.open_writers.get(cleaned).is_some_and(|&c| c > 0) {
+            return false;
+        }
+        st.deferred_remote_sync.insert(cleaned.to_string());
+        true
     }
 
     fn is_projected_rel(&self, rel_path: &str) -> bool {
@@ -1527,8 +1551,7 @@ impl WorkspaceStagingDaemon {
             if self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
                 continue;
             }
-            if self.has_open_write(&rel) {
-                self.defer_remote_sync_for_open_writer(&rel);
+            if self.defer_remote_sync_for_open_writer(&rel) {
                 continue;
             }
             let was_unhydrated = self.unhydrated_size(&rel).is_some();
@@ -1794,8 +1817,7 @@ impl WorkspaceStagingDaemon {
             if self.core.is_ignored(&entry.path) || validate_rel_segments(&entry.path).is_err() {
                 continue;
             }
-            if self.has_open_write(&entry.path) {
-                self.defer_remote_sync_for_open_writer(&entry.path);
+            if self.defer_remote_sync_for_open_writer(&entry.path) {
                 continue;
             }
             if is_shadowed_by_host_fs_collision(&self.work_dir, &entry.path, &base) {
@@ -1934,11 +1956,11 @@ impl WorkspaceStagingDaemon {
 
     async fn reconcile_deferred_remote_path(&self, rel_path: &str) -> Result<(), String> {
         let rel = rel_path.trim_matches('/').to_string();
-        if rel.is_empty()
-            || self.core.is_ignored(&rel)
-            || self.has_open_write(&rel)
-            || validate_rel_segments(&rel).is_err()
-        {
+        if rel.is_empty() || self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
+            return Ok(());
+        }
+        // A writer opened the path again: its last close starts this reconcile again.
+        if self.defer_remote_sync_for_open_writer(&rel) {
             return Ok(());
         }
         // A newer remote commit can be applied while the full tree is on its way. Apply only a
@@ -1956,8 +1978,7 @@ impl WorkspaceStagingDaemon {
                 return Err(FLUSH_BUSY_ERROR.to_string());
             }
         };
-        if self.has_open_write(&rel) {
-            self.defer_remote_sync_for_open_writer(&rel);
+        if self.defer_remote_sync_for_open_writer(&rel) {
             return Ok(());
         }
         if is_shadowed_by_host_fs_collision(&self.work_dir, &rel, &base) {

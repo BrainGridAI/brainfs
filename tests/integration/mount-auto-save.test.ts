@@ -956,6 +956,44 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     },
   );
 
+  it.runIf(h.linux)(
+    "BFS-17 AC15.4: the remote version waiting for the last close applies after raced tree replies",
+    async () => {
+      await withMount(h, "ac15-4", { seed: { "other/z.txt": "v0" } }, async (m) => {
+        const head = async () =>
+          (JSON.parse((await m.cli("status", m.dir, "--json")).stdout) as { headCommitId: number })
+            .headCommitId;
+        expect(await m.read("other/z.txt")).toBe("v0");
+        const holder = await holdOpen(m, "other/z.txt", "");
+        const first = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac15-4-1" });
+        await first.writeFile("other/z.txt", "v1");
+        await first.commit("remote agent writes other/z.txt v1");
+        await sleep(1000);
+        expect(await m.read("other/z.txt")).toBe("v0");
+        m.proxy.holdResponses("/v1/tree");
+        await holder.release();
+        // Each tree reply of the close waits until a commit of another path moves the head past it.
+        for (let i = 1; i <= 5; i++) {
+          await waitUntil(() => m.proxy.heldResponses("/v1/tree") > 0, 8000).catch(async () => {
+            throw new Error(`cycle ${i}: no held tree reply\n${await m.daemonLog()}`);
+          });
+          const turn = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: `ac15-4-o${i}` });
+          await turn.writeFile(`other/o${i}.txt`, `o${i}`);
+          const out = await turn.commit(`remote agent writes other/o${i}.txt`);
+          await waitUntil(async () => (await head()) === out.commitId, 8000);
+          m.proxy.releaseResponses("/v1/tree");
+          m.proxy.holdResponses("/v1/tree", { onlyNewRequests: true });
+        }
+        m.proxy.releaseResponses("/v1/tree");
+        await waitUntil(async () => (await m.read("other/z.txt")) === "v1", 5000).catch(
+          async () => {
+            throw new Error(`other/z.txt stays v0\n${await m.daemonLog()}`);
+          },
+        );
+      });
+    },
+  );
+
   it("BFS-17 AC20: a remote commit that the mount applies starts no save", async () => {
     await withMount(h, "ac20", {}, async (m) => {
       await sleep(500);
