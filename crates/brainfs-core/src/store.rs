@@ -828,15 +828,25 @@ pub async fn read_pinned_bytes(
             None => return Err(blob_not_found(vec![sha256.to_string()])),
         }
     };
-    // Hashing up to 50 MiB takes 100 ms or more: run it on the blocking pool, not on an async
-    // worker thread that other calls share.
-    let digest = sha256.to_string();
-    tokio::task::spawn_blocking(move || {
-        verify_pinned_bytes(&digest, byte_size, &bytes)?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|e| BrainFsError::Storage(format!("pinned blob check failed: {e}")))?
+    // Hashing up to 50 MiB takes 100 ms or more: under a Tokio runtime, an object-store blob is
+    // hashed on the blocking pool, not on an async worker thread that other calls share. An
+    // inline blob (at most 256 KiB) and a host with no Tokio runtime hash in place.
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if bytes.len() > crate::K1_INLINE_BLOB_THRESHOLD => {
+            let digest = sha256.to_string();
+            runtime
+                .spawn_blocking(move || {
+                    verify_pinned_bytes(&digest, byte_size, &bytes)?;
+                    Ok(bytes)
+                })
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("pinned blob check failed: {e}")))?
+        }
+        _ => {
+            verify_pinned_bytes(sha256, byte_size, &bytes)?;
+            Ok(bytes)
+        }
+    }
 }
 
 fn pg_err(context: &str, err: tokio_postgres::Error) -> BrainFsError {
@@ -5283,6 +5293,45 @@ mod pin_tests {
         let result = gc.await.unwrap().unwrap();
         assert!(result.deleted_blobs.contains(&x));
         assert!(!store.state.lock().await.is_pinned(&x));
+    }
+
+    /// Polls a future to completion on this thread, with no async runtime.
+    fn block_on_without_runtime<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn bfs15_read_pinned_blob_needs_no_tokio_runtime() {
+        // A host may drive the store from any executor. Reading a pinned blob must not need a
+        // Tokio runtime, for an inline blob and for an object-store blob.
+        block_on_without_runtime(async {
+            let store = MemoryStore::new();
+            let objects = MemoryObjectStore::new();
+            for (size, seed) in [(64, 31), (OBJECT, 32)] {
+                let bytes = bytes_of(size, seed);
+                let x = store
+                    .stage_blob("kernos", &bytes, Some(&objects))
+                    .await
+                    .expect("stage")
+                    .sha256;
+                store
+                    .pin_blobs("kernos", "braingit:no-runtime", std::slice::from_ref(&x))
+                    .await
+                    .expect("pin");
+                let read = store
+                    .read_pinned_blob("braingit:no-runtime", &x, Some(&objects))
+                    .await
+                    .expect("read");
+                assert_eq!(read, bytes);
+            }
+        });
     }
 
     #[tokio::test]

@@ -868,8 +868,8 @@ One SQL seam, three stores. The new migration adds `fs_blob_pins` and 6 SQL func
 
 - `app_pin_blobs(p_workspace_id text, p_scope_id text, p_shas text[]) RETURNS jsonb`
 - `app_unpin_blobs(p_scope_id text, p_shas text[]) RETURNS jsonb`
-- `app_unpin_scope(p_scope_id text, p_batch int) RETURNS jsonb`
-- `app_list_pinned_blobs(p_scope_id text, p_after text, p_limit int) RETURNS SETOF ...`
+- `app_unpin_scope(p_scope_id text, p_batch int, p_before text) RETURNS jsonb` (D20)
+- `app_list_pinned_blobs(p_scope_id text, p_after text, p_limit int) RETURNS jsonb` (D10)
 - `app_stage_pinned_blobs(p_workspace_id text, p_scope_id text, p_shas text[]) RETURNS jsonb`
 - `app_reconcile_blob_refs(p_shas text[]) RETURNS void`
 
@@ -970,9 +970,12 @@ lock where the function takes one (without it, `unpinScope` can
 delete a pin that a concurrent `pinBlobs` committed after it read the scope, and never recompute
 that digest's `ref_count`).
 
-Planner's call: `unpinScope` has no count limit; the store calls `app_unpin_scope(scope, 10000)`
-in a loop until a call removes 0 pins, one transaction per batch, and returns the sum (bounds one
-transaction's lock set; a scope of 10,001 pins releases in 2 calls).
+Planner's call: `unpinScope` has no count limit; the store calls `app_unpin_scope(scope, 10000,
+before)` in a loop, one transaction per batch, and returns the sum (bounds one transaction's lock
+set; a scope of 10,001 pins releases in 2 calls). Changed in the build (D20): the first call
+passes `before = NULL` and gets back its cutoff, the clock time once it holds the scope lock;
+every later call passes that cutoff and removes only pins created at or before it, and the loop
+ends on a call that removes fewer than 10,000 pins. A pin added during the loop stays (R5).
 
 Planner's call: a new error variant `BrainFsError::BlobNotFound { sha256s: Vec<String> }` with
 code `blob_not_found`, `sha256s` deduplicated and sorted ascending; `to_napi_err` adds a
