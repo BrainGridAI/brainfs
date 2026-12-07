@@ -1,18 +1,17 @@
 pub mod builtins;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bashkit::{
     Bash, DirEntry, ExecutionLimits, FileType, FsBackend, Metadata, PosixFs,
-    Result as BashkitResult, normalize_path, vfs_join,
+    Result as BashkitResult, normalize_path,
 };
 use brainfs_core::BrainFsError;
-use brainfs_core::turn::{BrainFsTurn, WriteFileOptions};
+use brainfs_core::turn::{BrainFsTurn, ShellEntryKind, ShellStatInfo, WriteFileOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::builtins::{
@@ -92,151 +91,31 @@ fn map_fs_err(err: BrainFsError) -> bashkit::Error {
 
 pub struct TurnFsBackend {
     turn: Arc<BrainFsTurn>,
-    virtual_dirs: RwLock<BTreeSet<String>>,
-    cached_snapshot: tokio::sync::Mutex<Option<BTreeMap<String, Metadata>>>,
 }
 
 impl TurnFsBackend {
     pub fn new(turn: Arc<BrainFsTurn>) -> Self {
-        let mut dirs = BTreeSet::new();
-        dirs.insert("/".to_string());
-        dirs.insert("/tmp".to_string());
-        Self {
-            turn,
-            virtual_dirs: RwLock::new(dirs),
-            cached_snapshot: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    async fn invalidate_snapshot_cache(&self) {
-        let mut guard = self.cached_snapshot.lock().await;
-        *guard = None;
+        Self { turn }
     }
 
     fn norm_abs(path: &Path) -> String {
         normalize_path(path).to_string_lossy().into_owned()
     }
 
-    fn dir_meta() -> Metadata {
+    #[inline]
+    fn to_bashkit_meta(info: ShellStatInfo, now: SystemTime) -> Metadata {
         Metadata {
-            file_type: FileType::Directory,
-            size: 0,
-            mode: 0o755,
+            file_type: match info.kind {
+                ShellEntryKind::File => FileType::File,
+                ShellEntryKind::Directory => FileType::Directory,
+                ShellEntryKind::Symlink => FileType::Symlink,
+            },
+            size: info.byte_size,
+            mode: info.mode,
             uid: 1000,
             gid: 1000,
-            modified: SystemTime::now(),
-            created: SystemTime::now(),
-        }
-    }
-
-    fn record_parent_dirs(&self, abs: &str) {
-        let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
-        let mut cur = PathBuf::from("/");
-        for comp in Path::new(abs)
-            .parent()
-            .into_iter()
-            .flat_map(Path::components)
-            .skip(1)
-        {
-            cur = vfs_join(&cur, comp);
-            guard.insert(cur.to_string_lossy().into_owned());
-        }
-    }
-
-    async fn collect_tree_snapshot(&self) -> BashkitResult<BTreeMap<String, Metadata>> {
-        {
-            let guard = self.cached_snapshot.lock().await;
-            if let Some(existing) = guard.as_ref() {
-                return Ok(existing.clone());
-            }
-        }
-
-        let mut map = BTreeMap::new();
-        {
-            let guard = self.virtual_dirs.read().unwrap_or_else(|e| e.into_inner());
-            for d in guard.iter() {
-                if d == "/" || self.turn.handle().policy().check_read_dir(d).is_ok() {
-                    map.insert(d.clone(), Self::dir_meta());
-                }
-            }
-        }
-
-        let proj_entries = self
-            .turn
-            .handle()
-            .projections()
-            .list_all()
-            .await
-            .map_err(map_fs_err)?;
-        for pe in proj_entries {
-            let abs = if pe.path.starts_with('/') {
-                pe.path.clone()
-            } else {
-                format!("/{}", pe.path)
-            };
-            if !self.turn.handle().policy().is_readable_abs(&abs) {
-                continue;
-            }
-            add_ancestor_dirs(&mut map, &abs);
-            let mode = if pe.executable {
-                0o555
-            } else if pe.writable {
-                0o644
-            } else {
-                0o444
-            };
-            map.insert(
-                abs,
-                Metadata {
-                    file_type: FileType::File,
-                    size: pe.byte_size,
-                    mode,
-                    uid: 1000,
-                    gid: 1000,
-                    modified: SystemTime::now(),
-                    created: SystemTime::now(),
-                },
-            );
-        }
-
-        let files = self.turn.list_files(None).await.map_err(map_fs_err)?;
-        for f in files {
-            let abs = format!("/{}", f.path.trim_start_matches('/'));
-            add_ancestor_dirs(&mut map, &abs);
-            let ft = if f.symlink_target.is_some() {
-                FileType::Symlink
-            } else {
-                FileType::File
-            };
-            map.insert(
-                abs,
-                Metadata {
-                    file_type: ft,
-                    size: f.byte_size,
-                    mode: (f.mode as u32) & 0o7777,
-                    uid: 1000,
-                    gid: 1000,
-                    modified: SystemTime::now(),
-                    created: SystemTime::now(),
-                },
-            );
-        }
-
-        let mut guard = self.cached_snapshot.lock().await;
-        *guard = Some(map.clone());
-        Ok(map)
-    }
-}
-
-fn add_ancestor_dirs(map: &mut BTreeMap<String, Metadata>, abs_file: &str) {
-    let mut cur = PathBuf::from("/");
-    map.entry("/".to_string())
-        .or_insert_with(TurnFsBackend::dir_meta);
-    if let Some(parent) = Path::new(abs_file).parent() {
-        for comp in parent.components().skip(1) {
-            cur = vfs_join(&cur, comp);
-            map.entry(cur.to_string_lossy().into_owned())
-                .or_insert_with(TurnFsBackend::dir_meta);
+            modified: now,
+            created: now,
         }
     }
 }
@@ -269,22 +148,10 @@ impl FsBackend for TurnFsBackend {
             .check_write(&abs)
             .map_err(map_fs_err)?;
         if let Some((provider, sub)) = self.turn.handle().projections().resolve(&abs) {
-            let res = provider.write(&sub, content).await.map_err(map_fs_err);
-            self.invalidate_snapshot_cache().await;
-            return res;
+            return provider.write(&sub, content).await.map_err(map_fs_err);
         }
-        let existing_mode = self
-            .turn
-            .list_files(Some(abs.trim_start_matches('/')))
-            .await
-            .ok()
-            .and_then(|list| {
-                let rel = abs.trim_start_matches('/');
-                list.into_iter().find(|f| f.path == rel).map(|f| f.mode)
-            });
-        self.record_parent_dirs(&abs);
-        let res = self
-            .turn
+        let existing_mode = self.turn.shell_existing_mode(&abs).await;
+        self.turn
             .write_file(
                 &abs,
                 content.to_vec(),
@@ -295,9 +162,7 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err);
-        self.invalidate_snapshot_cache().await;
-        res
+            .map_err(map_fs_err)
     }
 
     async fn append(&self, path: &Path, content: &[u8]) -> BashkitResult<()> {
@@ -308,66 +173,44 @@ impl FsBackend for TurnFsBackend {
 
     async fn mkdir(&self, path: &Path, recursive: bool) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
-        {
-            let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
-            if recursive {
-                let mut cur = PathBuf::from("/");
-                guard.insert("/".to_string());
-                for comp in Path::new(&abs).components().skip(1) {
-                    cur = vfs_join(&cur, comp);
-                    guard.insert(cur.to_string_lossy().into_owned());
-                }
-            } else {
-                guard.insert(abs);
-            }
-        }
-        self.invalidate_snapshot_cache().await;
-        Ok(())
+        self.turn
+            .shell_mkdir(&abs, recursive)
+            .await
+            .map_err(map_fs_err)
     }
 
     async fn remove(&self, path: &Path, recursive: bool) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
         let rel = abs.trim_start_matches('/');
-        let res = if recursive {
+        if recursive {
             let files = self.turn.list_files(Some(rel)).await.map_err(map_fs_err)?;
             let prefix = format!("{rel}/");
             for f in files {
                 if f.path == rel || f.path.starts_with(&prefix) {
                     self.turn
-                        .delete_file(&format!("/{}", f.path), None)
-                        .await
+                        .delete_file_sync(&format!("/{}", f.path), None)
                         .map_err(map_fs_err)?;
                 }
             }
-            let dir_prefix = if abs == "/" {
-                "/".to_string()
-            } else {
-                format!("{abs}/")
-            };
-            let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|d| d == "/" || (d != &abs && !d.starts_with(&dir_prefix)));
+            let _ = self.turn.shell_remove_vdir(&abs, true);
             Ok(())
         } else {
-            let is_vdir = {
-                let mut guard = self.virtual_dirs.write().unwrap_or_else(|e| e.into_inner());
-                guard.remove(&abs)
-            };
-            if is_vdir {
-                self.invalidate_snapshot_cache().await;
+            if self.turn.shell_remove_vdir(&abs, false) {
                 return Ok(());
             }
-            self.turn.delete_file(&abs, None).await.map_err(map_fs_err)
-        };
-        self.invalidate_snapshot_cache().await;
-        res
+            self.turn.delete_file_sync(&abs, None).map_err(map_fs_err)
+        }
     }
 
     async fn stat(&self, path: &Path) -> BashkitResult<Metadata> {
         let abs = Self::norm_abs(path);
-        let snap = self.collect_tree_snapshot().await?;
-        snap.get(&abs)
-            .cloned()
-            .ok_or_else(|| IoError::new(ErrorKind::NotFound, format!("{abs}: not found")).into())
+        let info = self
+            .turn
+            .shell_stat(&abs)
+            .await
+            .map_err(map_fs_err)?
+            .ok_or_else(|| IoError::new(ErrorKind::NotFound, format!("{abs}: not found")))?;
+        Ok(Self::to_bashkit_meta(info, SystemTime::now()))
     }
 
     async fn read_dir(&self, path: &Path) -> BashkitResult<Vec<DirEntry>> {
@@ -380,79 +223,60 @@ impl FsBackend for TurnFsBackend {
         max_entries: usize,
     ) -> BashkitResult<Vec<DirEntry>> {
         let abs = Self::norm_abs(path);
-        let snap = self.collect_tree_snapshot().await?;
-        let Some(root_meta) = snap.get(&abs) else {
-            return Err(IoError::new(ErrorKind::NotFound, format!("{abs}: not found")).into());
-        };
-        if !root_meta.file_type.is_dir() {
-            return Err(IoError::other("not a directory").into());
-        }
-
-        let prefix = if abs == "/" {
-            "/".to_string()
-        } else {
-            format!("{abs}/")
+        let direct = match self.turn.shell_read_dir(&abs).await {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                return Err(IoError::new(ErrorKind::NotFound, format!("{abs}: not found")).into());
+            }
+            Err(BrainFsError::InvalidArgument(msg)) if msg == "not a directory" => {
+                return Err(IoError::other("not a directory").into());
+            }
+            Err(e) => return Err(map_fs_err(e)),
         };
 
-        let mut direct: BTreeMap<String, Metadata> = BTreeMap::new();
-        for (entry_abs, meta) in &snap {
-            if entry_abs == &abs || !entry_abs.starts_with(&prefix) {
-                continue;
-            }
-            let rest = &entry_abs[prefix.len()..];
-            if !rest.is_empty() && !rest.contains('/') {
-                direct.insert(rest.to_string(), meta.clone());
-            }
-        }
-
+        let now = SystemTime::now();
         let mut entries = Vec::with_capacity(direct.len().min(max_entries));
-        for (name, metadata) in direct {
+        for (name, info) in direct {
             if entries.len() >= max_entries {
                 return Err(
                     IoError::new(ErrorKind::StorageFull, "directory entry limit exceeded").into(),
                 );
             }
-            entries.push(DirEntry { name, metadata });
+            entries.push(DirEntry {
+                name,
+                metadata: Self::to_bashkit_meta(info, now),
+            });
         }
         Ok(entries)
     }
 
     async fn exists(&self, path: &Path) -> BashkitResult<bool> {
-        Ok(self.stat(path).await.is_ok())
+        let abs = Self::norm_abs(path);
+        Ok(self.turn.shell_stat(&abs).await.ok().flatten().is_some())
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> BashkitResult<()> {
         let from_abs = Self::norm_abs(from);
         let to_abs = Self::norm_abs(to);
-        self.record_parent_dirs(&to_abs);
-        let res = self
-            .turn
+        self.turn
             .rename_file(&from_abs, &to_abs, false, None)
             .await
-            .map_err(map_fs_err);
-        self.invalidate_snapshot_cache().await;
-        res
+            .map_err(map_fs_err)
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> BashkitResult<()> {
         let from_abs = Self::norm_abs(from);
         let to_abs = Self::norm_abs(to);
-        self.record_parent_dirs(&to_abs);
-        let res = self
-            .turn
+        self.turn
             .rename_file(&from_abs, &to_abs, true, None)
             .await
-            .map_err(map_fs_err);
-        self.invalidate_snapshot_cache().await;
-        res
+            .map_err(map_fs_err)
     }
 
     async fn symlink(&self, target: &Path, link: &Path) -> BashkitResult<()> {
         let link_abs = Self::norm_abs(link);
         let target_str = target.to_string_lossy().into_owned();
-        self.record_parent_dirs(&link_abs);
-        let res = self
-            .turn
+        self.turn
             .write_file(
                 &link_abs,
                 target_str.clone().into_bytes(),
@@ -463,37 +287,30 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err);
-        self.invalidate_snapshot_cache().await;
-        res
+            .map_err(map_fs_err)
     }
 
     async fn read_link(&self, path: &Path) -> BashkitResult<PathBuf> {
         let abs = Self::norm_abs(path);
-        let rel = abs.trim_start_matches('/');
-        let files = self.turn.list_files(Some(rel)).await.map_err(map_fs_err)?;
-        let entry = files
-            .into_iter()
-            .find(|f| f.path == rel)
-            .ok_or_else(|| IoError::new(ErrorKind::NotFound, "not found"))?;
-        let target = entry
-            .symlink_target
-            .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "not a symlink"))?;
-        Ok(PathBuf::from(target))
+        match self.turn.shell_read_link(&abs).await {
+            Ok(Some(target)) => Ok(PathBuf::from(target)),
+            Ok(None) => Err(IoError::new(ErrorKind::NotFound, "not found").into()),
+            Err(BrainFsError::InvalidArgument(msg)) if msg == "not a symlink" => {
+                Err(IoError::new(ErrorKind::InvalidInput, "not a symlink").into())
+            }
+            Err(e) => Err(map_fs_err(e)),
+        }
     }
 
     async fn chmod(&self, path: &Path, mode: u32) -> BashkitResult<()> {
         let abs = Self::norm_abs(path);
-        let rel = abs.trim_start_matches('/');
-        let files = self.turn.list_files(Some(rel)).await.map_err(map_fs_err)?;
-        if let Some(entry) = files.into_iter().find(|f| f.path == rel)
-            && entry.symlink_target.is_some()
+        if let Some(info) = self.turn.shell_stat(&abs).await.map_err(map_fs_err)?
+            && info.kind == ShellEntryKind::Symlink
         {
             return Ok(());
         }
         let bytes = self.turn.read_file(&abs).await.map_err(map_fs_err)?;
-        let res = self
-            .turn
+        self.turn
             .write_file(
                 &abs,
                 bytes,
@@ -504,9 +321,7 @@ impl FsBackend for TurnFsBackend {
                 },
             )
             .await
-            .map_err(map_fs_err);
-        self.invalidate_snapshot_cache().await;
-        res
+            .map_err(map_fs_err)
     }
 }
 

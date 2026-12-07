@@ -90,6 +90,22 @@ if (claim) {
 
 If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
 
+### Batch reads and writes (`readFiles` and `writeFiles`)
+
+When hydrating or staging many files in one turn, `fs.readFiles(paths)`, `turn.readFiles(paths)`, and `turn.writeFiles(items)` collapse SQL queries and N-API crossings into single-round-trip bulk operations while preserving symlink resolution, projection routing, and Compare-And-Set tracking:
+
+```ts
+const turn = fs.beginTurn({ sessionId: "agent-a", turnId: "turn-02" });
+
+await turn.writeFiles([
+  { path: "src/index.ts", content: 'export * from "./math.js";\n' },
+  { path: "src/math.ts", content: "export const add = (a: number, b: number) => a + b;\n" },
+]);
+
+const [indexBuf, mathBuf] = await turn.readFiles(["src/index.ts", "src/math.ts"]);
+await turn.commit("batch stage index and math modules");
+```
+
 ## Projected files and secret-zero host tools (`ProjectionProvider`)
 
 Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:

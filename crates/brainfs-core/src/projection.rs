@@ -122,6 +122,35 @@ impl ProjectionRegistry {
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
+
+    /// Returns `true` if `abs_path` is inside a registered projection OR is an ancestor directory
+    /// of any registered projection prefix.
+    pub fn may_overlap(&self, abs_path: &str) -> bool {
+        if self.providers.is_empty() {
+            return false;
+        }
+        if abs_path == "/" {
+            return true;
+        }
+        for (prefix, _) in &self.providers {
+            if abs_path == prefix {
+                return true;
+            }
+            if abs_path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+            {
+                return true;
+            }
+            if prefix
+                .strip_prefix(abs_path)
+                .is_some_and(|r| r.starts_with('/'))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub struct InMemoryMapProjection {

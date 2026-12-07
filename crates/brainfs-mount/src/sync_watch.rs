@@ -747,6 +747,38 @@ impl WorkspaceStagingDaemon {
             }
         }
 
+        // Pre-warm uncached blobs in bounded parallel (`16` concurrent fetches) when eager
+        // hydration is requested (`lazy_hydrate == false`) so `brainfs sync` over multi-thousand
+        // file workspaces does not serialize HTTP blob fetches one-by-one.
+        if !lazy_hydrate {
+            use futures_util::StreamExt;
+
+            let ram_limit = self.core.cache().in_ram_limit();
+            let mut to_prefetch = BTreeSet::new();
+            for entry in &snapshot.entries {
+                if entry.symlink_target.is_none()
+                    && entry.byte_size <= ram_limit
+                    && validate_rel_segments(&entry.path).is_ok()
+                    && self.core.cache().get_if_cached(&entry.sha256).is_none()
+                {
+                    to_prefetch.insert(entry.sha256.clone());
+                }
+            }
+            if !to_prefetch.is_empty() {
+                let mut stream = futures_util::stream::iter(to_prefetch.into_iter().map(|sha| {
+                    let client = self.client.clone();
+                    async move {
+                        let res = client.fetch_blob_bytes(&sha, None).await;
+                        (sha, res)
+                    }
+                }))
+                .buffer_unordered(16);
+                while let Some((sha, Ok(bytes))) = stream.next().await {
+                    let _ = self.core.cache().put_clean_blob(&sha, bytes);
+                }
+            }
+        }
+
         for entry in &snapshot.entries {
             if validate_rel_segments(&entry.path).is_err() {
                 continue;

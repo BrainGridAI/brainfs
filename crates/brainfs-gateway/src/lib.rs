@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use brainfs_core::BrainFsError;
 use brainfs_core::projection::{ProjectionEntry, ProjectionRegistry};
 use brainfs_core::store::{
-    BrainFsStore, CommitTurnInput, FileEntry, ObjectStoreBackend, RawMutation,
+    BrainFsStore, CommitTurnInput, FileEntry, GatewayBlobLookup, ObjectStoreBackend, RawMutation,
 };
 use brainfs_core::vfs::{MODE_FILE_DEFAULT, MODE_SYMLINK, PathViolationContext, to_abs_path};
 use bytes::Bytes;
@@ -29,13 +29,13 @@ use crate::sse::{CommitBroadcaster, SseByteStream, SseStreamParams, build_sse_co
 pub use crate::token::{
     AccessTokenClaims, GatewayAuthError, MintTokenOptions, MintedSessionTokens, RefreshTokenClaims,
     RefreshedTokenResponse, extract_bearer_token, mint_session_tokens, refresh_access_token,
-    verify_access_token_active,
+    verify_access_token_active, verify_access_token_stateless,
 };
 
 type SessionPutBlobMap = BTreeMap<(String, String, String), std::time::Instant>;
 
 #[derive(Clone)]
-pub struct GatewayService {
+struct GatewayCore {
     store: Arc<dyn BrainFsStore>,
     object_store: Option<Arc<dyn ObjectStoreBackend>>,
     signing_secret: Arc<Vec<u8>>,
@@ -47,32 +47,13 @@ pub struct GatewayService {
     test_clock_epoch_secs: Arc<RwLock<Option<i64>>>,
 }
 
-impl GatewayService {
-    pub fn new(
-        store: Arc<dyn BrainFsStore>,
-        object_store: Option<Arc<dyn ObjectStoreBackend>>,
-        signing_secret: impl Into<Vec<u8>>,
-        default_max_bytes: u64,
-    ) -> Result<Self, BrainFsError> {
-        let secret = signing_secret.into();
-        if secret.len() < 16 {
-            return Err(BrainFsError::InvalidArgument(
-                "gateway signing secret must be at least 16 bytes".to_string(),
-            ));
-        }
-        Ok(Self {
-            store,
-            object_store,
-            signing_secret: Arc::new(secret),
-            default_max_bytes,
-            broadcaster: CommitBroadcaster::new(),
-            projections_by_workspace: Arc::new(RwLock::new(BTreeMap::new())),
-            global_projections: Arc::new(RwLock::new(ProjectionRegistry::new())),
-            session_put_blobs: Arc::new(RwLock::new(BTreeMap::new())),
-            test_clock_epoch_secs: Arc::new(RwLock::new(None)),
-        })
-    }
+#[derive(Clone)]
+pub struct GatewayService {
+    core: GatewayCore,
+    router: Router,
+}
 
+impl GatewayCore {
     fn record_session_put_blob(&self, workspace_id: &str, session_id: &str, sha256: &str) {
         let now = std::time::Instant::now();
         let mut guard = self
@@ -105,48 +86,12 @@ impl GatewayService {
         ))
     }
 
-    pub fn store(&self) -> &Arc<dyn BrainFsStore> {
-        &self.store
-    }
-
-    pub fn broadcaster(&self) -> &CommitBroadcaster {
-        &self.broadcaster
-    }
-
-    pub fn set_test_clock_epoch_secs(&self, epoch_secs: Option<i64>) {
-        let mut guard = self
-            .test_clock_epoch_secs
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = epoch_secs;
-    }
-
     pub fn now_epoch_secs(&self) -> i64 {
         let guard = self
             .test_clock_epoch_secs
             .read()
             .unwrap_or_else(|e| e.into_inner());
         guard.unwrap_or_else(|| Utc::now().timestamp())
-    }
-
-    pub fn set_workspace_projections(
-        &self,
-        workspace_id: impl Into<String>,
-        registry: ProjectionRegistry,
-    ) {
-        let mut guard = self
-            .projections_by_workspace
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(workspace_id.into(), registry);
-    }
-
-    pub fn set_global_projections(&self, registry: ProjectionRegistry) {
-        let mut guard = self
-            .global_projections
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = registry;
     }
 
     fn projections_for(&self, workspace_id: &str) -> ProjectionRegistry {
@@ -163,6 +108,132 @@ impl GatewayService {
             .clone()
     }
 
+    async fn get_or_ensure_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<brainfs_core::store::WorkspaceStat, BrainFsError> {
+        if let Some(ws) = self.store.get_workspace(workspace_id).await? {
+            return Ok(ws);
+        }
+        self.store
+            .ensure_workspace(workspace_id, self.default_max_bytes)
+            .await
+    }
+
+    async fn open_sse_stream_core(
+        &self,
+        headers: &HeaderMap,
+        query_workspace_id: Option<&str>,
+        last_event_id: Option<i64>,
+    ) -> Result<SseByteStream, GatewayAuthError> {
+        let bearer = extract_bearer_token(headers)?;
+        let claims = verify_access_token_active(
+            self.store.as_ref(),
+            &self.signing_secret,
+            &bearer,
+            self.now_epoch_secs(),
+            query_workspace_id,
+        )
+        .await?;
+        let policy = claims.build_policy().map_err(|e| {
+            GatewayAuthError::forbidden("invalid_policy", format!("invalid token policy: {e}"))
+        })?;
+
+        let header_last_id = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let since = last_event_id.or(header_last_id).unwrap_or(0);
+
+        let core_for_clock = self.clone();
+        let now_fn = Arc::new(move || core_for_clock.now_epoch_secs());
+
+        Ok(build_sse_commit_stream(
+            &self.broadcaster,
+            SseStreamParams {
+                store: Arc::clone(&self.store),
+                workspace_id: claims.workspace_id,
+                session_id: claims.session_id,
+                token_exp: claims.exp,
+                now_fn,
+                policy,
+                since_commit_id: since,
+            },
+        ))
+    }
+}
+
+impl GatewayService {
+    pub fn new(
+        store: Arc<dyn BrainFsStore>,
+        object_store: Option<Arc<dyn ObjectStoreBackend>>,
+        signing_secret: impl Into<Vec<u8>>,
+        default_max_bytes: u64,
+    ) -> Result<Self, BrainFsError> {
+        let secret = signing_secret.into();
+        if secret.len() < 16 {
+            return Err(BrainFsError::InvalidArgument(
+                "gateway signing secret must be at least 16 bytes".to_string(),
+            ));
+        }
+        let core = GatewayCore {
+            store,
+            object_store,
+            signing_secret: Arc::new(secret),
+            default_max_bytes,
+            broadcaster: CommitBroadcaster::new(),
+            projections_by_workspace: Arc::new(RwLock::new(BTreeMap::new())),
+            global_projections: Arc::new(RwLock::new(ProjectionRegistry::new())),
+            session_put_blobs: Arc::new(RwLock::new(BTreeMap::new())),
+            test_clock_epoch_secs: Arc::new(RwLock::new(None)),
+        };
+        let router = build_gateway_router(core.clone());
+        Ok(Self { core, router })
+    }
+
+    pub fn store(&self) -> &Arc<dyn BrainFsStore> {
+        &self.core.store
+    }
+
+    pub fn broadcaster(&self) -> &CommitBroadcaster {
+        &self.core.broadcaster
+    }
+
+    pub fn set_test_clock_epoch_secs(&self, epoch_secs: Option<i64>) {
+        let mut guard = self
+            .core
+            .test_clock_epoch_secs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = epoch_secs;
+    }
+
+    pub fn now_epoch_secs(&self) -> i64 {
+        self.core.now_epoch_secs()
+    }
+
+    pub fn set_workspace_projections(
+        &self,
+        workspace_id: impl Into<String>,
+        registry: ProjectionRegistry,
+    ) {
+        let mut guard = self
+            .core
+            .projections_by_workspace
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(workspace_id.into(), registry);
+    }
+
+    pub fn set_global_projections(&self, registry: ProjectionRegistry) {
+        let mut guard = self
+            .core
+            .global_projections
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = registry;
+    }
+
     pub async fn mint_token(
         &self,
         mut opts: MintTokenOptions,
@@ -170,7 +241,7 @@ impl GatewayService {
         if opts.now_epoch_secs.is_none() {
             opts.now_epoch_secs = Some(self.now_epoch_secs());
         }
-        mint_session_tokens(self.store.as_ref(), &self.signing_secret, opts).await
+        mint_session_tokens(self.core.store.as_ref(), &self.core.signing_secret, opts).await
     }
 
     pub async fn revoke_session(
@@ -178,29 +249,14 @@ impl GatewayService {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<bool, BrainFsError> {
-        self.store
+        self.core
+            .store
             .revoke_gateway_session(workspace_id, session_id)
             .await
     }
 
     pub fn router(&self) -> Router {
-        Router::new()
-            .route("/healthz", get(handle_healthz))
-            .route("/health", get(handle_healthz))
-            .route("/api/health", get(handle_healthz))
-            .route("/v1/token/refresh", post(handle_token_refresh))
-            .route("/v1/tree", get(handle_get_tree))
-            .route(
-                "/v1/blobs/{sha256}",
-                get(handle_get_blob).put(handle_put_blob),
-            )
-            .route("/v1/commits", post(handle_post_commits))
-            .route("/v1/projections/invoke", post(handle_invoke_projection))
-            .route("/v1/projections/read", get(handle_read_projection))
-            .route("/v1/projections/write", put(handle_write_projection))
-            .route("/v1/events", get(handle_get_events))
-            .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
-            .with_state(self.clone())
+        self.router.clone()
     }
 
     /// Dispatches any non-streaming HTTP request in memory via `tower::ServiceExt::oneshot`.
@@ -220,13 +276,14 @@ impl GatewayService {
             .map_err(|e| BrainFsError::InvalidArgument(format!("invalid HTTP request: {e}")))?;
 
         let resp = self
-            .router()
+            .router
+            .clone()
             .oneshot(req)
             .await
             .map_err(|e| BrainFsError::Storage(format!("gateway dispatch failed: {e}")))?;
 
         let status = resp.status().as_u16();
-        let mut resp_headers = Vec::new();
+        let mut resp_headers = Vec::with_capacity(resp.headers().len());
         for (k, v) in resp.headers() {
             if let Ok(val) = v.to_str() {
                 resp_headers.push((k.as_str().to_string(), val.to_string()));
@@ -253,40 +310,9 @@ impl GatewayService {
         query_workspace_id: Option<&str>,
         last_event_id: Option<i64>,
     ) -> Result<SseByteStream, GatewayAuthError> {
-        let bearer = extract_bearer_token(headers)?;
-        let claims = verify_access_token_active(
-            self.store.as_ref(),
-            &self.signing_secret,
-            &bearer,
-            self.now_epoch_secs(),
-            query_workspace_id,
-        )
-        .await?;
-        let policy = claims.build_policy().map_err(|e| {
-            GatewayAuthError::forbidden("invalid_policy", format!("invalid token policy: {e}"))
-        })?;
-
-        let header_last_id = headers
-            .get("last-event-id")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<i64>().ok());
-        let since = last_event_id.or(header_last_id).unwrap_or(0);
-
-        let svc_for_clock = self.clone();
-        let now_fn = Arc::new(move || svc_for_clock.now_epoch_secs());
-
-        Ok(build_sse_commit_stream(
-            &self.broadcaster,
-            SseStreamParams {
-                store: Arc::clone(&self.store),
-                workspace_id: claims.workspace_id,
-                session_id: claims.session_id,
-                token_exp: claims.exp,
-                now_fn,
-                policy,
-                since_commit_id: since,
-            },
-        ))
+        self.core
+            .open_sse_stream_core(headers, query_workspace_id, last_event_id)
+            .await
     }
 
     /// Binds an HTTP/1.1 Axum server on `bind_addr` (for `brainfs serve` and integration servers).
@@ -300,7 +326,7 @@ impl GatewayService {
         let local_addr = listener
             .local_addr()
             .map_err(|e| BrainFsError::Storage(format!("local_addr failed: {e}")))?;
-        let router = self.router();
+        let router = self.router.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, router)
@@ -311,6 +337,26 @@ impl GatewayService {
         });
         Ok((local_addr, shutdown_tx))
     }
+}
+
+fn build_gateway_router(core: GatewayCore) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/health", get(handle_healthz))
+        .route("/api/health", get(handle_healthz))
+        .route("/v1/token/refresh", post(handle_token_refresh))
+        .route("/v1/tree", get(handle_get_tree))
+        .route(
+            "/v1/blobs/{sha256}",
+            get(handle_get_blob).put(handle_put_blob),
+        )
+        .route("/v1/commits", post(handle_post_commits))
+        .route("/v1/projections/invoke", post(handle_invoke_projection))
+        .route("/v1/projections/read", get(handle_read_projection))
+        .route("/v1/projections/write", put(handle_write_projection))
+        .route("/v1/events", get(handle_get_events))
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
+        .with_state(core)
 }
 
 #[derive(Debug, Clone)]
@@ -448,8 +494,37 @@ async fn handle_healthz() -> Response {
     )
 }
 
+fn matches_prefix_rel(path: &str, prefix_rel: Option<&str>) -> bool {
+    match prefix_rel {
+        Some(pfx) if !pfx.is_empty() => {
+            let exact = pfx.trim_end_matches('/');
+            path == exact
+                || path
+                    .strip_prefix(exact)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+        _ => true,
+    }
+}
+
+fn preparse_bounded_range(raw: &str) -> Option<(u64, u64)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_trim = start_s.trim();
+    let end_trim = end_s.trim();
+    if start_trim.is_empty() || end_trim.is_empty() {
+        return None;
+    }
+    let start: u64 = start_trim.parse().ok()?;
+    let end: u64 = end_trim.parse().ok()?;
+    if end < start || end.saturating_sub(start) > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some((start, end))
+}
+
 async fn handle_token_refresh(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -485,7 +560,7 @@ async fn handle_token_refresh(
 }
 
 async fn handle_get_tree(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     Query(query): Query<TreeQuery>,
 ) -> Response {
@@ -519,21 +594,8 @@ async fn handle_get_tree(
         _ => None,
     };
 
-    let ws_stat = match svc
-        .store
-        .ensure_workspace(&claims.workspace_id, svc.default_max_bytes)
-        .await
-    {
+    let mut ws_stat = match svc.get_or_ensure_workspace(&claims.workspace_id).await {
         Ok(s) => s,
-        Err(err) => return brainfs_error_response(err),
-    };
-
-    let all_entries = match svc
-        .store
-        .list_files(&claims.workspace_id, prefix_rel.as_deref())
-        .await
-    {
-        Ok(list) => list,
         Err(err) => return brainfs_error_response(err),
     };
 
@@ -541,13 +603,15 @@ async fn handle_get_tree(
         .since_commit
         .is_none_or(|since| since <= 0 || since <= ws_stat.pruned_through_commit_id);
 
+    let mut entries = Vec::new();
     let mut deleted_paths = Vec::new();
+
     if let Some(since) = query.since_commit
         && !full_snapshot
+        && since < ws_stat.head_commit_id
     {
-        let live_set: std::collections::BTreeSet<&str> =
-            all_entries.iter().map(|e| e.path.as_str()).collect();
-        let mut removed = std::collections::BTreeSet::new();
+        let mut candidate_paths = std::collections::BTreeSet::new();
+        let mut removed_candidates = std::collections::BTreeSet::new();
         let mut cursor = since;
         loop {
             let events = match svc
@@ -567,58 +631,86 @@ async fn handle_get_tree(
                     cursor = ev.commit_id;
                 }
                 for ch in ev.changes {
-                    if ch.op == "delete" && !live_set.contains(ch.path.as_str()) {
-                        removed.insert(ch.path);
+                    if ch.op == "delete" {
+                        removed_candidates.insert(ch.path.clone());
                     } else if ch.op == "rename"
                         && let Some(prev) = ch.previous_path
-                        && !live_set.contains(prev.as_str())
                     {
-                        removed.insert(prev);
+                        candidate_paths.insert(prev.clone());
+                        removed_candidates.insert(prev);
                     }
+                    candidate_paths.insert(ch.path);
                 }
             }
             if batch_len < 1024 {
                 break;
             }
         }
+
         // Re-check pruned watermark AFTER reading commits_since so a concurrent GC prune
         // during incremental replay upgrades cleanly to a full snapshot instead of losing deletes.
-        if let Ok(Some(ws_after)) = svc.store.get_workspace(&claims.workspace_id).await
-            && since <= ws_after.pruned_through_commit_id
-        {
-            full_snapshot = true;
-        } else {
-            for p in removed {
-                let prefix_ok = match &prefix_rel {
-                    Some(pfx) => {
-                        let exact = pfx.trim_end_matches('/');
-                        p == exact
-                            || p.strip_prefix(exact)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                    }
-                    None => true,
-                };
-                if prefix_ok
+        if let Ok(Some(ws_after)) = svc.store.get_workspace(&claims.workspace_id).await {
+            if ws_after.head_commit_id > ws_stat.head_commit_id {
+                ws_stat = ws_after.clone();
+            }
+            if since <= ws_after.pruned_through_commit_id {
+                full_snapshot = true;
+            }
+        }
+
+        if !full_snapshot && !candidate_paths.is_empty() {
+            let cand_vec: Vec<String> = candidate_paths.into_iter().collect();
+            let live_batch = match svc
+                .store
+                .get_files_batch(&claims.workspace_id, &cand_vec)
+                .await
+            {
+                Ok(list) => list,
+                Err(err) => return brainfs_error_response(err),
+            };
+            let live_map: BTreeMap<String, FileEntry> = live_batch.into_iter().collect();
+
+            for p in removed_candidates {
+                if !live_map.contains_key(&p)
+                    && matches_prefix_rel(&p, prefix_rel.as_deref())
                     && (!policy.is_read_restricted() || policy.check_read(&to_abs_path(&p)).is_ok())
                 {
                     deleted_paths.push(p);
                 }
             }
+
+            for (_, e) in live_map {
+                if e.commit_id > since
+                    && matches_prefix_rel(&e.path, prefix_rel.as_deref())
+                    && (!policy.is_read_restricted()
+                        || policy.check_read(&to_abs_path(&e.path)).is_ok())
+                {
+                    entries.push(e);
+                }
+            }
         }
     }
 
-    let mut entries = all_entries;
-    if let Some(since) = query.since_commit
-        && !full_snapshot
-    {
-        entries.retain(|e| e.commit_id > since);
-    }
-    if policy.is_read_restricted() {
-        entries.retain(|e| policy.check_read(&to_abs_path(&e.path)).is_ok());
+    if full_snapshot {
+        entries = match svc
+            .store
+            .list_files(&claims.workspace_id, prefix_rel.as_deref())
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => return brainfs_error_response(err),
+        };
+        if policy.is_read_restricted() {
+            entries.retain(|e| policy.check_read(&to_abs_path(&e.path)).is_ok());
+        }
     }
 
     let proj_registry = svc.projections_for(&claims.workspace_id);
-    let mut projections = proj_registry.list_all().await.unwrap_or_default();
+    let mut projections = if proj_registry.is_empty() {
+        Vec::new()
+    } else {
+        proj_registry.list_all().await.unwrap_or_default()
+    };
     if policy.is_read_restricted() {
         projections.retain(|p| policy.check_read(&p.path).is_ok());
     }
@@ -635,7 +727,7 @@ async fn handle_get_tree(
 }
 
 async fn handle_put_blob(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     Path(sha256): Path<String>,
     Query(query): Query<BlobQuery>,
@@ -706,7 +798,7 @@ async fn handle_put_blob(
 }
 
 async fn handle_get_blob(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     Path(sha256): Path<String>,
     Query(query): Query<BlobQuery>,
@@ -715,20 +807,163 @@ async fn handle_get_blob(
         Ok(t) => t,
         Err(err) => return auth_error_response(err),
     };
-    let claims = match verify_access_token_active(
-        svc.store.as_ref(),
+    let now_epoch = svc.now_epoch_secs();
+    let claims = match verify_access_token_stateless(
         &svc.signing_secret,
         &bearer,
-        svc.now_epoch_secs(),
+        now_epoch,
         query.workspace_id.as_deref(),
-    )
-    .await
-    {
+    ) {
         Ok(c) => c,
         Err(err) => return auth_error_response(err),
     };
 
-    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+    let valid_sha = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+    let policy = match claims.build_policy() {
+        Ok(p) => p,
+        Err(err) => return brainfs_error_response(err),
+    };
+
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // 1-RTT combined session-verification + blob-read fast path when token has unrestricted
+    // read roots, valid 64-hex digest, and either full GET or bounded `bytes=start-end` Range.
+    if valid_sha && !policy.is_read_restricted() {
+        if range_header.is_none() {
+            match svc
+                .store
+                .read_gateway_blob(
+                    &claims.workspace_id,
+                    &claims.session_id,
+                    now_epoch,
+                    &sha256,
+                    None,
+                    svc.object_store.as_deref(),
+                )
+                .await
+            {
+                Ok(GatewayBlobLookup::SessionMissing) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "invalid_token",
+                        "gateway session does not exist",
+                    ));
+                }
+                Ok(GatewayBlobLookup::SessionRevoked) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "session_revoked",
+                        "gateway session has been revoked",
+                    ));
+                }
+                Ok(GatewayBlobLookup::SessionExpired) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "session_max_exceeded",
+                        "gateway session exceeded max_session_secs",
+                    ));
+                }
+                Ok(GatewayBlobLookup::BlobNotFound) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        &format!("blob '{sha256}' not found"),
+                    );
+                }
+                Ok(GatewayBlobLookup::Found { bytes, .. }) => {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::ETAG, format!("\"{sha256}\""))
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                Err(err) => return brainfs_error_response(err),
+            }
+        }
+
+        if let Some(ref raw_range) = range_header
+            && let Some((req_start, req_end)) = preparse_bounded_range(raw_range)
+        {
+            match svc
+                .store
+                .read_gateway_blob(
+                    &claims.workspace_id,
+                    &claims.session_id,
+                    now_epoch,
+                    &sha256,
+                    Some((req_start, req_end)),
+                    svc.object_store.as_deref(),
+                )
+                .await
+            {
+                Ok(GatewayBlobLookup::SessionMissing) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "invalid_token",
+                        "gateway session does not exist",
+                    ));
+                }
+                Ok(GatewayBlobLookup::SessionRevoked) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "session_revoked",
+                        "gateway session has been revoked",
+                    ));
+                }
+                Ok(GatewayBlobLookup::SessionExpired) => {
+                    return auth_error_response(GatewayAuthError::unauthorized(
+                        "session_max_exceeded",
+                        "gateway session exceeded max_session_secs",
+                    ));
+                }
+                Ok(GatewayBlobLookup::BlobNotFound) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        &format!("blob '{sha256}' not found"),
+                    );
+                }
+                Ok(GatewayBlobLookup::Found { total_size, bytes }) => {
+                    let (start, end) = match parse_http_byte_range(raw_range, total_size) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            return error_response(
+                                StatusCode::RANGE_NOT_SATISFIABLE,
+                                "invalid_range",
+                                &msg,
+                            );
+                        }
+                    };
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::ETAG, format!("\"{sha256}\""))
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total_size}"),
+                        )
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                Err(err) => return brainfs_error_response(err),
+            }
+        }
+    }
+
+    if let Err(err) = verify_access_token_active(
+        svc.store.as_ref(),
+        &svc.signing_secret,
+        &bearer,
+        now_epoch,
+        query.workspace_id.as_deref(),
+    )
+    .await
+    {
+        return auth_error_response(err);
+    }
+
+    if !valid_sha {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_argument",
@@ -736,21 +971,20 @@ async fn handle_get_blob(
         );
     }
 
-    let policy = match claims.build_policy() {
-        Ok(p) => p,
-        Err(err) => return brainfs_error_response(err),
-    };
-
-    // When read_roots is restricted, ensure at least one visible file in this workspace
-    // under read_roots references this sha256 BEFORE inspecting blob size or parsing Range.
+    // When read_roots is restricted, query only paths referencing this sha256 via indexed
+    // lookup (`idx_fs_files_sha256`) rather than scanning the entire workspace file table.
     if policy.is_read_restricted() {
-        let files = match svc.store.list_files(&claims.workspace_id, None).await {
-            Ok(f) => f,
+        let paths = match svc
+            .store
+            .list_paths_for_blob(&claims.workspace_id, &sha256)
+            .await
+        {
+            Ok(p) => p,
             Err(err) => return brainfs_error_response(err),
         };
-        let allowed = files
+        let allowed = paths
             .iter()
-            .any(|f| f.sha256 == sha256 && policy.check_read(&to_abs_path(&f.path)).is_ok());
+            .any(|p| policy.check_read(&to_abs_path(p)).is_ok());
         if !allowed {
             return error_response(
                 StatusCode::FORBIDDEN,
@@ -760,8 +994,8 @@ async fn handle_get_blob(
         }
     }
 
-    // Workspace-authorized blob lookup runs BEFORE Range parsing so cross-tenant digests
-    // always return 404 without revealing existence or byte_size via 416 responses.
+    // Fallback for open-ended (`bytes=N-`) or malformed Range headers: authorize first via
+    // `inspect_blob` so cross-tenant digests always return 404 before Range validation.
     let blob_info = match svc.store.inspect_blob(&claims.workspace_id, &sha256).await {
         Ok(Some(info)) => info,
         Ok(None) => {
@@ -773,11 +1007,6 @@ async fn handle_get_blob(
         }
         Err(err) => return brainfs_error_response(err),
     };
-
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
 
     let parsed_range = if let Some(raw_range) = &range_header {
         match parse_http_byte_range(raw_range, blob_info.byte_size) {
@@ -824,7 +1053,7 @@ async fn handle_get_blob(
 }
 
 async fn handle_post_commits(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -861,11 +1090,7 @@ async fn handle_post_commits(
         Err(err) => return brainfs_error_response(err),
     };
 
-    let ws_stat = match svc
-        .store
-        .ensure_workspace(&claims.workspace_id, svc.default_max_bytes)
-        .await
-    {
+    let ws_stat = match svc.get_or_ensure_workspace(&claims.workspace_id).await {
         Ok(s) => s,
         Err(err) => return brainfs_error_response(err),
     };
@@ -879,6 +1104,29 @@ async fn handle_post_commits(
             "blobs upload requires at least one mutation",
         );
     }
+
+    // Batch-fetch any rename/copy source metadata in a single query when `from_path` is used.
+    let mut from_rels_to_fetch = Vec::new();
+    for m in &req.mutations {
+        if let Some(ref fp) = m.from_path
+            && let Ok(rel_from) = policy.check_read(fp)
+        {
+            from_rels_to_fetch.push(rel_from);
+        }
+    }
+    let from_entries_map: BTreeMap<String, FileEntry> = if from_rels_to_fetch.is_empty() {
+        BTreeMap::new()
+    } else {
+        from_rels_to_fetch.sort();
+        from_rels_to_fetch.dedup();
+        svc.store
+            .get_files_batch(&claims.workspace_id, &from_rels_to_fetch)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+
     let mut validated_paths = Vec::with_capacity(req.mutations.len());
     let mut seen_target_paths = std::collections::BTreeSet::new();
     for m in &req.mutations {
@@ -918,8 +1166,7 @@ async fn handle_post_commits(
                 {
                     return brainfs_error_response(err);
                 }
-                if let Ok(Some(src_entry)) =
-                    svc.store.get_file(&claims.workspace_id, &rel_from).await
+                if let Some(src_entry) = from_entries_map.get(&rel_from)
                     && let Some(ref src_sym) = src_entry.symlink_target
                 {
                     // Validate symlink target at source (for read_roots) AND at destination `rel_path`
@@ -978,8 +1225,8 @@ async fn handle_post_commits(
         validated_paths.push((rel_path, norm_from));
     }
 
-    // Decode & quota-check explicit deduplicated blobs before staging
-    let mut staged_in_req = std::collections::BTreeSet::new();
+    // Decode & quota-check explicit deduplicated blobs in memory before batch staging
+    let mut staged_in_req: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for upload in &req.blobs {
         let raw_bytes = match BASE64_STD.decode(&upload.content_base64) {
             Ok(b) => b,
@@ -996,31 +1243,19 @@ async fn handle_post_commits(
                 max_bytes: ws_stat.max_bytes,
             });
         }
-        let staged = match svc
-            .store
-            .stage_blob(
-                &claims.workspace_id,
-                &raw_bytes,
-                svc.object_store.as_deref(),
-            )
-            .await
-        {
-            Ok(info) => info,
-            Err(err) => return brainfs_error_response(err),
-        };
+        let actual_sha = brainfs_core::vfs::sha256_hex(&raw_bytes);
         if let Some(expected_sha) = &upload.sha256
-            && &staged.sha256 != expected_sha
+            && &actual_sha != expected_sha
         {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_argument",
                 &format!(
-                    "uploaded blob sha256 mismatch: expected {expected_sha}, got {}",
-                    staged.sha256
+                    "uploaded blob sha256 mismatch: expected {expected_sha}, got {actual_sha}"
                 ),
             );
         }
-        staged_in_req.insert(staged.sha256);
+        staged_in_req.insert(actual_sha, raw_bytes);
     }
 
     let readable_shas = if policy.is_read_restricted() {
@@ -1062,94 +1297,104 @@ async fn handle_post_commits(
             };
 
             if let Some(bytes) = inline_bytes {
-                if bytes.len() as u64 > ws_stat.max_bytes {
+                let actual_len = bytes.len() as u64;
+                if actual_len > ws_stat.max_bytes {
                     return brainfs_error_response(BrainFsError::QuotaExceeded {
                         max_bytes: ws_stat.max_bytes,
                     });
                 }
-                let staged = match svc
-                    .store
-                    .stage_blob(&claims.workspace_id, &bytes, svc.object_store.as_deref())
-                    .await
-                {
-                    Ok(info) => info,
-                    Err(err) => return brainfs_error_response(err),
-                };
+                let actual_sha = brainfs_core::vfs::sha256_hex(&bytes);
                 if let Some(ref exp) = sha256
-                    && exp != &staged.sha256
+                    && exp != &actual_sha
                 {
                     return error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_argument",
                         &format!(
-                            "mutation sha256 mismatch on '{}': expected {exp}, got {}",
-                            m.path, staged.sha256
+                            "mutation sha256 mismatch on '{}': expected {exp}, got {actual_sha}",
+                            m.path
                         ),
                     );
                 }
                 if let Some(client_sz) = byte_size
-                    && client_sz != staged.byte_size
+                    && client_sz != actual_len
                 {
                     return error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_argument",
                         &format!(
-                            "mutation byteSize mismatch on '{}': got {client_sz}, actual {}",
-                            m.path, staged.byte_size
+                            "mutation byteSize mismatch on '{}': got {client_sz}, actual {actual_len}",
+                            m.path
                         ),
                     );
                 }
-                staged_in_req.insert(staged.sha256.clone());
-                sha256 = Some(staged.sha256);
-                byte_size = Some(staged.byte_size);
+                staged_in_req.insert(actual_sha.clone(), bytes);
+                sha256 = Some(actual_sha);
+                byte_size = Some(actual_len);
             } else if let Some(ref existing_sha) = sha256 {
-                if let Some(ref allowed) = readable_shas
-                    && !staged_in_req.contains(existing_sha)
-                    && !allowed.contains(existing_sha)
-                    && !svc.was_put_by_session(
-                        &claims.workspace_id,
-                        &claims.session_id,
-                        existing_sha,
-                    )
-                {
-                    return error_response(
-                        StatusCode::NOT_FOUND,
-                        "not_found",
-                        &format!(
-                            "referenced blob '{existing_sha}' is not readable under session readRoots"
-                        ),
-                    );
-                }
-                match svc
-                    .store
-                    .inspect_blob(&claims.workspace_id, existing_sha)
-                    .await
-                {
-                    Ok(Some(info)) => {
-                        if let Some(client_sz) = byte_size
-                            && client_sz != info.byte_size
-                        {
-                            return error_response(
-                                StatusCode::BAD_REQUEST,
-                                "invalid_argument",
-                                &format!(
-                                    "mutation byteSize mismatch on '{}': got {client_sz}, actual {}",
-                                    m.path, info.byte_size
-                                ),
-                            );
-                        }
-                        byte_size = Some(info.byte_size);
+                if let Some(staged_bytes) = staged_in_req.get(existing_sha) {
+                    let actual_len = staged_bytes.len() as u64;
+                    if let Some(client_sz) = byte_size
+                        && client_sz != actual_len
+                    {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_argument",
+                            &format!(
+                                "mutation byteSize mismatch on '{}': got {client_sz}, actual {actual_len}",
+                                m.path
+                            ),
+                        );
                     }
-                    Ok(None) => {
+                    byte_size = Some(actual_len);
+                } else {
+                    if let Some(ref allowed) = readable_shas
+                        && !allowed.contains(existing_sha)
+                        && !svc.was_put_by_session(
+                            &claims.workspace_id,
+                            &claims.session_id,
+                            existing_sha,
+                        )
+                    {
                         return error_response(
                             StatusCode::NOT_FOUND,
                             "not_found",
                             &format!(
-                                "referenced blob '{existing_sha}' has not been staged in this workspace"
+                                "referenced blob '{existing_sha}' is not readable under session readRoots"
                             ),
                         );
                     }
-                    Err(err) => return brainfs_error_response(err),
+                    match svc
+                        .store
+                        .inspect_blob(&claims.workspace_id, existing_sha)
+                        .await
+                    {
+                        Ok(Some(info)) => {
+                            if let Some(client_sz) = byte_size
+                                && client_sz != info.byte_size
+                            {
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_argument",
+                                    &format!(
+                                        "mutation byteSize mismatch on '{}': got {client_sz}, actual {}",
+                                        m.path, info.byte_size
+                                    ),
+                                );
+                            }
+                            byte_size = Some(info.byte_size);
+                        }
+                        Ok(None) => {
+                            return error_response(
+                                StatusCode::NOT_FOUND,
+                                "not_found",
+                                &format!(
+                                    "referenced blob '{existing_sha}' has not been staged in this workspace"
+                                ),
+                            );
+                        }
+                        Err(err) => return brainfs_error_response(err),
+                    }
                 }
             } else {
                 return error_response(
@@ -1164,7 +1409,7 @@ async fn handle_post_commits(
         } else if m.op == "rename"
             && let Some(ref existing_sha) = sha256
             && let Some(ref allowed) = readable_shas
-            && !staged_in_req.contains(existing_sha)
+            && !staged_in_req.contains_key(existing_sha)
             && !allowed.contains(existing_sha)
             && !svc.was_put_by_session(&claims.workspace_id, &claims.session_id, existing_sha)
         {
@@ -1217,6 +1462,16 @@ async fn handle_post_commits(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("gw-{}", uuid::Uuid::new_v4()));
 
+    let referenced_shas: std::collections::BTreeSet<&str> = raw_mutations
+        .iter()
+        .filter_map(|m| m.sha256.as_deref())
+        .collect();
+    let can_single_rpc = !staged_in_req.is_empty()
+        && staged_in_req.iter().all(|(sha, b)| {
+            b.len() <= brainfs_core::K1_INLINE_BLOB_THRESHOLD
+                && referenced_shas.contains(sha.as_str())
+        });
+
     let commit_input = CommitTurnInput {
         workspace_id: claims.workspace_id.clone(),
         session_id: claims.session_id,
@@ -1228,7 +1483,26 @@ async fn handle_post_commits(
         mutations: raw_mutations,
     };
 
-    match svc.store.commit_turn(commit_input).await {
+    let commit_res = if staged_in_req.is_empty() {
+        svc.store.commit_turn(commit_input).await
+    } else if can_single_rpc {
+        let inline_pairs: Vec<(String, Vec<u8>)> = staged_in_req.into_iter().collect();
+        svc.store
+            .stage_and_commit_turn(commit_input, inline_pairs)
+            .await
+    } else {
+        let uploads: Vec<(String, Vec<u8>)> = staged_in_req.into_iter().collect();
+        if let Err(err) = svc
+            .store
+            .stage_blobs_batch(&claims.workspace_id, &uploads, svc.object_store.as_deref())
+            .await
+        {
+            return brainfs_error_response(err);
+        }
+        svc.store.commit_turn(commit_input).await
+    };
+
+    match commit_res {
         Ok(outcome) => {
             svc.broadcaster
                 .notify_commit(claims.workspace_id, outcome.commit_id);
@@ -1239,7 +1513,7 @@ async fn handle_post_commits(
 }
 
 async fn handle_invoke_projection(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1300,7 +1574,7 @@ async fn handle_invoke_projection(
 }
 
 async fn handle_read_projection(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     Query(query): Query<ReadProjectionQuery>,
 ) -> Response {
@@ -1349,7 +1623,7 @@ async fn handle_read_projection(
 }
 
 async fn handle_write_projection(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1416,12 +1690,12 @@ async fn handle_write_projection(
 }
 
 async fn handle_get_events(
-    State(svc): State<GatewayService>,
+    State(svc): State<GatewayCore>,
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Response {
     let stream = match svc
-        .open_sse_stream(&headers, query.workspace_id.as_deref(), query.last_event_id)
+        .open_sse_stream_core(&headers, query.workspace_id.as_deref(), query.last_event_id)
         .await
     {
         Ok(s) => s,

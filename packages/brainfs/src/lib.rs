@@ -16,7 +16,8 @@ use brainfs_core::search::{
 use brainfs_core::store::{
     BlobInfo, BrainFsStore, CORE_MIGRATION_SQL, CommitTurnInput, CommitTurnOutcome, FileEntry,
     GatewaySessionRecord, GcResult, LocalDirObjectStore, MemoryObjectStore, ObjectStoreBackend,
-    PostgresStore, SEARCH_MIGRATION_SQL, WorkspaceStat, parse_commit_rpc_result,
+    PERF_MIGRATION_SQL, PostgresStore, SEARCH_MIGRATION_SQL, WorkspaceStat,
+    parse_commit_rpc_result,
 };
 use brainfs_core::turn::{BrainFsTurn, WriteFileOptions};
 use brainfs_core::vfs::{WriteRules, sha256_hex};
@@ -432,6 +433,7 @@ impl BrainFsStore for JsDbAdapterStore {
         if with_search {
             self.execute(SEARCH_MIGRATION_SQL, Vec::new()).await?;
         }
+        self.execute(PERF_MIGRATION_SQL, Vec::new()).await?;
         Ok(())
     }
 
@@ -492,7 +494,7 @@ impl BrainFsStore for JsDbAdapterStore {
         let digest = sha256_hex(bytes);
         let byte_size = bytes.len() as u64;
         self.execute(
-            "INSERT INTO fs_workspaces (workspace_id) VALUES ($1) ON CONFLICT (workspace_id) DO NOTHING",
+            "INSERT INTO fs_workspaces (workspace_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1) ON CONFLICT (workspace_id) DO NOTHING",
             vec![json!(workspace_id)],
         )
         .await?;
@@ -1335,7 +1337,7 @@ impl BrainFsStore for JsDbAdapterStore {
         max_expires_at: DateTime<Utc>,
     ) -> std::result::Result<GatewaySessionRecord, BrainFsError> {
         self.execute(
-            "INSERT INTO fs_workspaces (workspace_id) VALUES ($1) ON CONFLICT (workspace_id) DO NOTHING",
+            "INSERT INTO fs_workspaces (workspace_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1) ON CONFLICT (workspace_id) DO NOTHING",
             vec![json!(workspace_id)],
         )
         .await?;
@@ -1739,6 +1741,12 @@ impl NativeBrainFs {
     }
 
     #[napi]
+    pub async fn read_files(&self, paths: Vec<String>) -> Result<Vec<Buffer>> {
+        let list = self.handle.read_files(&paths).await.map_err(to_napi_err)?;
+        Ok(list.into_iter().map(Buffer::from).collect())
+    }
+
+    #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn write_projection_or_turn(
         &self,
@@ -1885,10 +1893,49 @@ impl NativeBrainFsTurn {
     }
 
     #[napi]
+    pub async fn read_files(&self, paths: Vec<String>) -> Result<Vec<Buffer>> {
+        let list = self.turn.read_files(&paths).await.map_err(to_napi_err)?;
+        Ok(list.into_iter().map(Buffer::from).collect())
+    }
+
+    #[napi]
     pub async fn read_lines(&self, path: String, start_line: u32, end_line: u32) -> Result<String> {
         self.turn
             .read_lines(&path, start_line as usize, end_line as usize)
             .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn try_write_files_sync(&self, paths: Vec<String>, contents: Vec<Buffer>) -> Result<bool> {
+        let items: Vec<(String, Vec<u8>)> = paths
+            .into_iter()
+            .zip(contents.into_iter().map(|b| b.to_vec()))
+            .collect();
+        self.turn.try_write_files_sync(items).map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn try_write_file_sync(
+        &self,
+        path: String,
+        content: Buffer,
+        mode: Option<i32>,
+        symlink_target: Option<String>,
+        check_expected: bool,
+        expected_sha256: Option<String>,
+    ) -> Result<bool> {
+        let opts = WriteFileOptions {
+            mode,
+            symlink_target,
+            expected_sha256: if check_expected {
+                Some(expected_sha256)
+            } else {
+                None
+            },
+        };
+        self.turn
+            .try_write_file_sync(&path, content.to_vec(), opts)
             .map_err(to_napi_err)
     }
 
@@ -1928,6 +1975,21 @@ impl NativeBrainFsTurn {
             .edit_file(&path, &old_text, &new_text)
             .await
             .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn delete_file_sync(
+        &self,
+        path: String,
+        check_expected: bool,
+        expected_sha256: Option<String>,
+    ) -> Result<()> {
+        let exp = if check_expected {
+            Some(expected_sha256)
+        } else {
+            None
+        };
+        self.turn.delete_file_sync(&path, exp).map_err(to_napi_err)
     }
 
     #[napi]

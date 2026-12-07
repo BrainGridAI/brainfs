@@ -472,4 +472,46 @@ describe("BrainFS SDK and core unit contracts", () => {
     expect(cargoLock).not.toMatch(/name\s*=\s*"openssl-sys"/);
     expect(cargoLock).not.toMatch(/name\s*=\s*"native-tls"/);
   });
+
+  it("BFS-7: Batch readFiles and writeFiles preserve overlay isolation, symlink resolution, and CAS semantics", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos" });
+    const seed = fs.beginTurn({ sessionId: "s-batch", turnId: "t-batch-1" });
+    await seed.writeFiles([
+      { path: "pkg/a.ts", content: "export const a = 1;\n" },
+      { path: "pkg/b.ts", content: "export const b = 2;\n" },
+    ]);
+    await seed.writeSymlink("pkg/link_a.ts", "a.ts");
+    await seed.commit("seed batch unit");
+
+    const baseReads = await fs.readFiles(["pkg/b.ts", "pkg/link_a.ts", "pkg/a.ts"]);
+    expect(baseReads.map((x) => x.toString("utf8"))).toEqual([
+      "export const b = 2;\n",
+      "export const a = 1;\n",
+      "export const a = 1;\n",
+    ]);
+
+    const t2 = fs.beginTurn({ sessionId: "s-batch", turnId: "t-batch-2" });
+    const turnReadsBefore = await t2.readFiles(["pkg/a.ts", "pkg/b.ts"]);
+    expect(turnReadsBefore.map((x) => x.toString("utf8"))).toEqual([
+      "export const a = 1;\n",
+      "export const b = 2;\n",
+    ]);
+
+    // Concurrent external modification to pkg/a.ts must trigger CAS conflict on t2 commit
+    await fs.writeFile("pkg/a.ts", "export const a = 999;\n", {
+      sessionId: "intruder",
+      turnId: "intruder-1",
+    });
+
+    await t2.writeFiles([{ path: "pkg/a.ts", content: "export const a = 3;\n" }]);
+    const overlayRead = await t2.readFiles(["pkg/a.ts", "pkg/link_a.ts"]);
+    expect(overlayRead.map((x) => x.toString("utf8"))).toEqual([
+      "export const a = 3;\n",
+      "export const a = 3;\n",
+    ]);
+
+    await expect(t2.commit("must conflict on pkg/a.ts")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+  });
 });

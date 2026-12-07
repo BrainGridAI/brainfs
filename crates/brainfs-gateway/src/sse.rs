@@ -94,25 +94,13 @@ pub fn build_sse_commit_stream(
 
     Box::pin(stream::unfold(initial, |mut st| async move {
         loop {
-            if !is_session_still_active(&st).await {
+            if (st.now_fn)() >= st.token_exp {
                 return None;
             }
 
             if !st.sent_connected_banner {
                 st.sent_connected_banner = true;
-                if st.cursor > 0
-                    && let Ok(Some(ws)) = st.store.get_workspace(&st.workspace_id).await
-                    && st.cursor <= ws.pruned_through_commit_id
-                {
-                    st.cursor = ws.head_commit_id;
-                    let resync_frame = format!(
-                        "event: resync\ndata: {{\"headCommitId\":{}}}\n\n",
-                        ws.head_commit_id
-                    );
-                    st.pending_frames.push_back(Bytes::from(resync_frame));
-                } else {
-                    enqueue_missed_commits(&mut st).await;
-                }
+                enqueue_missed_commits(&mut st).await;
                 let banner = format!(
                     ": connected workspace={} cursor={}\n\n",
                     st.workspace_id, st.cursor
@@ -120,14 +108,34 @@ pub fn build_sse_commit_stream(
                 return Some((Ok(Bytes::from(banner)), st));
             }
 
-            if let Some(frame) = st.pending_frames.pop_front() {
-                return Some((Ok(frame), st));
+            if let Some(first) = st.pending_frames.pop_front() {
+                if st.pending_frames.is_empty() {
+                    return Some((Ok(first), st));
+                }
+                let mut combined = Vec::with_capacity((first.len() * 8).min(65_536));
+                combined.extend_from_slice(&first);
+                while combined.len() < 65_536 {
+                    let Some(next) = st.pending_frames.front() else {
+                        break;
+                    };
+                    if combined.len() + next.len() > 65_536 && !combined.is_empty() {
+                        break;
+                    }
+                    if let Some(frame) = st.pending_frames.pop_front() {
+                        combined.extend_from_slice(&frame);
+                    }
+                }
+                return Some((Ok(Bytes::from(combined)), st));
+            }
+
+            if !is_session_still_active(&st).await {
+                return None;
             }
 
             // Catch up any commits committed either before or since the last poll
             enqueue_missed_commits(&mut st).await;
-            if let Some(frame) = st.pending_frames.pop_front() {
-                return Some((Ok(frame), st));
+            if !st.pending_frames.is_empty() {
+                continue;
             }
 
             tokio::select! {
@@ -180,25 +188,12 @@ async fn is_session_still_active(st: &SseState) -> bool {
 
 async fn enqueue_missed_commits(st: &mut SseState) {
     let start_cursor = st.cursor;
-    if start_cursor > 0
-        && let Ok(Some(ws)) = st.store.get_workspace(&st.workspace_id).await
-        && start_cursor <= ws.pruned_through_commit_id
-    {
-        st.cursor = ws.head_commit_id;
-        let resync_frame = format!(
-            "event: resync\ndata: {{\"headCommitId\":{}}}\n\n",
-            ws.head_commit_id
-        );
-        st.pending_frames.push_back(Bytes::from(resync_frame));
-        return;
-    }
-
     let mut staged_frames = Vec::new();
     let mut next_cursor = start_cursor;
     loop {
         let Ok(events) = st
             .store
-            .commits_since(&st.workspace_id, next_cursor, 256)
+            .commits_since(&st.workspace_id, next_cursor, 1024)
             .await
         else {
             return;
@@ -221,13 +216,13 @@ async fn enqueue_missed_commits(st: &mut SseState) {
                 staged_frames.push(Bytes::from(frame));
             }
         }
-        if batch_len < 256 {
+        if batch_len < 1024 {
             break;
         }
     }
 
-    // Re-check pruned watermark AFTER reading commits_since so a concurrent GC prune
-    // cannot drop intermediate commit events without triggering `event: resync`.
+    // Check pruned watermark AFTER reading commits_since so both initial and concurrent GC
+    // prunes emit `event: resync` in a single workspace check instead of two.
     if start_cursor > 0
         && let Ok(Some(ws_after)) = st.store.get_workspace(&st.workspace_id).await
         && start_cursor <= ws_after.pruned_through_commit_id
