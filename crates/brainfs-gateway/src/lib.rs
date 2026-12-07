@@ -932,7 +932,7 @@ async fn handle_get_blob(
     }
 
     // When read_roots is restricted, query only paths referencing this sha256 via indexed
-    // lookup (`idx_fs_files_sha256`) rather than scanning the entire workspace file table.
+    // lookup (`idx_fs_files_sha256_ws`) rather than scanning the entire workspace file table.
     if policy.is_read_restricted() {
         let paths = match svc
             .store

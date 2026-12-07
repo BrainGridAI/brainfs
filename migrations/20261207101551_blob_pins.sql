@@ -15,6 +15,19 @@ CREATE TABLE IF NOT EXISTS fs_blob_pins (
 
 CREATE INDEX IF NOT EXISTS idx_fs_blob_pins_sha256 ON fs_blob_pins (sha256);
 
+-- A pin authorizes each digest with EXISTS probes on (sha256, workspace_id), and holds blob row
+-- locks while it does. The sha256-only indexes make a probe read every row of every workspace
+-- that names a shared digest; these composites seek one workspace's rows. sha256 stays the
+-- leading column, so every sha256-only lookup (ref_count recompute, GC claim) still uses them.
+CREATE INDEX IF NOT EXISTS idx_fs_files_sha256_ws ON fs_files (sha256, workspace_id);
+DROP INDEX IF EXISTS idx_fs_files_sha256;
+CREATE INDEX IF NOT EXISTS idx_fs_commit_changes_sha256_ws
+  ON fs_commit_changes (sha256, workspace_id) WHERE sha256 IS NOT NULL;
+DROP INDEX IF EXISTS idx_fs_commit_changes_sha256;
+CREATE INDEX IF NOT EXISTS idx_fs_commit_changes_prev_sha256_ws
+  ON fs_commit_changes (previous_sha256, workspace_id) WHERE previous_sha256 IS NOT NULL;
+DROP INDEX IF EXISTS idx_fs_commit_changes_prev_sha256;
+
 -- Lock the rows of p_shas in ascending sha256 order, then set ref_count from a snapshot taken
 -- after the locks are held: files + distinct (commit_id, path) changes + pins.
 CREATE OR REPLACE FUNCTION app_reconcile_blob_refs(p_shas text[])
