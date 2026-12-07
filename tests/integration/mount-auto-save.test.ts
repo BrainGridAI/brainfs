@@ -639,7 +639,12 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
   });
 
   describe("BFS-17 AC9: A value out of range is refused", () => {
-    it.each(["3600001", "-1", "abc", "1.5"])("BFS-17 AC9: --auto-sync-ms %s", async (value) => {
+    it.each([
+      { n: 1, value: "3600001" },
+      { n: 2, value: "-1" },
+      { n: 3, value: "abc" },
+      { n: 4, value: "1.5" },
+    ])("BFS-17 AC9.$n: --auto-sync-ms $value", async ({ value }) => {
       await withMount(h, "ac9", { mountFlags: null }, async (m) => {
         const res = await m.cli("mount", "--daemon", "--auto-sync-ms", value, m.dir);
         expect(res.code).toBe(2);
@@ -810,22 +815,28 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
-  it("BFS-17 AC13: Only the token's workspace receives the save", async () => {
-    const rivalWs = `rival-ac13-${randomUUID().slice(0, 6)}`;
-    const rival = await BrainFs.open({ workspaceId: rivalWs, databaseUrl });
-    const seed = rival.beginTurn({ sessionId: "seed", turnId: "t1" });
-    await seed.writeFile("README.md", "# rival\n");
-    await seed.commit("seed rival");
-    const rivalHead = (await rival.stat()).headCommitId;
+  describe("BFS-17 AC13: Only the token's workspace receives the save", () => {
+    it.each([
+      { n: 1, reader: "kernos" },
+      { n: 2, reader: "rival" },
+    ])("BFS-17 AC13.$n: a host handle for $reader", async ({ n, reader }) => {
+      const rivalWs = `rival-ac13-${randomUUID().slice(0, 6)}`;
+      const rival = await BrainFs.open({ workspaceId: rivalWs, databaseUrl });
+      const seed = rival.beginTurn({ sessionId: "seed", turnId: "t1" });
+      await seed.writeFile("README.md", "# rival\n");
+      await seed.commit("seed rival");
+      const rivalHead = (await rival.stat()).headCommitId;
 
-    await withMount(h, "ac13", {}, async (m) => {
-      await m.write("secret/plan.md", "kernos plan\n");
-      await sleep(2500);
-      // AC13.1: the token's workspace reads the new file.
-      expect(await m.workspaceText("secret/plan.md")).toBe("kernos plan\n");
-      // AC13.2: the other workspace does not.
-      expect(await rival.statFile("secret/plan.md")).toBeNull();
-      expect((await rival.stat()).headCommitId).toBe(rivalHead);
+      await withMount(h, `ac13-${n}`, {}, async (m) => {
+        await m.write("secret/plan.md", "kernos plan\n");
+        await sleep(2500);
+        if (reader === "kernos") {
+          expect(await m.workspaceText("secret/plan.md")).toBe("kernos plan\n");
+        } else {
+          expect(await rival.statFile("secret/plan.md")).toBeNull();
+        }
+        expect((await rival.stat()).headCommitId).toBe(rivalHead);
+      });
     });
   });
 
