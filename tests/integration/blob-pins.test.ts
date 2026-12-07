@@ -263,7 +263,7 @@ async function expectSdkError(
   return err;
 }
 
-async function expectRefFormula(sha: string, pins: number): Promise<void> {
+async function expectRefFormula(sha: string, pins?: number): Promise<void> {
   const [r] = await q<{ rc: number; files: number; changes: number; pins: number }>(
     `SELECT b.ref_count::int AS rc,
             (SELECT count(*) FROM fs_files f WHERE f.sha256 = $1)::int AS files,
@@ -277,8 +277,8 @@ async function expectRefFormula(sha: string, pins: number): Promise<void> {
     [sha],
   );
   expect(r).toBeDefined();
-  expect(r?.pins).toBe(pins);
-  expect(r?.rc).toBe(pins + (r?.files ?? 0) + (r?.changes ?? 0));
+  if (pins !== undefined) expect(r?.pins).toBe(pins);
+  expect(r?.rc, `ref_count of ${sha}`).toBe((r?.pins ?? 0) + (r?.files ?? 0) + (r?.changes ?? 0));
 }
 
 function gatewayFor(fs: BrainFs, extra: BrainFs[] = []): GatewayFetchHandler {
@@ -1159,6 +1159,380 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
     }
   });
 
-  // Kept for the C3 scenarios of this file.
-  void BIG_SIZE;
+  describe("R14 and R15 Stage and read pinned blobs by scope", () => {
+    for (const [row, kind] of [
+      [1, "databaseUrl"],
+      [2, "dbAdapter"],
+    ] as const) {
+      it(`BFS-15 AC26.${row}: ${kind} a new workspace restores pinned files with no byte copy`, async () => {
+        const id = uid();
+        const ws1 = await openFs(kind, `ws_1-${id}`);
+        const scope = `braingit:t1:repo1-${id}`;
+        const bigBytes = randomBytes(BIG_SIZE);
+        const smallBytes = randomBytes(1024);
+        const b = sha256Hex(bigBytes);
+        const a = sha256Hex(smallBytes);
+        await commitFiles(ws1, { "src/big.bin": bigBytes, "src/a.txt": smallBytes });
+        await ws1.pinBlobs(scope, [a, b]);
+        await deleteWorkspaceRow(ws1.workspaceId);
+        objectStore.resetCounts();
+
+        const ws2 = await openFs(kind, `ws_2-${id}`);
+        expect(await ws2.stagePinnedBlobs(scope, [b, a])).toEqual({ staged: 2 });
+        const gw = gatewayFor(ws2);
+        const res = await commitByDigest(gw, await tokenFor(gw, ws2.workspaceId), [
+          { path: "src/big.bin", sha256: b, byteSize: BIG_SIZE },
+          { path: "src/a.txt", sha256: a, byteSize: 1024 },
+        ]);
+        expect(res.status, await res.clone().text()).toBe(200);
+        const paths = (await ws2.listFiles()).map((f) => f.path).sort();
+        expect(paths).toEqual(expect.arrayContaining(["src/a.txt", "src/big.bin"]));
+        for (const sha of [a, b]) {
+          const rows = await q("SELECT 1 FROM fs_blobs WHERE sha256 = $1", [sha]);
+          expect(rows).toHaveLength(1);
+        }
+        expect({ puts: objectStore.puts, gets: objectStore.gets }).toEqual({ puts: 0, gets: 0 });
+      });
+    }
+
+    type Ac27Ctx = { a: string; b: string; c: string; z: string };
+    const ac27: Array<{
+      row: number;
+      label: string;
+      restricted?: boolean;
+      scope?: (t1: string, t2: string) => string;
+      digests: (c: Ac27Ctx) => string[];
+      claimB?: boolean;
+      result:
+        | { staged: number }
+        | { code: "invalid_argument" }
+        | { notFound: (c: Ac27Ctx) => string[] };
+    }> = [
+      {
+        row: 1,
+        label: "[A, B] returns staged 2",
+        digests: (c) => [c.a, c.b],
+        result: { staged: 2 },
+      },
+      { row: 2, label: "[] returns staged 0", digests: () => [], result: { staged: 0 } },
+      {
+        row: 3,
+        label: "[A, C] fails with blob_not_found [C]",
+        digests: (c) => [c.a, c.c],
+        result: { notFound: (c) => [c.c] },
+      },
+      {
+        row: 4,
+        label: "[Z, A] fails with blob_not_found [Z]",
+        digests: (c) => [c.z, c.a],
+        result: { notFound: (c) => [c.z] },
+      },
+      {
+        row: 5,
+        label: "[A, B with an active GC claim] fails with blob_not_found [B]",
+        digests: (c) => [c.a, c.b],
+        claimB: true,
+        result: { notFound: (c) => [c.b] },
+      },
+      {
+        row: 6,
+        label: "scope t2 with [A] fails with blob_not_found [A]",
+        scope: (_t1, t2) => t2,
+        digests: (c) => [c.a],
+        result: { notFound: (c) => [c.a] },
+      },
+      {
+        row: 7,
+        label: 'a handle with readRoots ["/src"] fails with invalid_argument',
+        restricted: true,
+        digests: (c) => [c.a],
+        result: { code: "invalid_argument" },
+      },
+      {
+        row: 8,
+        label: 'scope " " fails with invalid_argument',
+        scope: () => " ",
+        digests: (c) => [c.a],
+        result: { code: "invalid_argument" },
+      },
+      {
+        row: 9,
+        label: '[A, "ABC"] fails with invalid_argument',
+        digests: (c) => [c.a, "ABC"],
+        result: { code: "invalid_argument" },
+      },
+      {
+        row: 10,
+        label: "10,001 copies of A fail with invalid_argument",
+        digests: (c) => Array.from({ length: 10_001 }, () => c.a),
+        result: { code: "invalid_argument" },
+      },
+    ];
+    for (const r of ac27) {
+      it(`BFS-15 AC27.${r.row}: stagePinnedBlobs ${r.label}`, async () => {
+        const id = uid();
+        const ws1 = await openFs("databaseUrl", `ws_1-${id}`);
+        const t1 = `braingit:t1:repo1-${id}`;
+        const t2 = `braingit:t2:repo9-${id}`;
+        const a = await commitBlob(ws1, "src/a.txt", randomBytes(1024));
+        const b = await commitBlob(ws1, "src/b.bin", randomBytes(OBJECT_SIZE));
+        const c = await commitBlob(ws1, "src/c.txt", randomBytes(512));
+        await ws1.pinBlobs(t1, [a, b]);
+        await ws1.pinBlobs(t2, [c]);
+        if (r.claimB) {
+          await q(
+            "UPDATE fs_blobs SET gc_locked_until = now() + interval '60 seconds' WHERE sha256 = $1",
+            [b],
+          );
+        }
+        const ctx: Ac27Ctx = { a, b, c, z: randomDigest() };
+        const ws2Id = `ws_2-${id}`;
+        const ws2 = await openFs("databaseUrl", ws2Id, r.restricted ? { readRoots: ["/src"] } : {});
+        const call = ws2.stagePinnedBlobs(r.scope ? r.scope(t1, t2) : t1, r.digests(ctx));
+        if ("staged" in r.result) {
+          expect(await call).toEqual({ staged: r.result.staged });
+        } else if ("code" in r.result) {
+          await expectSdkError(call, r.result.code);
+        } else {
+          await expectSdkError(call, "blob_not_found", r.result.notFound(ctx));
+        }
+        const staged = await q<{ sha256: string }>(
+          "SELECT sha256 FROM fs_workspace_blobs WHERE workspace_id = $1 ORDER BY sha256",
+          [ws2Id],
+        );
+        const expected = "staged" in r.result && r.result.staged === 2 ? [a, b].sort() : [];
+        expect(staged.map((s) => s.sha256)).toEqual(expected);
+      });
+    }
+
+    for (const [row, kind] of [
+      [1, "databaseUrl"],
+      [2, "dbAdapter"],
+    ] as const) {
+      it(`BFS-15 AC28.${row}: ${kind} a staged pinned blob survives its unpin until the window ends`, async () => {
+        const id = uid();
+        const ws1 = await openFs(kind, `ws_1-${id}`);
+        const ws2 = await openFs(kind, `ws_2-${id}`);
+        const rival = await openFs(kind, `rival-${id}`);
+        const scope = `braingit:t1:repo1-${id}`;
+        const b = await commitBlob(ws1, "src/b.bin", randomBytes(OBJECT_SIZE));
+        await ws1.pinBlobs(scope, [b]);
+        await deleteFiles(ws1, ["src/b.bin"]);
+        await ws1.gcBlobs({ retainCommits: 0 });
+        expect(await refCount(b)).toBe(1);
+
+        expect(await ws2.stagePinnedBlobs(scope, [b])).toEqual({ staged: 1 });
+        expect(await ws2.unpinScope(scope)).toEqual({ unpinned: 1 });
+        const g1 = await rival.gcBlobs({ retainCommits: 0 });
+        const g2 = await ws2.gcBlobs({ retainCommits: 0 });
+        const pendingUntil = (await blobRow(b))?.pending_until;
+        expect(pendingUntil).not.toBeNull();
+        expect((pendingUntil as Date).getTime()).toBeGreaterThanOrEqual(Date.now() + 14 * 60_000);
+        expect(g1.deletedBlobs).not.toContain(b);
+        expect(g2.deletedBlobs).not.toContain(b);
+
+        await pastWindow([b]);
+        expect((await ws2.gcBlobs({ retainCommits: 0 })).deletedBlobs).toContain(b);
+      });
+    }
+
+    it("BFS-15 AC29: A staged pinned blob counts toward quota only when committed", async () => {
+      const id = uid();
+      const ws1 = await openFs("databaseUrl", `ws_1-${id}`);
+      const scope = `braingit:t1:repo1-${id}`;
+      const b = await commitBlob(ws1, "src/big.bin", randomBytes(BIG_SIZE));
+      await ws1.pinBlobs(scope, [b]);
+      const ws2 = await openFs("databaseUrl", `ws_2-${id}`, { maxBytes: 1_048_576 });
+      expect(await ws2.stagePinnedBlobs(scope, [b])).toEqual({ staged: 1 });
+      expect((await ws2.stat()).usedBytes).toBe(0);
+      const gw = gatewayFor(ws2);
+      const res = await commitByDigest(gw, await tokenFor(gw, ws2.workspaceId), [
+        { path: "src/big.bin", sha256: b, byteSize: BIG_SIZE },
+      ]);
+      const body = (await res.json()) as { error?: { code: string } };
+      expect(body.error?.code).toBe("quota_exceeded");
+      expect((await ws2.stat()).usedBytes).toBe(0);
+    });
+
+    const ac31: Array<[number, StoreKind, number]> = [
+      [1, "databaseUrl", 1024],
+      [2, "databaseUrl", BIG_SIZE],
+      [3, "dbAdapter", 1024],
+      [4, "dbAdapter", BIG_SIZE],
+    ];
+    for (const [row, kind, size] of ac31) {
+      it(`BFS-15 AC31.${row}: ${kind} reads a ${size}-byte pinned blob after the writing workspace is gone`, async () => {
+        const id = uid();
+        const ws1 = await openFs(kind, `ws_1-${id}`);
+        const scope = `braingit:t1:repo1-${id}`;
+        const bytes = randomBytes(size);
+        const x = await commitBlob(ws1, "src/f.bin", bytes);
+        await ws1.pinBlobs(scope, [x]);
+        await deleteWorkspaceRow(ws1.workspaceId);
+        const ws2 = await openFs(kind, `ws_2-${id}`);
+        const read = await ws2.readPinnedBlob(scope, x);
+        expect(read.length).toBe(size);
+        expect(Buffer.from(read).equals(bytes)).toBe(true);
+      });
+    }
+
+    const ac32: Array<{
+      row: number;
+      label: string;
+      setup?: "claim" | "drop-object";
+      restricted?: boolean;
+      scope: "t1" | "t2" | "\t";
+      digest: "x" | "absent" | "ABC";
+      code: "blob_not_found" | "invalid_argument";
+    }> = [
+      {
+        row: 1,
+        label: "scope t2 and X fails with blob_not_found [X]",
+        scope: "t2",
+        digest: "x",
+        code: "blob_not_found",
+      },
+      {
+        row: 2,
+        label: "a digest fs_blobs does not hold fails with blob_not_found",
+        scope: "t1",
+        digest: "absent",
+        code: "blob_not_found",
+      },
+      {
+        row: 3,
+        label: "X with an active GC claim fails with blob_not_found [X]",
+        setup: "claim",
+        scope: "t1",
+        digest: "x",
+        code: "blob_not_found",
+      },
+      {
+        row: 4,
+        label: "X after its object was deleted fails with blob_not_found [X]",
+        setup: "drop-object",
+        scope: "t1",
+        digest: "x",
+        code: "blob_not_found",
+      },
+      {
+        row: 5,
+        label: 'a handle with readRoots ["/src"] fails with invalid_argument',
+        restricted: true,
+        scope: "t1",
+        digest: "x",
+        code: "invalid_argument",
+      },
+      {
+        row: 6,
+        label: '"ABC" fails with invalid_argument',
+        scope: "t1",
+        digest: "ABC",
+        code: "invalid_argument",
+      },
+      {
+        row: 7,
+        label: 'scope "\\t" fails with invalid_argument',
+        scope: "\t",
+        digest: "x",
+        code: "invalid_argument",
+      },
+    ];
+    for (const r of ac32) {
+      it(`BFS-15 AC32.${r.row}: readPinnedBlob ${r.label}`, async () => {
+        const id = uid();
+        const ws1 = await openFs("databaseUrl", `ws_1-${id}`);
+        const t1 = `braingit:t1:repo1-${id}`;
+        const t2 = `braingit:t2:repo9-${id}`;
+        const x = await commitBlob(ws1, "src/x.bin", randomBytes(OBJECT_SIZE));
+        const y = await commitBlob(ws1, "src/y.bin", randomBytes(1024));
+        await ws1.pinBlobs(t1, [x]);
+        await ws1.pinBlobs(t2, [y]);
+        if (r.setup === "claim") {
+          await q(
+            "UPDATE fs_blobs SET gc_locked_until = now() + interval '60 seconds' WHERE sha256 = $1",
+            [x],
+          );
+        } else if (r.setup === "drop-object") {
+          objectStore.delete((await blobRow(x))?.storage_key ?? "");
+        }
+        const rival = await openFs(
+          "databaseUrl",
+          `rival-${id}`,
+          r.restricted ? { readRoots: ["/src"] } : {},
+        );
+        const scope = r.scope === "t1" ? t1 : r.scope === "t2" ? t2 : r.scope;
+        const digest = r.digest === "x" ? x : r.digest === "absent" ? randomDigest() : "ABC";
+        const call = rival.readPinnedBlob(scope, digest);
+        if (r.code === "blob_not_found") {
+          await expectSdkError(call, "blob_not_found", [digest]);
+        } else {
+          await expectSdkError(call, "invalid_argument");
+        }
+      });
+    }
+  });
+
+  describe("R8 Concurrent pins, unpins, commits and GC do not deadlock", () => {
+    for (const [row, kind] of [
+      [1, "databaseUrl"],
+      [2, "dbAdapter"],
+    ] as const) {
+      it(`BFS-15 AC11.${row}: ${kind} 8 workers by 25 rounds finish without SQLSTATE 40P01`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const rival = await openFs(kind, `rival-${id}`);
+        const blobs = Array.from({ length: 50 }, () => randomBytes(512));
+        const shared = blobs.map((b) => sha256Hex(b));
+        const base = Object.fromEntries(blobs.map((b, i) => [`base/${i}.bin`, b]));
+        await commitFiles(kernos, base);
+        await commitFiles(rival, base);
+        const reversed = [...shared].sort().reverse();
+
+        const failures: string[] = [];
+        const run = async (call: Promise<unknown>): Promise<void> => {
+          try {
+            await call;
+          } catch (err) {
+            failures.push(
+              err instanceof Error
+                ? `${(err as BrainFsSdkError).code ?? ""} ${err.message}`
+                : String(err),
+            );
+          }
+        };
+        const worker = async (w: number): Promise<void> => {
+          const scope = `braingit:ac11-${id}-w${w}`;
+          for (let r = 0; r < 25; r += 1) {
+            const file = blobs[(w * 7 + r) % 50] as Buffer;
+            await Promise.all([
+              run(kernos.pinBlobs(scope, reversed)),
+              run(commitFiles(kernos, { [`w${w}/r${r}.bin`]: file })),
+              run(rival.gcBlobs({ retainCommits: 0 })),
+            ]);
+            await Promise.all([
+              run(rival.stagePinnedBlobs(scope, reversed)),
+              run(kernos.stagePinnedBlobs(scope, reversed.slice(0, 25))),
+              run(commitFiles(rival, { [`w${w}/r${r}.bin`]: file })),
+              run(kernos.gcBlobs({ retainCommits: 0 })),
+            ]);
+            await Promise.all([
+              run(kernos.unpinBlobs(scope, reversed.slice(0, 10))),
+              run(r > 0 ? deleteFiles(kernos, [`w${w}/r${r - 1}.bin`]) : Promise.resolve()),
+              run(r > 0 ? deleteFiles(rival, [`w${w}/r${r - 1}.bin`]) : Promise.resolve()),
+            ]);
+            await run(rival.unpinScope(scope));
+          }
+        };
+        await Promise.all(Array.from({ length: 8 }, (_, w) => worker(w)));
+
+        const deadlocks = failures.filter((f) => /40P01|deadlock/i.test(f));
+        expect(deadlocks, deadlocks.join("\n")).toEqual([]);
+        expect(failures, failures.join("\n")).toEqual([]);
+        for (const sha of shared) {
+          await expectRefFormula(sha);
+        }
+      });
+    }
+  });
 });

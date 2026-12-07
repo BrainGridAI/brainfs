@@ -2100,6 +2100,31 @@ impl NativeBrainFs {
     }
 
     #[napi]
+    pub async fn stage_pinned_blobs(
+        &self,
+        scope_id: String,
+        sha256s: Vec<String>,
+    ) -> Result<String> {
+        let staged = self
+            .handle
+            .stage_pinned_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "staged": staged }).to_string())
+    }
+
+    /// Returns the whole blob in one `Buffer`, verified against its size and sha256.
+    #[napi]
+    pub async fn read_pinned_blob(&self, scope_id: String, sha256: String) -> Result<Buffer> {
+        let bytes = self
+            .handle
+            .read_pinned_blob(&scope_id, &sha256)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(Buffer::from(bytes))
+    }
+
+    #[napi]
     pub async fn file_history(&self, path: String, limit: u32) -> Result<String> {
         let revs = self
             .handle

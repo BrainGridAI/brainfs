@@ -168,6 +168,11 @@ export interface UnpinResult {
   unpinned: number;
 }
 
+/** Result of `stagePinnedBlobs`: the number of distinct digests staged. */
+export interface StagePinnedResult {
+  staged: number;
+}
+
 /** One pin of a scope, as `listPinnedBlobs` returns it. */
 export interface PinnedBlob {
   sha256: string;
@@ -287,6 +292,8 @@ interface NativeFsBinding {
   unpinBlobs(scopeId: string, sha256s: string[]): Promise<string>;
   unpinScope(scopeId: string): Promise<string>;
   listPinnedBlobs(scopeId: string, after?: string | null, limit?: number | null): Promise<string>;
+  stagePinnedBlobs(scopeId: string, sha256s: string[]): Promise<string>;
+  readPinnedBlob(scopeId: string, sha256: string): Promise<Buffer>;
   fileHistory(path: string, limit: number): Promise<string>;
   restoreFile(sessionId: string, turnId: string, path: string, commitId: number): Promise<string>;
   indexFile(path: string, embedding?: number[] | null): Promise<void>;
@@ -1095,6 +1102,32 @@ export class BrainFs {
       return JSON.parse(
         await this._native.listPinnedBlobs(scopeId, after ?? null, limit ?? null),
       ) as PinnedBlob[];
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /**
+   * Authorizes this workspace to commit up to 10,000 digests that `scopeId` pins, all or
+   * nothing, with no byte copy. A later commit names them by digest within the 15-minute
+   * staging window. A digest the scope does not pin fails with `blob_not_found`.
+   */
+  async stagePinnedBlobs(scopeId: string, sha256s: string[]): Promise<StagePinnedResult> {
+    try {
+      return JSON.parse(await this._native.stagePinnedBlobs(scopeId, sha256s)) as StagePinnedResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /**
+   * Reads a blob that `scopeId` pins, whole, verified against its size and sha256. Works after
+   * the workspace that wrote it is gone. A digest the scope does not pin fails with
+   * `blob_not_found`.
+   */
+  async readPinnedBlob(scopeId: string, sha256: string): Promise<Buffer> {
+    try {
+      return await this._native.readPinnedBlob(scopeId, sha256);
     } catch (err) {
       unwrapNativeError(err);
     }
