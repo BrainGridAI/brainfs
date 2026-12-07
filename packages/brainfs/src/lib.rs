@@ -2044,6 +2044,62 @@ impl NativeBrainFs {
     }
 
     #[napi]
+    pub async fn pin_blobs(&self, scope_id: String, sha256s: Vec<String>) -> Result<String> {
+        let res = self
+            .handle
+            .pin_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&res).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
+    pub async fn unpin_blobs(&self, scope_id: String, sha256s: Vec<String>) -> Result<String> {
+        let unpinned = self
+            .handle
+            .unpin_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "unpinned": unpinned }).to_string())
+    }
+
+    #[napi]
+    pub async fn unpin_scope(&self, scope_id: String) -> Result<String> {
+        let unpinned = self
+            .handle
+            .unpin_scope(&scope_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "unpinned": unpinned }).to_string())
+    }
+
+    /// `limit` arrives already checked by the TypeScript wrapper; a non-integer here is
+    /// refused rather than truncated.
+    #[napi]
+    pub async fn list_pinned_blobs(
+        &self,
+        scope_id: String,
+        after: Option<String>,
+        limit: Option<f64>,
+    ) -> Result<String> {
+        let limit = match limit {
+            None => None,
+            Some(l) if l.fract() == 0.0 && (1.0..=10_000.0).contains(&l) => Some(l as u32),
+            Some(_) => {
+                return Err(to_napi_err(BrainFsError::InvalidArgument(
+                    "limit must be an integer from 1 to 10000".to_string(),
+                )));
+            }
+        };
+        let pins = self
+            .handle
+            .list_pinned_blobs(&scope_id, after.as_deref(), limit)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&pins).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
     pub async fn file_history(&self, path: String, limit: u32) -> Result<String> {
         let revs = self
             .handle

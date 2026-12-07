@@ -157,6 +157,32 @@ export interface GcResult {
   deletedBlobs: string[];
 }
 
+/** Result of `pinBlobs`: digests newly pinned and digests the scope already pinned. */
+export interface PinResult {
+  pinned: number;
+  alreadyPinned: number;
+}
+
+/** Result of `unpinBlobs` and `unpinScope`: the number of pins removed. */
+export interface UnpinResult {
+  unpinned: number;
+}
+
+/** One pin of a scope, as `listPinnedBlobs` returns it. */
+export interface PinnedBlob {
+  sha256: string;
+  byteSize: number;
+  /** RFC 3339 UTC time the scope first pinned the digest. */
+  createdAt: string;
+}
+
+export interface ListPinnedBlobsOptions {
+  /** Return pins whose digest sorts after this digest. */
+  after?: string;
+  /** Page size, an integer from 1 to 10,000 (default 1,000). */
+  limit?: number;
+}
+
 export interface ShellExecOutput {
   exitCode: number;
   stdout: string;
@@ -177,11 +203,16 @@ export interface TurnWriteBatchItem extends TurnWriteOptions {
 
 export class BrainFsSdkError extends Error {
   readonly code: string;
+  /** Set on `blob_not_found`: every digest that failed, sorted ascending. */
+  readonly sha256s?: string[];
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, sha256s?: string[]) {
     super(message);
     this.name = "BrainFsSdkError";
     this.code = code;
+    if (sha256s !== undefined) {
+      this.sha256s = sha256s;
+    }
   }
 }
 
@@ -252,6 +283,10 @@ interface NativeFsBinding {
   claimPaths(sessionId: string, patterns: string[], ttlSecs: number): Promise<string>;
   releaseClaim(claimId: string, sessionId?: string | null): Promise<boolean>;
   gcBlobs(retainCommits: number): Promise<string>;
+  pinBlobs(scopeId: string, sha256s: string[]): Promise<string>;
+  unpinBlobs(scopeId: string, sha256s: string[]): Promise<string>;
+  unpinScope(scopeId: string): Promise<string>;
+  listPinnedBlobs(scopeId: string, after?: string | null, limit?: number | null): Promise<string>;
   fileHistory(path: string, limit: number): Promise<string>;
   restoreFile(sessionId: string, turnId: string, path: string, commitId: number): Promise<string>;
   indexFile(path: string, embedding?: number[] | null): Promise<void>;
@@ -381,8 +416,15 @@ export function unwrapNativeError(err: unknown): never {
   if (idx >= 0) {
     const jsonSlice = msg.slice(idx + marker.length);
     try {
-      const parsed = JSON.parse(jsonSlice) as { code?: string; message?: string };
-      throw new BrainFsSdkError(parsed.code ?? "storage_error", parsed.message ?? msg);
+      const parsed = JSON.parse(jsonSlice) as {
+        code?: string;
+        message?: string;
+        sha256s?: unknown;
+      };
+      const sha256s = Array.isArray(parsed.sha256s)
+        ? parsed.sha256s.filter((s): s is string => typeof s === "string")
+        : undefined;
+      throw new BrainFsSdkError(parsed.code ?? "storage_error", parsed.message ?? msg, sha256s);
     } catch (inner) {
       if (inner instanceof BrainFsSdkError) {
         throw inner;
@@ -1006,6 +1048,53 @@ export class BrainFs {
   async gcBlobs(opts: { retainCommits?: number } = {}): Promise<GcResult> {
     try {
       return JSON.parse(await this._native.gcBlobs(opts.retainCommits ?? 0)) as GcResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /**
+   * Pins up to 10,000 digests under `scopeId`, all or nothing, so `gcBlobs`, history pruning
+   * and workspace deletion keep them. Each digest must be readable by this workspace or
+   * already pinned by the scope; otherwise the call fails with `blob_not_found` and
+   * `err.sha256s`.
+   */
+  async pinBlobs(scopeId: string, sha256s: string[]): Promise<PinResult> {
+    try {
+      return JSON.parse(await this._native.pinBlobs(scopeId, sha256s)) as PinResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /** Removes the pins of `scopeId` on `sha256s`; the next `gcBlobs` may reclaim them. */
+  async unpinBlobs(scopeId: string, sha256s: string[]): Promise<UnpinResult> {
+    try {
+      return JSON.parse(await this._native.unpinBlobs(scopeId, sha256s)) as UnpinResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /** Removes every pin of `scopeId`, whatever their number. */
+  async unpinScope(scopeId: string): Promise<UnpinResult> {
+    try {
+      return JSON.parse(await this._native.unpinScope(scopeId)) as UnpinResult;
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  /** One page of the pins of `scopeId`, sorted by `sha256`. */
+  async listPinnedBlobs(scopeId: string, opts: ListPinnedBlobsOptions = {}): Promise<PinnedBlob[]> {
+    const { after, limit } = opts;
+    if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 10_000)) {
+      throw new BrainFsSdkError("invalid_argument", "limit must be an integer from 1 to 10000");
+    }
+    try {
+      return JSON.parse(
+        await this._native.listPinnedBlobs(scopeId, after ?? null, limit ?? null),
+      ) as PinnedBlob[];
     } catch (err) {
       unwrapNativeError(err);
     }

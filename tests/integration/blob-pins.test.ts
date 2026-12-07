@@ -1,0 +1,1164 @@
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  BrainFs,
+  type BrainFsDbAdapter,
+  type BrainFsObjectStore,
+  type BrainFsOptions,
+  BrainFsSdkError,
+} from "brainfs";
+import { createGatewayHandler, type GatewayFetchHandler } from "brainfs/gateway";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// BFS-15: blob pins on the Postgres stores. Every scenario runs against a Docker Postgres
+// container (or TEST_DATABASE_URL). The `dbAdapter` rows use an async adapter over `pg` that
+// runs queries concurrently and passes DDL through unwrapped.
+
+const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const MIGRATIONS = resolve(REPO_ROOT, "migrations");
+const DOCKER_ENV = {
+  ...process.env,
+  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+};
+const GW_SECRET = "brainfs-bfs15-gateway-hmac-secret-32b";
+const OBJECT_SIZE = 300_000;
+const BIG_SIZE = 52_428_800;
+
+type StoreKind = "databaseUrl" | "dbAdapter";
+
+function sha256Hex(buf: Buffer | string): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function uid(): string {
+  return randomUUID().slice(0, 8);
+}
+
+function randomDigest(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/** An in-memory object store that counts its calls. */
+class CountingObjectStore implements BrainFsObjectStore {
+  readonly objects = new Map<string, Buffer>();
+  puts = 0;
+  gets = 0;
+
+  put(key: string, bytes: Buffer | Uint8Array): void {
+    this.puts += 1;
+    this.objects.set(key, Buffer.from(bytes));
+  }
+
+  get(key: string): Buffer | null {
+    this.gets += 1;
+    return this.objects.get(key) ?? null;
+  }
+
+  delete(key: string): void {
+    this.objects.delete(key);
+  }
+
+  resetCounts(): void {
+    this.puts = 0;
+    this.gets = 0;
+  }
+}
+
+let databaseUrl = "";
+let managedContainerId: string | null = null;
+let pool: pg.Pool;
+const objectStore = new CountingObjectStore();
+
+function startTestPostgresContainer(): { containerId: string; url: string } {
+  const cid = execFileSync(
+    "docker",
+    [
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      `brainfs-pins-${uid()}`,
+      "-e",
+      "POSTGRES_USER=postgres",
+      "-e",
+      "POSTGRES_PASSWORD=postgres",
+      "-e",
+      "POSTGRES_DB=brainfs_test",
+      "-p",
+      "127.0.0.1::5432",
+      "pgvector/pgvector:pg17",
+      "-c",
+      "max_connections=300",
+    ],
+    { encoding: "utf8", env: DOCKER_ENV },
+  ).trim();
+  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
+    encoding: "utf8",
+    env: DOCKER_ENV,
+  }).trim();
+  const hostPort = portLine.split(":").pop()?.trim();
+  if (!hostPort) {
+    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
+  }
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      execFileSync(
+        "docker",
+        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_test", "-tAc", "SELECT 1"],
+        { stdio: "ignore", env: DOCKER_ENV },
+      );
+      return {
+        containerId: cid,
+        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_test`,
+      };
+    } catch {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
+  throw new Error(`Postgres test container ${cid} did not become ready within 30s`);
+}
+
+/** The async test adapter: one pool query per call, concurrent, DDL passed through. */
+function poolAdapter(p: pg.Pool, onSql?: (sql: string) => void): BrainFsDbAdapter {
+  return {
+    query: async (sql: string, params?: unknown[]) => {
+      onSql?.(sql);
+      const res = params && params.length > 0 ? await p.query(sql, params) : await p.query(sql);
+      // A multi-statement DDL string returns one result per statement.
+      const last = Array.isArray(res) ? res[res.length - 1] : res;
+      return { rows: (last?.rows ?? []) as Record<string, unknown>[] };
+    },
+  };
+}
+
+async function openFs(
+  kind: StoreKind,
+  workspaceId: string,
+  extra: Partial<BrainFsOptions> = {},
+): Promise<BrainFs> {
+  const base = { workspaceId, objectStore, ...extra };
+  return kind === "databaseUrl"
+    ? BrainFs.open({ ...base, databaseUrl })
+    : BrainFs.open({ ...base, dbAdapter: poolAdapter(pool) });
+}
+
+async function q<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+  return (await pool.query(sql, params)).rows as T[];
+}
+
+async function commitFiles(fs: BrainFs, files: Record<string, Buffer>): Promise<void> {
+  const turn = fs.beginTurn({ sessionId: "s-pins", turnId: `t-${uid()}` });
+  for (const [path, bytes] of Object.entries(files)) {
+    await turn.writeFile(path, bytes);
+  }
+  await turn.commit("write");
+}
+
+async function deleteFiles(fs: BrainFs, paths: string[]): Promise<void> {
+  const turn = fs.beginTurn({ sessionId: "s-pins", turnId: `t-${uid()}` });
+  for (const path of paths) {
+    await turn.deleteFile(path);
+  }
+  await turn.commit("delete");
+}
+
+/** Commits one file and returns the digest of its bytes. */
+async function commitBlob(fs: BrainFs, path: string, bytes: Buffer): Promise<string> {
+  await commitFiles(fs, { [path]: bytes });
+  return sha256Hex(bytes);
+}
+
+async function refCount(sha: string): Promise<number | null> {
+  const rows = await q<{ ref_count: string }>("SELECT ref_count FROM fs_blobs WHERE sha256 = $1", [
+    sha,
+  ]);
+  return rows.length ? Number(rows[0]?.ref_count) : null;
+}
+
+async function blobRow(sha: string): Promise<{
+  content: Buffer | null;
+  storage_key: string | null;
+  pending_until: Date | null;
+} | null> {
+  const rows = await q<{
+    content: Buffer | null;
+    storage_key: string | null;
+    pending_until: Date | null;
+  }>("SELECT content, storage_key, pending_until FROM fs_blobs WHERE sha256 = $1", [sha]);
+  return rows[0] ?? null;
+}
+
+async function scopePins(scope: string): Promise<string[]> {
+  const rows = await q<{ sha256: string }>(
+    "SELECT sha256 FROM fs_blob_pins WHERE scope_id = $1 ORDER BY sha256",
+    [scope],
+  );
+  return rows.map((r) => r.sha256);
+}
+
+/** "Past the staging window": blob and staging rows 16 minutes into the past. */
+async function pastWindow(shas: string[]): Promise<void> {
+  await q(
+    "UPDATE fs_blobs SET pending_until = now() - interval '16 minutes' WHERE sha256 = ANY($1) AND pending_until IS NOT NULL",
+    [shas],
+  );
+  await q(
+    "UPDATE fs_workspace_blobs SET pending_until = now() - interval '16 minutes', staged_at = now() - interval '16 minutes' WHERE sha256 = ANY($1)",
+    [shas],
+  );
+}
+
+async function deleteWorkspaceRow(workspaceId: string): Promise<void> {
+  await q("DELETE FROM fs_workspaces WHERE workspace_id = $1", [workspaceId]);
+}
+
+/** Seeds `n` inline blobs with a live staging authorization in `workspaceId`. */
+async function seedStagedInline(workspaceId: string, n: number): Promise<string[]> {
+  const tag = uid();
+  await q("INSERT INTO fs_workspaces (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [
+    workspaceId,
+  ]);
+  const rows = await q<{ sha256: string }>(
+    `WITH src AS (
+       SELECT convert_to($1 || ':' || g::text, 'UTF8') AS c
+       FROM generate_series(1, $2::int) AS g
+     )
+     INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until)
+     SELECT encode(sha256(c), 'hex'), length(c), c, NULL, 0, now() + interval '15 minutes'
+     FROM src
+     RETURNING sha256`,
+    [tag, n],
+  );
+  const shas = rows.map((r) => r.sha256).sort();
+  await q(
+    `INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+     SELECT $1, s, now(), now() + interval '15 minutes' FROM unnest($2::text[]) AS s`,
+    [workspaceId, shas],
+  );
+  return shas;
+}
+
+async function expectSdkError(
+  promise: Promise<unknown>,
+  code: string,
+  sha256s?: string[],
+): Promise<BrainFsSdkError> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught, `expected ${code}`).toBeInstanceOf(BrainFsSdkError);
+  const err = caught as BrainFsSdkError;
+  expect(err.code).toBe(code);
+  if (sha256s) {
+    expect(err.sha256s).toEqual(sha256s);
+  }
+  return err;
+}
+
+async function expectRefFormula(sha: string, pins: number): Promise<void> {
+  const [r] = await q<{ rc: number; files: number; changes: number; pins: number }>(
+    `SELECT b.ref_count::int AS rc,
+            (SELECT count(*) FROM fs_files f WHERE f.sha256 = $1)::int AS files,
+            (SELECT count(*) FROM (
+               SELECT commit_id, path FROM fs_commit_changes WHERE sha256 = $1
+               UNION
+               SELECT commit_id, path FROM fs_commit_changes WHERE previous_sha256 = $1
+             ) u)::int AS changes,
+            (SELECT count(*) FROM fs_blob_pins WHERE sha256 = $1)::int AS pins
+     FROM fs_blobs b WHERE b.sha256 = $1`,
+    [sha],
+  );
+  expect(r).toBeDefined();
+  expect(r?.pins).toBe(pins);
+  expect(r?.rc).toBe(pins + (r?.files ?? 0) + (r?.changes ?? 0));
+}
+
+function gatewayFor(fs: BrainFs, extra: BrainFs[] = []): GatewayFetchHandler {
+  return createGatewayHandler({ fs, signingSecret: GW_SECRET, workspaces: extra });
+}
+
+async function tokenFor(
+  gw: GatewayFetchHandler,
+  workspaceId: string,
+  readRoots?: string[],
+): Promise<string> {
+  const tok = await gw.mintToken({
+    workspaceId,
+    sessionId: `s-${uid()}`,
+    ...(readRoots ? { readRoots } : {}),
+  });
+  return tok.accessToken;
+}
+
+async function putBlob(gw: GatewayFetchHandler, token: string, bytes: Buffer): Promise<string> {
+  const sha = sha256Hex(bytes);
+  const res = await gw(
+    new Request(`http://gw.local/v1/blobs/${sha}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "content-type": "application/octet-stream" },
+      body: bytes,
+    }),
+  );
+  expect(res.status, await res.clone().text()).toBeLessThan(300);
+  return sha;
+}
+
+async function commitByDigest(
+  gw: GatewayFetchHandler,
+  token: string,
+  files: Array<{ path: string; sha256: string; byteSize: number }>,
+): Promise<Response> {
+  return gw(
+    new Request("http://gw.local/v1/commits", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        turnId: `restore-${uid()}`,
+        message: "commit by digest",
+        mutations: files.map((f) => ({
+          op: "write",
+          path: f.path,
+          sha256: f.sha256,
+          byteSize: f.byteSize,
+        })),
+      }),
+    }),
+  );
+}
+
+describe("BFS-15 blob pins on the Postgres stores", () => {
+  beforeAll(async () => {
+    if (process.env.TEST_DATABASE_URL) {
+      databaseUrl = process.env.TEST_DATABASE_URL;
+    } else {
+      const started = startTestPostgresContainer();
+      managedContainerId = started.containerId;
+      databaseUrl = started.url;
+    }
+    pool = new pg.Pool({ connectionString: databaseUrl, max: 40 });
+    await BrainFs.open({ workspaceId: "bootstrap-pins", databaseUrl, migrate: true });
+  });
+
+  afterAll(async () => {
+    await pool?.end();
+    if (managedContainerId) {
+      try {
+        execFileSync("docker", ["rm", "-f", managedContainerId], {
+          stdio: "ignore",
+          env: DOCKER_ENV,
+        });
+      } catch {
+        // container already removed
+      }
+    }
+  });
+
+  describe("J1 Keep shared blobs alive", () => {
+    const ac2: Array<[number, StoreKind, number, "delete-file" | "delete-workspace", string]> = [
+      [1, "databaseUrl", 1024, "delete-file", "1"],
+      [2, "databaseUrl", OBJECT_SIZE, "delete-file", "1"],
+      [3, "databaseUrl", 1024, "delete-workspace", "at least 1"],
+      [4, "databaseUrl", OBJECT_SIZE, "delete-workspace", "at least 1"],
+      [5, "dbAdapter", 1024, "delete-file", "1"],
+      [6, "dbAdapter", OBJECT_SIZE, "delete-workspace", "at least 1"],
+    ];
+    for (const [row, kind, size, event, refs] of ac2) {
+      it(`BFS-15 AC2.${row}: ${kind}, ${size}-byte blob, ${event}, ref_count ${refs}`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const rival = await openFs(kind, `rival-${id}`);
+        const bytes = randomBytes(size);
+        const x = await commitBlob(kernos, "src/a.bin", bytes);
+        await kernos.pinBlobs(`braingit:kernos-repo-${id}`, [x]);
+        const before = await blobRow(x);
+        if (event === "delete-file") {
+          await deleteFiles(kernos, ["src/a.bin"]);
+        } else {
+          await deleteWorkspaceRow(kernos.workspaceId);
+        }
+        const g1 = await kernos.gcBlobs({ retainCommits: 0 });
+        const g2 = await rival.gcBlobs({ retainCommits: 0 });
+        expect(g1.deletedBlobs).not.toContain(x);
+        expect(g2.deletedBlobs).not.toContain(x);
+        const rc = await refCount(x);
+        if (refs === "1") {
+          expect(rc).toBe(1);
+        } else {
+          expect(rc).toBeGreaterThanOrEqual(1);
+        }
+        const after = await blobRow(x);
+        if (size <= 262_144) {
+          expect(Buffer.from(after?.content ?? []).equals(bytes)).toBe(true);
+        } else {
+          expect(after?.storage_key).toBe(before?.storage_key);
+          expect(objectStore.objects.has(after?.storage_key ?? "")).toBe(true);
+        }
+      });
+    }
+
+    it("BFS-15 AC3: A blob staged and pinned inside the staging window outlives the window", async () => {
+      const id = uid();
+      const kernos = await openFs("databaseUrl", `kernos-${id}`);
+      const gw = gatewayFor(kernos);
+      const token = await tokenFor(gw, kernos.workspaceId);
+      const y = await putBlob(gw, token, randomBytes(OBJECT_SIZE));
+      await kernos.pinBlobs(`braingit:kernos-repo-${id}`, [y]);
+      await pastWindow([y]);
+      await kernos.gcBlobs({ retainCommits: 0 });
+      const wb = await q(
+        "SELECT 1 FROM fs_workspace_blobs WHERE workspace_id = $1 AND sha256 = $2",
+        [kernos.workspaceId, y],
+      );
+      expect(wb).toHaveLength(0);
+      expect(await refCount(y)).toBe(1);
+      const row = await blobRow(y);
+      expect(objectStore.objects.has(row?.storage_key ?? "")).toBe(true);
+    });
+
+    for (const [row, kind] of [
+      [1, "databaseUrl"],
+      [2, "dbAdapter"],
+    ] as const) {
+      it(`BFS-15 AC21.${row}: ${kind} re-staging a pinned-only blob protects it until its commit`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const rival = await openFs(kind, `rival-${id}`);
+        const scope = `braingit:a-${id}`;
+        const bytes = randomBytes(OBJECT_SIZE);
+        const x = await commitBlob(kernos, "src/x0.bin", bytes);
+        await kernos.pinBlobs(scope, [x]);
+        await deleteFiles(kernos, ["src/x0.bin"]);
+        await kernos.gcBlobs({ retainCommits: 0 });
+        expect(await refCount(x)).toBe(1);
+        expect((await blobRow(x))?.pending_until).toBeNull();
+
+        const gw = gatewayFor(kernos);
+        const token = await tokenFor(gw, kernos.workspaceId);
+        await putBlob(gw, token, bytes);
+        await kernos.unpinBlobs(scope, [x]);
+        const gc = await rival.gcBlobs({ retainCommits: 0 });
+
+        const pendingUntil = (await blobRow(x))?.pending_until;
+        expect(pendingUntil).not.toBeNull();
+        expect((pendingUntil as Date).getTime()).toBeGreaterThanOrEqual(Date.now() + 14 * 60_000);
+        expect(gc.deletedBlobs).not.toContain(x);
+        const res = await commitByDigest(gw, token, [
+          { path: "src/x.bin", sha256: x, byteSize: OBJECT_SIZE },
+        ]);
+        expect(res.status, await res.clone().text()).toBe(200);
+      });
+    }
+  });
+
+  describe("R2 ref_count counts pins at every recompute", () => {
+    const ac4: Array<[number, StoreKind, string, number]> = [
+      [1, "databaseUrl", "a commit deletes src/a.bin", 2],
+      [2, "databaseUrl", "the final commit of t1 collapses its checkpoints", 2],
+      [3, "databaseUrl", "gcBlobs runs with retainCommits 0", 2],
+      [4, "dbAdapter", "gcBlobs runs with retainCommits 0", 2],
+      [5, "databaseUrl", "pinBlobs(braingit:c, [X]) runs", 3],
+      [6, "databaseUrl", "unpinBlobs(braingit:a, [X]) runs", 1],
+      [7, "databaseUrl", "unpinScope(braingit:b) runs", 1],
+    ];
+    for (const [row, kind, act, pins] of ac4) {
+      it(`BFS-15 AC4.${row}: ${kind}, ${act}, ref_count counts ${pins} pins`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const a = `braingit:a-${id}`;
+        const b = `braingit:b-${id}`;
+        const bytes = randomBytes(1024);
+        const x = sha256Hex(bytes);
+        if (row === 1) {
+          await commitFiles(kernos, { "src/a.bin": bytes });
+          await kernos.pinBlobs(a, [x]);
+          await kernos.pinBlobs(b, [x]);
+          await deleteFiles(kernos, ["src/a.bin"]);
+        } else if (row === 2) {
+          const turn = kernos.beginTurn({ sessionId: "s-cp", turnId: `t1-${id}` });
+          await turn.writeFile("src/a.bin", bytes);
+          await turn.checkpoint(true);
+          await kernos.pinBlobs(a, [x]);
+          await kernos.pinBlobs(b, [x]);
+          await turn.writeFile("src/b.bin", bytes);
+          await turn.checkpoint(true);
+          await turn.writeFile("src/c.txt", "final");
+          await turn.commit("collapse");
+        } else if (row === 3 || row === 4) {
+          await commitFiles(kernos, { "src/a.bin": bytes });
+          await kernos.pinBlobs(a, [x]);
+          await kernos.pinBlobs(b, [x]);
+          await deleteFiles(kernos, ["src/a.bin"]);
+          await kernos.gcBlobs({ retainCommits: 0 });
+        } else {
+          const gw = gatewayFor(kernos);
+          await putBlob(gw, await tokenFor(gw, kernos.workspaceId), bytes);
+          await kernos.pinBlobs(a, [x]);
+          await kernos.pinBlobs(b, [x]);
+          if (row === 5) {
+            await kernos.pinBlobs(`braingit:c-${id}`, [x]);
+          } else if (row === 6) {
+            await kernos.unpinBlobs(a, [x]);
+          } else {
+            await kernos.unpinScope(b);
+          }
+        }
+        await expectRefFormula(x, pins);
+      });
+    }
+  });
+
+  describe("R3 A pin batch is all or nothing", () => {
+    type Ac5Row = {
+      row: number;
+      label: string;
+      scope?: string;
+      digests: (ctx: Ac5Ctx) => string[];
+      expect: (call: Promise<unknown>, ctx: Ac5Ctx) => Promise<void>;
+      pinsAfter: (ctx: Ac5Ctx) => string[];
+    };
+    type Ac5Ctx = {
+      p1: string;
+      p2: string;
+      z1: string;
+      z2: string;
+      claimed: string;
+      staged: string[];
+    };
+    const ac5: Ac5Row[] = [
+      {
+        row: 1,
+        label: "[P1, P2] returns pinned 2, alreadyPinned 0",
+        digests: (c) => [c.p1, c.p2],
+        expect: async (call) => {
+          expect(await call).toEqual({ pinned: 2, alreadyPinned: 0 });
+        },
+        pinsAfter: (c) => [c.p1, c.p2].sort(),
+      },
+      {
+        row: 2,
+        label: '[P1, "ABC"] fails with invalid_argument',
+        digests: (c) => [c.p1, "ABC"],
+        expect: async (call) => {
+          await expectSdkError(call, "invalid_argument");
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 3,
+        label: "[P1, Z2, Z1] fails with blob_not_found and sha256s [Z1, Z2]",
+        digests: (c) => [c.p1, c.z2, c.z1],
+        expect: async (call, c) => {
+          await expectSdkError(call, "blob_not_found", [c.z1, c.z2]);
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 4,
+        label: "[P1, a digest whose GC claim is active] fails with blob_not_found",
+        digests: (c) => [c.p1, c.claimed],
+        expect: async (call, c) => {
+          await expectSdkError(call, "blob_not_found", [c.claimed]);
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 5,
+        label: "[P1, a digest whose GC claim expired] fails with blob_not_found",
+        digests: (c) => [c.p1, c.claimed],
+        expect: async (call, c) => {
+          await expectSdkError(call, "blob_not_found", [c.claimed]);
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 6,
+        label: 'scope "   " fails with invalid_argument',
+        scope: "   ",
+        digests: (c) => [c.p1],
+        expect: async (call) => {
+          await expectSdkError(call, "invalid_argument");
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 7,
+        label: 'scope "\\t\\n" fails with invalid_argument',
+        scope: "\t\n",
+        digests: (c) => [c.p1],
+        expect: async (call) => {
+          await expectSdkError(call, "invalid_argument");
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 8,
+        label: "a 513-character scope fails with invalid_argument",
+        scope: "s".repeat(513),
+        digests: (c) => [c.p1],
+        expect: async (call) => {
+          await expectSdkError(call, "invalid_argument");
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 9,
+        label: "10,000 distinct staged digests return pinned 10000",
+        digests: (c) => c.staged.slice(0, 10_000),
+        expect: async (call) => {
+          expect(await call).toEqual({ pinned: 10_000, alreadyPinned: 0 });
+        },
+        pinsAfter: (c) => c.staged.slice(0, 10_000),
+      },
+      {
+        row: 10,
+        label: "10,001 distinct staged digests fail with invalid_argument naming 10000",
+        digests: (c) => c.staged,
+        expect: async (call) => {
+          const err = await expectSdkError(call, "invalid_argument");
+          expect(err.message).toContain("10000");
+        },
+        pinsAfter: () => [],
+      },
+      {
+        row: 11,
+        label: "10,001 copies of P1 fail with invalid_argument naming 10000",
+        digests: (c) => Array.from({ length: 10_001 }, () => c.p1),
+        expect: async (call) => {
+          const err = await expectSdkError(call, "invalid_argument");
+          expect(err.message).toContain("10000");
+        },
+        pinsAfter: () => [],
+      },
+    ];
+    for (const r of ac5) {
+      it(`BFS-15 AC5.${r.row}: ${r.label}`, async () => {
+        const id = uid();
+        const kernos = await openFs("databaseUrl", `kernos-${id}`);
+        const p1 = await commitBlob(kernos, "src/p1.bin", randomBytes(1024));
+        const p2 = await commitBlob(kernos, "src/p2.bin", randomBytes(1024));
+        const [z1, z2] = [randomDigest(), randomDigest()].sort() as [string, string];
+        const claimed = await commitBlob(kernos, "src/g.bin", randomBytes(1024));
+        if (r.row === 4 || r.row === 5) {
+          await q(
+            `UPDATE fs_blobs SET gc_locked_until = now() + ($2 || ' seconds')::interval WHERE sha256 = $1`,
+            [claimed, r.row === 4 ? "60" : "-1"],
+          );
+        }
+        const staged =
+          r.row === 9 || r.row === 10 ? await seedStagedInline(kernos.workspaceId, 10_001) : [];
+        const ctx: Ac5Ctx = { p1, p2, z1, z2, claimed, staged };
+        const scope = `braingit:kernos-repo-${id}`;
+        await r.expect(kernos.pinBlobs(r.scope ?? scope, r.digests(ctx)), ctx);
+        expect(await scopePins(scope)).toEqual(r.pinsAfter(ctx));
+      });
+    }
+  });
+
+  describe("R4 Pinning again changes nothing", () => {
+    const ac6: Array<[number, StoreKind, "p1" | "p1p1p2" | "empty", number, number]> = [
+      [1, "databaseUrl", "p1", 0, 1],
+      [2, "databaseUrl", "p1p1p2", 1, 1],
+      [3, "databaseUrl", "empty", 0, 0],
+      [4, "dbAdapter", "p1p1p2", 1, 1],
+    ];
+    for (const [row, kind, digests, pinned, again] of ac6) {
+      it(`BFS-15 AC6.${row}: ${kind} ${digests} returns pinned ${pinned}, alreadyPinned ${again}`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const scope = `braingit:kernos-repo-${id}`;
+        const p1 = await commitBlob(kernos, "src/p1.bin", randomBytes(1024));
+        const p2 = await commitBlob(kernos, "src/p2.bin", randomBytes(1024));
+        await kernos.pinBlobs(scope, [p1]);
+        const [first] = await kernos.listPinnedBlobs(scope);
+        const t = first?.createdAt;
+        const rcBefore = await refCount(p1);
+        const list = digests === "p1" ? [p1] : digests === "p1p1p2" ? [p1, p1, p2] : [];
+        expect(await kernos.pinBlobs(scope, list)).toEqual({ pinned, alreadyPinned: again });
+        const after = (await kernos.listPinnedBlobs(scope)).find((p) => p.sha256 === p1);
+        expect(after?.createdAt).toBe(t);
+        expect(await refCount(p1)).toBe(rcBefore);
+      });
+    }
+  });
+
+  describe("J2 Release shared blobs", () => {
+    type Ac7Row = {
+      row: number;
+      kind: StoreKind;
+      label: string;
+      setup: "a" | "a+b" | "a+2" | "b" | "a+10000";
+      release: (fs: BrainFs, ctx: { a: string; x: string }) => Promise<unknown>;
+      removed: number | "invalid_argument";
+      listsX: boolean;
+    };
+    const ac7: Ac7Row[] = [
+      {
+        row: 1,
+        kind: "databaseUrl",
+        label: "unpinBlobs(a, [X]) returns 1, gc lists X",
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(c.a, [c.x]),
+        removed: 1,
+        listsX: true,
+      },
+      {
+        row: 2,
+        kind: "dbAdapter",
+        label: "unpinBlobs(a, [X]) returns 1, gc lists X",
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(c.a, [c.x]),
+        removed: 1,
+        listsX: true,
+      },
+      {
+        row: 3,
+        kind: "databaseUrl",
+        label: "a and b pin X, unpinBlobs(a, [X]) returns 1, gc keeps X",
+        setup: "a+b",
+        release: (fs, c) => fs.unpinBlobs(c.a, [c.x]),
+        removed: 1,
+        listsX: false,
+      },
+      {
+        row: 4,
+        kind: "databaseUrl",
+        label: "unpinScope(a) returns 3 and gc lists all 3",
+        setup: "a+2",
+        release: (fs, c) => fs.unpinScope(c.a),
+        removed: 3,
+        listsX: true,
+      },
+      {
+        row: 5,
+        kind: "databaseUrl",
+        label: "b pins X, unpinBlobs(a, [X]) returns 0",
+        setup: "b",
+        release: (fs, c) => fs.unpinBlobs(c.a, [c.x]),
+        removed: 0,
+        listsX: false,
+      },
+      {
+        row: 6,
+        kind: "databaseUrl",
+        label: "unpinScope(braingit:empty) returns 0",
+        setup: "a",
+        release: (fs) => fs.unpinScope(`braingit:empty-${uid()}`),
+        removed: 0,
+        listsX: false,
+      },
+      {
+        row: 7,
+        kind: "databaseUrl",
+        label: "unpinBlobs(a, [X, X]) returns 1",
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(c.a, [c.x, c.x]),
+        removed: 1,
+        listsX: true,
+      },
+      {
+        row: 8,
+        kind: "databaseUrl",
+        label: "unpinBlobs(a, []) returns 0",
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(c.a, []),
+        removed: 0,
+        listsX: false,
+      },
+      {
+        row: 9,
+        kind: "databaseUrl",
+        label: 'unpinBlobs(a, ["ABC"]) fails with invalid_argument',
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(c.a, ["ABC"]),
+        removed: "invalid_argument",
+        listsX: false,
+      },
+      {
+        row: 10,
+        kind: "databaseUrl",
+        label: 'unpinBlobs(" ", [X]) fails with invalid_argument',
+        setup: "a",
+        release: (fs, c) => fs.unpinBlobs(" ", [c.x]),
+        removed: "invalid_argument",
+        listsX: false,
+      },
+      {
+        row: 11,
+        kind: "databaseUrl",
+        label: "unpinScope(a) of 10,001 pins returns 10001",
+        setup: "a+10000",
+        release: (fs, c) => fs.unpinScope(c.a),
+        removed: 10_001,
+        listsX: true,
+      },
+    ];
+    for (const r of ac7) {
+      it(`BFS-15 AC7.${r.row}: ${r.kind} ${r.label}`, async () => {
+        const id = uid();
+        const kernos = await openFs(r.kind, `kernos-${id}`);
+        const rival = await openFs(r.kind, `rival-${id}`);
+        const a = `braingit:a-${id}`;
+        const b = `braingit:b-${id}`;
+        const x = await commitBlob(kernos, "src/a.bin", randomBytes(OBJECT_SIZE));
+        const others: string[] = [];
+        if (r.setup === "a" || r.setup === "a+b" || r.setup === "a+2" || r.setup === "a+10000") {
+          await kernos.pinBlobs(a, [x]);
+        }
+        if (r.setup === "a+b" || r.setup === "b") {
+          await kernos.pinBlobs(b, [x]);
+        }
+        if (r.setup === "a+2") {
+          others.push(await commitBlob(kernos, "src/o1.bin", randomBytes(1024)));
+          others.push(await commitBlob(kernos, "src/o2.bin", randomBytes(OBJECT_SIZE)));
+          await kernos.pinBlobs(a, others);
+        }
+        if (r.setup === "a+10000") {
+          await kernos.pinBlobs(a, await seedStagedInline(kernos.workspaceId, 10_000));
+        }
+        const key = (await blobRow(x))?.storage_key ?? "";
+        await deleteWorkspaceRow(kernos.workspaceId);
+
+        if (r.removed === "invalid_argument") {
+          await expectSdkError(r.release(rival, { a, x }), "invalid_argument");
+        } else {
+          expect(await r.release(rival, { a, x })).toEqual({ unpinned: r.removed });
+        }
+        const gc = await rival.gcBlobs({ retainCommits: 0 });
+        if (r.listsX) {
+          expect(gc.deletedBlobs).toContain(x);
+          for (const o of others) {
+            expect(gc.deletedBlobs).toContain(o);
+          }
+          if (r.row <= 2) {
+            expect(objectStore.objects.has(key)).toBe(false);
+          }
+        } else {
+          expect(gc.deletedBlobs).not.toContain(x);
+        }
+        if (r.row === 3) {
+          expect(await refCount(x)).toBe(1);
+        }
+      });
+    }
+  });
+
+  describe("J3 Read a scope's pins", () => {
+    type Ac9Row = [
+      number,
+      StoreKind,
+      string,
+      Record<string, unknown> | "after:D2" | "after:D3",
+      string,
+    ];
+    const ac9: Ac9Row[] = [
+      [1, "databaseUrl", "a", {}, "D1, D2, D3 with their byte sizes"],
+      [2, "databaseUrl", "a", { limit: 2 }, "D1, D2"],
+      [3, "databaseUrl", "a", "after:D2", "D3"],
+      [4, "databaseUrl", "a", "after:D3", "an empty list"],
+      [5, "databaseUrl", "none", {}, "an empty list"],
+      [6, "dbAdapter", "a", { limit: 2 }, "D1, D2"],
+      [7, "databaseUrl", "a", { limit: 0 }, "invalid_argument"],
+      [8, "databaseUrl", "a", { limit: -1 }, "invalid_argument"],
+      [9, "databaseUrl", "a", { limit: 1.5 }, "invalid_argument"],
+      [10, "databaseUrl", "a", { limit: 10_001 }, "invalid_argument"],
+      [11, "databaseUrl", "a", { after: "zz" }, "invalid_argument"],
+      [12, "databaseUrl", " ", {}, "invalid_argument"],
+    ];
+    for (const [row, kind, scopeKey, options, result] of ac9) {
+      it(`BFS-15 AC9.${row}: ${kind} listPinnedBlobs(${scopeKey}, ${JSON.stringify(options)}) returns ${result}`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const sizes = [100, 200, 300, 400];
+        const shas: string[] = [];
+        for (const [i, size] of sizes.entries()) {
+          shas.push(await commitBlob(kernos, `src/d${i}.bin`, randomBytes(size)));
+        }
+        const sizeOf = new Map(shas.map((s, i) => [s, sizes[i]]));
+        const d4 = shas.pop() as string;
+        const [d1, d2, d3] = [...shas].sort() as [string, string, string];
+        const a = `braingit:a-${id}`;
+        await kernos.pinBlobs(a, [d1, d2, d3]);
+        await kernos.pinBlobs(`braingit:b-${id}`, [d4]);
+        const scope = scopeKey === "a" ? a : scopeKey === "none" ? `braingit:none-${id}` : scopeKey;
+        const opts =
+          options === "after:D2" ? { after: d2 } : options === "after:D3" ? { after: d3 } : options;
+        const call = kernos.listPinnedBlobs(scope, opts as { after?: string; limit?: number });
+        if (result === "invalid_argument") {
+          await expectSdkError(call, "invalid_argument");
+          return;
+        }
+        const pins = await call;
+        const expected =
+          result === "an empty list"
+            ? []
+            : result === "D3"
+              ? [d3]
+              : result === "D1, D2"
+                ? [d1, d2]
+                : [d1, d2, d3];
+        expect(pins.map((p) => p.sha256)).toEqual(expected);
+        for (const p of pins) {
+          expect(p.byteSize).toBe(sizeOf.get(p.sha256));
+          expect(p.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
+        }
+      });
+    }
+  });
+
+  describe("R7 A pin and a GC run never lose bytes between them", () => {
+    for (const [row, kind] of [
+      [1, "databaseUrl"],
+      [2, "dbAdapter"],
+    ] as const) {
+      it(`BFS-15 AC10.${row}: ${kind} 200 pin and GC races leave no pin without its bytes`, async () => {
+        const id = uid();
+        const kernos = await openFs(kind, `kernos-${id}`);
+        const rival = await openFs(kind, `rival-${id}`);
+        const gw = gatewayFor(kernos);
+        const token = await tokenFor(gw, kernos.workspaceId);
+        const shas: string[] = [];
+        for (let i = 0; i < 200; i += 1) {
+          shas.push(await putBlob(gw, token, randomBytes(OBJECT_SIZE)));
+        }
+        const scope = `braingit:race-${id}`;
+        const outcomes: string[] = [];
+        const batch = 8;
+        for (let i = 0; i < shas.length; i += batch) {
+          const round = shas.slice(i, i + batch);
+          // Only this round's blobs pass the staging window for GC. Their staging
+          // authorization stays (with no window), so each pin is authorized and races a GC
+          // claim on the same blob. Without this, the first GC run would take every blob.
+          await q(
+            "UPDATE fs_blobs SET pending_until = now() - interval '16 minutes' WHERE sha256 = ANY($1)",
+            [round],
+          );
+          await q(
+            "UPDATE fs_workspace_blobs SET staged_at = now() - interval '16 minutes', pending_until = NULL WHERE workspace_id = $1 AND sha256 = ANY($2)",
+            [kernos.workspaceId, round],
+          );
+          await Promise.all(
+            round.flatMap((sha) => [
+              kernos.pinBlobs(scope, [sha]).then(
+                () => outcomes.push("pinned"),
+                (err: unknown) =>
+                  outcomes.push(err instanceof BrainFsSdkError ? err.code : String(err)),
+              ),
+              rival.gcBlobs({ retainCommits: 0 }),
+            ]),
+          );
+        }
+        expect(outcomes).toHaveLength(200);
+        process.stderr.write(
+          `AC10.${row} outcomes: pinned ${outcomes.filter((o) => o === "pinned").length}, refused ${outcomes.filter((o) => o === "blob_not_found").length}\n`,
+        );
+        for (const o of outcomes) {
+          expect(["pinned", "blob_not_found"]).toContain(o);
+        }
+        const pinned = await scopePins(scope);
+        for (const sha of pinned) {
+          const row = await blobRow(sha);
+          expect(row, `pinned ${sha} has a row`).not.toBeNull();
+          expect(await refCount(sha)).toBeGreaterThanOrEqual(1);
+          expect(objectStore.objects.has(row?.storage_key ?? "")).toBe(true);
+        }
+        const orphans = await q(
+          "SELECT p.sha256 FROM fs_blob_pins p LEFT JOIN fs_blobs b ON b.sha256 = p.sha256 WHERE b.sha256 IS NULL",
+        );
+        expect(orphans).toHaveLength(0);
+      });
+    }
+  });
+
+  describe("R9 A pin neither reveals nor grants a blob outside its scope", () => {
+    const rows = [
+      [1, "an unrestricted rival handle calls pinBlobs(probe:1, [H]): blob_not_found [H]"],
+      [2, "an unrestricted rival handle calls inspectBlob(H): null"],
+      [3, "an unrestricted rival handle commits steal.bin with digest H: not_found"],
+      [4, 'a kernos handle with readRoots ["/public"] calls pinBlobs: invalid_argument'],
+      [5, "an unrestricted kernos handle pins H into braingit:kernos-repo-2: pinned 1"],
+      [6, "an unrestricted rival handle after kernos is deleted: pinned 0, alreadyPinned 1"],
+    ] as const;
+    for (const [row, label] of rows) {
+      it(`BFS-15 AC12.${row}: ${label}`, async () => {
+        const id = uid();
+        const kernos = await openFs("databaseUrl", `kernos-${id}`);
+        const rival = await openFs("databaseUrl", `rival-${id}`);
+        const repo = `braingit:kernos-repo-${id}`;
+        const secret = randomBytes(1679);
+        const h = await commitBlob(kernos, "/private/secret.key", secret);
+        await kernos.pinBlobs(repo, [h]);
+        if (row === 1) {
+          await expectSdkError(rival.pinBlobs(`probe:1-${id}`, [h]), "blob_not_found", [h]);
+        } else if (row === 2) {
+          expect(await rival.inspectBlob(h)).toBeNull();
+        } else if (row === 3) {
+          const gw = gatewayFor(kernos, [rival]);
+          const res = await commitByDigest(gw, await tokenFor(gw, rival.workspaceId), [
+            { path: "steal.bin", sha256: h, byteSize: 1679 },
+          ]);
+          expect(res.status).toBe(404);
+          expect(((await res.json()) as { error: { code: string } }).error.code).toBe("not_found");
+        } else if (row === 4) {
+          const scoped = await openFs("databaseUrl", kernos.workspaceId, {
+            readRoots: ["/public"],
+          });
+          await expectSdkError(scoped.pinBlobs(`probe:1-${id}`, [h]), "invalid_argument");
+        } else if (row === 5) {
+          expect(await kernos.pinBlobs(`${repo}-2`, [h])).toEqual({ pinned: 1, alreadyPinned: 0 });
+        } else {
+          await deleteWorkspaceRow(kernos.workspaceId);
+          expect(await rival.pinBlobs(repo, [h])).toEqual({ pinned: 0, alreadyPinned: 1 });
+        }
+      });
+    }
+
+    it("BFS-15 AC13: A rival gateway token cannot read a pinned blob", async () => {
+      const id = uid();
+      const kernos = await openFs("databaseUrl", `kernos-${id}`);
+      const rival = await openFs("databaseUrl", `rival-${id}`);
+      const x = await commitBlob(kernos, "src/a.bin", randomBytes(1024));
+      await kernos.pinBlobs(`braingit:kernos-repo-${id}`, [x]);
+      const gw = gatewayFor(kernos, [rival]);
+      const token = await tokenFor(gw, rival.workspaceId, ["/"]);
+      const res = await gw(
+        new Request(`http://gw.local/v1/blobs/${x}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(res.status).toBe(404);
+    });
+  });
+
+  describe("R11 The schema change applies once on every migrate path", () => {
+    const pinsFile = readdirSync(MIGRATIONS).find((f) =>
+      /^\d{14}_blob_pins\.sql$/.test(f),
+    ) as string;
+    const pinsVersion = pinsFile.replace(/\.sql$/, "");
+    const coreSql = readFileSync(resolve(MIGRATIONS, "20261206060000_brainfs_core.sql"), "utf8");
+    const perfSql = readFileSync(resolve(MIGRATIONS, "20261206221023_perf_bulk_ops.sql"), "utf8");
+    const ac16: Array<[number, StoreKind, number]> = [
+      [1, "databaseUrl", 1],
+      [2, "databaseUrl", 2],
+      [3, "dbAdapter", 2],
+    ];
+    for (const [row, kind, times] of ac16) {
+      it(`BFS-15 AC16.${row}: ${kind} migrate ${times} time(s) upgrades a 0.1.0 database once`, async () => {
+        const dbName = `bfs15_ac16_${row}_${uid()}`;
+        await q(`CREATE DATABASE ${dbName}`);
+        const url = databaseUrl.replace(/\/[^/?]+(\?|$)/, `/${dbName}$1`);
+        const db = new pg.Pool({ connectionString: url, max: 8 });
+        try {
+          await db.query(coreSql);
+          await db.query(perfSql);
+          if (kind === "databaseUrl") {
+            await db.query(
+              `CREATE TABLE fs_schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+               INSERT INTO fs_schema_migrations (version) VALUES ('20261206060000_brainfs_core'), ('20261206221023_perf_bulk_ops');`,
+            );
+          }
+          const blobs = [randomBytes(64), randomBytes(64), randomBytes(64)];
+          const refs = [2, 1, 1];
+          for (const [i, bytes] of blobs.entries()) {
+            await db.query(
+              "INSERT INTO fs_blobs (sha256, byte_size, content, ref_count) VALUES ($1, $2, $3, $4)",
+              [sha256Hex(bytes), bytes.length, bytes, refs[i]],
+            );
+          }
+          let perfRuns = 0;
+          for (let i = 0; i < times; i += 1) {
+            if (kind === "databaseUrl") {
+              await BrainFs.open({ workspaceId: "kernos", databaseUrl: url, migrate: true });
+            } else {
+              await BrainFs.open({
+                workspaceId: "kernos",
+                migrate: true,
+                dbAdapter: poolAdapter(db, (sql) => {
+                  if (sql === perfSql) perfRuns += 1;
+                }),
+              });
+            }
+          }
+          const idx = await db.query(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'fs_blob_pins' AND indexdef LIKE '%(sha256)%'",
+          );
+          expect(idx.rows.length).toBeGreaterThanOrEqual(1);
+          const def = await db.query(
+            "SELECT pg_get_functiondef('app_commit_fs_turn_impl'::regproc) AS def",
+          );
+          expect(String(def.rows[0]?.def)).toContain("fs_blob_pins");
+          const versions = (
+            await db.query("SELECT version FROM fs_schema_migrations ORDER BY version")
+          ).rows.map((r) => r.version as string);
+          expect(versions).toEqual(
+            expect.arrayContaining([
+              "20261206060000_brainfs_core",
+              "20261206221023_perf_bulk_ops",
+              pinsVersion,
+            ]),
+          );
+          for (const [i, bytes] of blobs.entries()) {
+            const rc = await db.query("SELECT ref_count FROM fs_blobs WHERE sha256 = $1", [
+              sha256Hex(bytes),
+            ]);
+            expect(Number(rc.rows[0]?.ref_count)).toBe(refs[i]);
+          }
+          expect(perfRuns).toBeLessThanOrEqual(kind === "dbAdapter" ? 1 : 0);
+        } finally {
+          await db.end();
+          await q(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+        }
+      });
+    }
+  });
+
+  describe("R12 Commits keep Compare-And-Set, quota and speed", () => {
+    const rows = [
+      [1, "a turn writes src/a.txt with expected_hash H0: cas_conflict"],
+      [2, "a turn writes a 4096-byte src/b.txt: quota_exceeded"],
+      [3, "the host pins 5 more staged blobs: used_bytes unchanged"],
+    ] as const;
+    for (const [row, label] of rows) {
+      it(`BFS-15 AC18.${row}: ${label}`, async () => {
+        const id = uid();
+        const kernos = await openFs("databaseUrl", `kernos-${id}`, { maxBytes: 2048 });
+        const scope = `braingit:kernos-repo-${id}`;
+        const h1 = await commitBlob(kernos, "src/a.txt", randomBytes(100));
+        await kernos.pinBlobs(scope, [h1]);
+        if (row === 1) {
+          const turn = kernos.beginTurn({ sessionId: "s-cas", turnId: `t-${id}` });
+          await expectSdkError(
+            (async () => {
+              await turn.writeFile("src/a.txt", "stale write", { expectedHash: sha256Hex("H0") });
+              await turn.commit("stale");
+            })(),
+            "cas_conflict",
+          );
+        } else if (row === 2) {
+          const turn = kernos.beginTurn({ sessionId: "s-quota", turnId: `t-${id}` });
+          await expectSdkError(
+            (async () => {
+              await turn.writeFile("src/b.txt", randomBytes(4096));
+              await turn.commit("too big");
+            })(),
+            "quota_exceeded",
+          );
+        } else {
+          const before = (await kernos.stat()).usedBytes;
+          await kernos.pinBlobs(scope, await seedStagedInline(kernos.workspaceId, 5));
+          expect((await kernos.stat()).usedBytes).toBe(before);
+        }
+      });
+    }
+  });
+
+  // Kept for the C3 scenarios of this file.
+  void BIG_SIZE;
+});
