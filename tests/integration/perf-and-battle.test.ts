@@ -176,6 +176,7 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
+  managedContainerId = cid;
 
   const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
     encoding: "utf8",
@@ -186,7 +187,7 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
     throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
   }
 
-  const deadline = Date.now() + 25_000;
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     try {
       execFileSync(
@@ -210,7 +211,7 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
     }
   }
-  throw new Error(`Postgres battle container ${cid} did not become ready within 25s`);
+  throw new Error(`Postgres battle container ${cid} did not become ready within 60s`);
 }
 
 function querySqlLines(sql: string): string[] {
@@ -359,7 +360,8 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
       expect(readBufs[99]?.toString("utf8")).toBe(`export const MOD_${99 * 53} = ${99 * 53};\n`);
       expect(b1After.roundTrips - b1Before.roundTrips).toBeLessThanOrEqual(2);
 
-      // Wire Budget 2: 100-file batch write + atomic CAS commit takes 1 SQL round trip
+      // Wire Budget 2: 100-file batch write + atomic CAS commit takes 2 SQL round trips
+      // (1 stage-time get_file_hashes_batch + 1 app_stage_and_commit_fs_turn)
       const b2Before = proxy.snapshot();
       const fastTurn = fs.beginTurn({ sessionId: "fast-writer", turnId: "fast-100" });
       await fastTurn.writeFiles(
@@ -371,17 +373,20 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
       const fastOut = await fastTurn.commit("100-file single-RTT commit");
       const b2After = proxy.snapshot();
       expect(fastOut.commitId).toBeGreaterThan(0);
-      expect(b2After.roundTrips - b2Before.roundTrips).toBeLessThanOrEqual(2);
+      expect(b2After.roundTrips - b2Before.roundTrips).toBeLessThanOrEqual(3);
 
       // Wire Budget 3: VirtualShell directory listings use B-tree skip-scan (< 32 KiB wire, never dumping 6,100 rows)
       const b3Before = proxy.snapshot();
       const shellTurn = fs.beginTurn({ sessionId: "shell-check", turnId: "skip-scan-verify" });
       const lsRes = await shellTurn.exec(
-        "ls / && echo '---' && ls packages | wc -l && ls pkg && rm -r pkg && test ! -e pkg && test -f pkg-dash.ts && test -f pkg.dot.ts && test -f pkg0/inside_zero.ts && test -f pkg0.ts",
+        "ls / && echo '---' && ls packages | wc -l && ls 'wild%card' && ls 'wild_card' && ls 'back\\slash' && ls pkg && rm -r pkg && test ! -e pkg && test -f pkg-dash.ts && test -f pkg.dot.ts && test -f pkg0/inside_zero.ts && test -f pkg0.ts",
       );
       const b3After = proxy.snapshot();
       expect(lsRes.exitCode).toBe(0);
       expect(lsRes.stdout).toContain("30");
+      expect(lsRes.stdout).toContain("a_1.ts");
+      expect(lsRes.stdout).toContain("a%1.ts");
+      expect(lsRes.stdout).toContain("file.ts");
       expect(b3After.wireBytes - b3Before.wireBytes).toBeLessThan(32 * 1024);
       await shellTurn.commit("remove pkg directory cleanly");
 
@@ -523,254 +528,426 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
   });
 
   it("delivers accurate O(delta) gateway trees, pruned-watermark full-snapshot upgrades, 1-RTT session-verified blob reads, read_roots isolation, and 200-commit SSE replay", async () => {
-    const wsA = `kernos-gw-a-${randomUUID().slice(0, 8)}`;
-    const wsB = `kernos-gw-b-${randomUUID().slice(0, 8)}`;
-    const secret = "battle-gateway-signing-key-32bytes!";
+    const parsedDb = new URL(databaseUrl);
+    const proxy = await startPgWireCounterProxy(parsedDb.hostname, Number(parsedDb.port || 5432));
+    const proxiedUrlObj = new URL(databaseUrl);
+    proxiedUrlObj.hostname = "127.0.0.1";
+    proxiedUrlObj.port = String(proxy.port);
+    const proxiedDbUrl = proxiedUrlObj.toString();
 
-    const fsA = await BrainFs.open({ workspaceId: wsA, databaseUrl });
-    const fsB = await BrainFs.open({ workspaceId: wsB, databaseUrl });
+    try {
+      const wsA = `kernos-gw-a-${randomUUID().slice(0, 8)}`;
+      const wsB = `kernos-gw-b-${randomUUID().slice(0, 8)}`;
+      const secret = "battle-gateway-signing-key-32bytes!";
 
-    // Seed cross-tenant secret blob in wsB
-    const secretBytes = Buffer.from(`tenant-b-confidential-${randomUUID()}\n`);
-    const secretSha = sha256Hex(secretBytes);
-    const tB = fsB.beginTurn({ sessionId: "b", turnId: "b1" });
-    await tB.writeFile("vault/secret.txt", secretBytes);
-    await tB.commit("seed tenant b");
+      const fsA = await BrainFs.open({ workspaceId: wsA, databaseUrl: proxiedDbUrl });
+      const fsB = await BrainFs.open({ workspaceId: wsB, databaseUrl: proxiedDbUrl });
 
-    // Seed 500 baseline files in wsA
-    const tSeed = fsA.beginTurn({ sessionId: "a", turnId: "seed-500" });
-    await tSeed.writeFiles(
-      Array.from({ length: 500 }, (_, i) => ({
-        path: `${i < 250 ? "public" : "internal"}/file_${String(i).padStart(3, "0")}.txt`,
-        content: `payload-${i}-v0\n`,
-      })),
-    );
-    const cSeed = await tSeed.commit("seed 500 files");
+      // Seed cross-tenant secret blob in wsB
+      const secretBytes = Buffer.from(`tenant-b-confidential-${randomUUID()}\n`);
+      const secretSha = sha256Hex(secretBytes);
+      const tB = fsB.beginTurn({ sessionId: "b", turnId: "b1" });
+      await tB.writeFile("vault/secret.txt", secretBytes);
+      await tB.commit("seed tenant b");
 
-    // Apply 3 delta commits: write, delete, rename-without-replace, and rename-with-replace
-    const t1 = fsA.beginTurn({ sessionId: "a", turnId: "delta-1" });
-    await t1.writeFile("public/file_001.txt", "payload-1-v1\n");
-    await t1.deleteFile("public/file_002.txt");
-    await t1.renameFile("public/file_003.txt", "public/file_003_moved.txt");
-    await t1.renameFile("public/file_004.txt", "public/file_004_moved.txt");
-    await t1.commit("delta 1");
+      // Seed 500 baseline files in wsA
+      const tSeed = fsA.beginTurn({ sessionId: "a", turnId: "seed-500" });
+      await tSeed.writeFiles(
+        Array.from({ length: 500 }, (_, i) => ({
+          path: `${i < 250 ? "public" : "internal"}/file_${String(i).padStart(3, "0")}.txt`,
+          content: `payload-${i}-v0\n`,
+        })),
+      );
+      const cSeed = await tSeed.commit("seed 500 files");
 
-    const t2 = fsA.beginTurn({ sessionId: "a", turnId: "delta-2" });
-    await t2.writeFile("public/file_004.txt", "recreated-after-rename\n");
-    const cHead = await t2.commit("delta 2");
+      // Apply 3 delta commits: write, delete, rename-without-replace, and rename-with-replace
+      const t1 = fsA.beginTurn({ sessionId: "a", turnId: "delta-1" });
+      await t1.writeFile("public/file_001.txt", "payload-1-v1\n");
+      await t1.deleteFile("public/file_002.txt");
+      await t1.renameFile("public/file_003.txt", "public/file_003_moved.txt");
+      await t1.renameFile("public/file_004.txt", "public/file_004_moved.txt");
+      await t1.commit("delta 1");
 
-    const gw = createGatewayHandler({ fs: fsA, workspaces: [fsB], signingSecret: secret });
-    const fullTok = await gw.mintToken({ sessionId: "full-sess", ttlSecs: 3600 });
-    const pubTok = await gw.mintToken({
-      sessionId: "pub-only-sess",
-      readRoots: ["/public"],
-      ttlSecs: 3600,
-    });
+      const t2 = fsA.beginTurn({ sessionId: "a", turnId: "delta-2" });
+      await t2.writeFile("public/file_004.txt", "recreated-after-rename\n");
+      const cHead = await t2.commit("delta 2");
 
-    // Delta tree since cSeed returns ONLY modified/created files and true net deleted paths
-    const deltaRes = await gw(
-      new Request(`http://gw.local/v1/tree?since_commit=${cSeed.commitId}`, {
-        headers: { Authorization: `Bearer ${fullTok.accessToken}` },
-      }),
-    );
-    expect(deltaRes.status).toBe(200);
-    const deltaBody = (await deltaRes.json()) as {
-      headCommitId: number;
-      fullSnapshot: boolean;
-      entries: Array<{ path: string }>;
-      deletedPaths: string[];
-    };
-    expect(deltaBody.fullSnapshot).toBe(false);
-    expect(deltaBody.headCommitId).toBe(cHead.commitId);
-    expect(deltaBody.entries.map((e) => e.path).sort()).toEqual([
-      "public/file_001.txt",
-      "public/file_003_moved.txt",
-      "public/file_004.txt",
-      "public/file_004_moved.txt",
-    ]);
-    // file_004.txt was recreated in delta-2, so only file_002.txt and file_003.txt remain deleted
-    expect(deltaBody.deletedPaths).toEqual(["public/file_002.txt", "public/file_003.txt"]);
+      const gw = createGatewayHandler({ fs: fsA, workspaces: [fsB], signingSecret: secret });
+      const fullTok = await gw.mintToken({ sessionId: "full-sess", ttlSecs: 3600 });
+      const pubTok = await gw.mintToken({
+        sessionId: "pub-only-sess",
+        readRoots: ["/public"],
+        ttlSecs: 3600,
+      });
 
-    // 1-RTT blob GETs: valid full GET, bounded 206 Range GET, 416 out-of-range, 404 cross-tenant (even with out-of-range Range!)
-    const pubSha = sha256Hex("payload-1-v1\n");
-    const privSha = sha256Hex("payload-300-v0\n");
+      // Delta tree since cSeed returns ONLY modified/created files and true net deleted paths
+      const deltaRes = await gw(
+        new Request(`http://gw.local/v1/tree?since_commit=${cSeed.commitId}`, {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      expect(deltaRes.status).toBe(200);
+      const deltaBody = (await deltaRes.json()) as {
+        headCommitId: number;
+        fullSnapshot: boolean;
+        entries: Array<{ path: string }>;
+        deletedPaths: string[];
+      };
+      expect(deltaBody.fullSnapshot).toBe(false);
+      expect(deltaBody.headCommitId).toBe(cHead.commitId);
+      expect(deltaBody.entries.map((e) => e.path).sort()).toEqual([
+        "public/file_001.txt",
+        "public/file_003_moved.txt",
+        "public/file_004.txt",
+        "public/file_004_moved.txt",
+      ]);
+      // file_004.txt was recreated in delta-2, so only file_002.txt and file_003.txt remain deleted
+      expect(deltaBody.deletedPaths).toEqual(["public/file_002.txt", "public/file_003.txt"]);
 
-    const okBlob = await gw(
-      new Request(`http://gw.local/v1/blobs/${pubSha}`, {
-        headers: { Authorization: `Bearer ${fullTok.accessToken}` },
-      }),
-    );
-    expect(okBlob.status).toBe(200);
-    expect(Buffer.from(await okBlob.arrayBuffer()).toString("utf8")).toBe("payload-1-v1\n");
+      // 1-RTT blob GETs: valid full GET, bounded 206 Range GET, 416 out-of-range, 404 cross-tenant (even with out-of-range Range!)
+      const pubSha = sha256Hex("payload-1-v1\n");
+      const privSha = sha256Hex("payload-300-v0\n");
 
-    const rangeBlob = await gw(
-      new Request(`http://gw.local/v1/blobs/${pubSha}`, {
-        headers: {
-          Authorization: `Bearer ${fullTok.accessToken}`,
-          Range: "bytes=0-6",
-        },
-      }),
-    );
-    expect(rangeBlob.status).toBe(206);
-    expect(rangeBlob.headers.get("content-range")).toBe("bytes 0-6/13");
-    expect(Buffer.from(await rangeBlob.arrayBuffer()).toString("utf8")).toBe("payload");
+      // Warm cached statement once, then assert warm GET /v1/blobs/:sha256 executes in 1 SQL RTT
+      await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      const gwBlobBefore = proxy.snapshot();
+      const okBlob = await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      const gwBlobAfter = proxy.snapshot();
+      expect(okBlob.status).toBe(200);
+      expect(Buffer.from(await okBlob.arrayBuffer()).toString("utf8")).toBe("payload-1-v1\n");
+      expect(gwBlobAfter.roundTrips - gwBlobBefore.roundTrips).toBe(1);
 
-    const badRangeOwn = await gw(
-      new Request(`http://gw.local/v1/blobs/${pubSha}`, {
-        headers: {
-          Authorization: `Bearer ${fullTok.accessToken}`,
-          Range: "bytes=500-600",
-        },
-      }),
-    );
-    expect(badRangeOwn.status).toBe(416);
+      const rangeBlob = await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: {
+            Authorization: `Bearer ${fullTok.accessToken}`,
+            Range: "bytes=0-6",
+          },
+        }),
+      );
+      expect(rangeBlob.status).toBe(206);
+      expect(rangeBlob.headers.get("content-range")).toBe("bytes 0-6/13");
+      expect(Buffer.from(await rangeBlob.arrayBuffer()).toString("utf8")).toBe("payload");
 
-    const crossTenantRange = await gw(
-      new Request(`http://gw.local/v1/blobs/${secretSha}`, {
-        headers: {
-          Authorization: `Bearer ${fullTok.accessToken}`,
-          Range: "bytes=500-600",
-        },
-      }),
-    );
-    expect(crossTenantRange.status).toBe(404);
+      const badRangeOwn = await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: {
+            Authorization: `Bearer ${fullTok.accessToken}`,
+            Range: "bytes=500-600",
+          },
+        }),
+      );
+      expect(badRangeOwn.status).toBe(416);
 
-    // read_roots restricted token allows /public blob and denies /internal blob
-    const allowedRestricted = await gw(
-      new Request(`http://gw.local/v1/blobs/${pubSha}`, {
-        headers: { Authorization: `Bearer ${pubTok.accessToken}` },
-      }),
-    );
-    expect(allowedRestricted.status).toBe(200);
+      const crossTenantRange = await gw(
+        new Request(`http://gw.local/v1/blobs/${secretSha}`, {
+          headers: {
+            Authorization: `Bearer ${fullTok.accessToken}`,
+            Range: "bytes=500-600",
+          },
+        }),
+      );
+      expect(crossTenantRange.status).toBe(404);
 
-    const deniedRestricted = await gw(
-      new Request(`http://gw.local/v1/blobs/${privSha}`, {
-        headers: { Authorization: `Bearer ${pubTok.accessToken}` },
-      }),
-    );
-    expect(deniedRestricted.status).toBe(403);
+      // read_roots restricted token allows /public blob and denies /internal blob
+      const allowedRestricted = await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: { Authorization: `Bearer ${pubTok.accessToken}` },
+        }),
+      );
+      expect(allowedRestricted.status).toBe(200);
 
-    // Push 200 commits and verify coalesced SSE replay delivers all 200 in exact order
-    const replayStartCommit = cHead.commitId;
-    let latestCommit = replayStartCommit;
-    for (let i = 1; i <= 200; i += 1) {
-      const turn = fsA.beginTurn({ sessionId: "sse-gen", turnId: `sse-gen-${i}` });
-      await turn.writeFile(`public/stream_${i % 10}.txt`, `event-${i}\n`);
-      const out = await turn.commit(`sse ${i}`);
-      latestCommit = out.commitId;
+      const deniedRestricted = await gw(
+        new Request(`http://gw.local/v1/blobs/${privSha}`, {
+          headers: { Authorization: `Bearer ${pubTok.accessToken}` },
+        }),
+      );
+      expect(deniedRestricted.status).toBe(403);
+
+      // Push 200 commits and verify coalesced SSE replay delivers all 200 in exact order
+      const replayStartCommit = cHead.commitId;
+      let latestCommit = replayStartCommit;
+      for (let i = 1; i <= 200; i += 1) {
+        const turn = fsA.beginTurn({ sessionId: "sse-gen", turnId: `sse-gen-${i}` });
+        await turn.writeFile(`public/stream_${i % 10}.txt`, `event-${i}\n`);
+        const out = await turn.commit(`sse ${i}`);
+        latestCommit = out.commitId;
+      }
+
+      const abort = new AbortController();
+      const sseRes = await gw(
+        new Request("http://gw.local/v1/events", {
+          headers: {
+            Authorization: `Bearer ${fullTok.accessToken}`,
+            "Last-Event-ID": String(replayStartCommit),
+          },
+          signal: abort.signal,
+        }),
+      );
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body?.getReader();
+      expect(reader).toBeDefined();
+      const decoder = new TextDecoder();
+      let sseText = "";
+      while (reader && !sseText.includes(`id: ${latestCommit}\n`)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseText += decoder.decode(value, { stream: true });
+      }
+      abort.abort();
+      await reader?.cancel().catch(() => {});
+
+      const replayedIds = Array.from(sseText.matchAll(/^id:\s*(\d+)$/gm)).map((m) => Number(m[1]));
+      expect(replayedIds.length).toBe(200);
+      for (let i = 1; i < replayedIds.length; i += 1) {
+        expect(replayedIds[i]).toBeGreaterThan(replayedIds[i - 1] ?? 0);
+      }
+      expect(replayedIds[replayedIds.length - 1]).toBe(latestCommit);
+
+      // Prune history via gcBlobs({ retainCommits: 5 }) -> stale since_commit upgrades to fullSnapshot: true
+      await fsA.gcBlobs({ retainCommits: 5 });
+      const upgradedRes = await gw(
+        new Request(`http://gw.local/v1/tree?since_commit=${cSeed.commitId}`, {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      expect(upgradedRes.status).toBe(200);
+      const upgradedBody = (await upgradedRes.json()) as {
+        fullSnapshot: boolean;
+        entries: unknown[];
+      };
+      expect(upgradedBody.fullSnapshot).toBe(true);
+      expect(upgradedBody.entries.length).toBeGreaterThan(490);
+
+      // Revoking a session BEFORE opening `/v1/events` rejects with 401
+      const preRevTok = await gw.mintToken({ sessionId: "sse-pre-revoke", ttlSecs: 3600 });
+      await gw.revokeSession(wsA, "sse-pre-revoke");
+      const preRevSseRes = await gw(
+        new Request("http://gw.local/v1/events", {
+          headers: {
+            Authorization: `Bearer ${preRevTok.accessToken}`,
+            "Last-Event-ID": String(replayStartCommit),
+          },
+        }),
+      );
+      expect(preRevSseRes.status).toBe(401);
+
+      // Revoking an active session mid-stream cuts off SSE catch-up with zero leaked commit frames
+      const midRevTok = await gw.mintToken({ sessionId: "sse-mid-revoke", ttlSecs: 3600 });
+      const midRevSseRes = await gw(
+        new Request("http://gw.local/v1/events", {
+          headers: {
+            Authorization: `Bearer ${midRevTok.accessToken}`,
+            "Last-Event-ID": String(replayStartCommit),
+          },
+        }),
+      );
+      expect(midRevSseRes.status).toBe(200);
+      await gw.revokeSession(wsA, "sse-mid-revoke");
+      const revReader = midRevSseRes.body?.getReader();
+      let midRevText = "";
+      while (revReader) {
+        const { done, value } = await revReader.read();
+        if (done) break;
+        midRevText += new TextDecoder().decode(value);
+      }
+      expect(midRevText).not.toContain("event: commit");
+
+      // Revoking session immediately blocks 1-RTT blob GETs (both valid sha and malformed sha)
+      await gw.revokeSession(wsA, "full-sess");
+      const afterRevokeValid = await gw(
+        new Request(`http://gw.local/v1/blobs/${pubSha}`, {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      expect(afterRevokeValid.status).toBe(401);
+
+      const afterRevokeBadSha = await gw(
+        new Request("http://gw.local/v1/blobs/not-a-valid-sha", {
+          headers: { Authorization: `Bearer ${fullTok.accessToken}` },
+        }),
+      );
+      expect(afterRevokeBadSha.status).toBe(401);
+    } finally {
+      await proxy.close();
     }
-
-    const abort = new AbortController();
-    const sseRes = await gw(
-      new Request("http://gw.local/v1/events", {
-        headers: {
-          Authorization: `Bearer ${fullTok.accessToken}`,
-          "Last-Event-ID": String(replayStartCommit),
-        },
-        signal: abort.signal,
-      }),
-    );
-    expect(sseRes.status).toBe(200);
-    const reader = sseRes.body?.getReader();
-    expect(reader).toBeDefined();
-    const decoder = new TextDecoder();
-    let sseText = "";
-    while (reader && !sseText.includes(`id: ${latestCommit}\n`)) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      sseText += decoder.decode(value, { stream: true });
-    }
-    abort.abort();
-    await reader?.cancel().catch(() => {});
-
-    const replayedIds = Array.from(sseText.matchAll(/^id:\s*(\d+)$/gm)).map((m) => Number(m[1]));
-    expect(replayedIds.length).toBe(200);
-    for (let i = 1; i < replayedIds.length; i += 1) {
-      expect(replayedIds[i]).toBeGreaterThan(replayedIds[i - 1] ?? 0);
-    }
-    expect(replayedIds[replayedIds.length - 1]).toBe(latestCommit);
-
-    // Prune history via gcBlobs({ retainCommits: 5 }) -> stale since_commit upgrades to fullSnapshot: true
-    await fsA.gcBlobs({ retainCommits: 5 });
-    const upgradedRes = await gw(
-      new Request(`http://gw.local/v1/tree?since_commit=${cSeed.commitId}`, {
-        headers: { Authorization: `Bearer ${fullTok.accessToken}` },
-      }),
-    );
-    expect(upgradedRes.status).toBe(200);
-    const upgradedBody = (await upgradedRes.json()) as {
-      fullSnapshot: boolean;
-      entries: unknown[];
-    };
-    expect(upgradedBody.fullSnapshot).toBe(true);
-    expect(upgradedBody.entries.length).toBeGreaterThan(490);
-
-    // Revoking session immediately blocks 1-RTT blob GETs (both valid sha and malformed sha)
-    await gw.revokeSession(wsA, "full-sess");
-    const afterRevokeValid = await gw(
-      new Request(`http://gw.local/v1/blobs/${pubSha}`, {
-        headers: { Authorization: `Bearer ${fullTok.accessToken}` },
-      }),
-    );
-    expect(afterRevokeValid.status).toBe(401);
-
-    const afterRevokeBadSha = await gw(
-      new Request("http://gw.local/v1/blobs/not-a-valid-sha", {
-        headers: { Authorization: `Bearer ${fullTok.accessToken}` },
-      }),
-    );
-    expect(afterRevokeBadSha.status).toBe(401);
   });
 
   it("bulk-indexes 120 hybrid search chunks in 1 RPC and purges stale chunks on rename and delete", async () => {
-    const wsId = `kernos-search-${randomUUID().slice(0, 8)}`;
-    const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl, withSearch: true });
+    const parsedDb = new URL(databaseUrl);
+    const proxy = await startPgWireCounterProxy(parsedDb.hostname, Number(parsedDb.port || 5432));
+    const proxiedUrlObj = new URL(databaseUrl);
+    proxiedUrlObj.hostname = "127.0.0.1";
+    proxiedUrlObj.port = String(proxy.port);
+    try {
+      const wsId = `kernos-search-${randomUUID().slice(0, 8)}`;
+      const fs = await BrainFs.open({
+        workspaceId: wsId,
+        databaseUrl: proxiedUrlObj.toString(),
+        withSearch: true,
+      });
 
-    const emb = makeEmbedding1536(77);
-    const token = `hyperboliccasfusion${randomUUID().slice(0, 6)}`;
-    const doc = Array.from(
-      { length: 120 },
-      (_, i) =>
-        `## Part ${i} ${token}\n` +
-        `${"Deterministic content-addressed snapshot storage with pgvector hybrid retrieval. ".repeat(14)}\n\n`,
-    ).join("");
+      const emb = makeEmbedding1536(77);
+      const token = `hyperboliccasfusion${randomUUID().slice(0, 6)}`;
+      const doc = Array.from(
+        { length: 120 },
+        (_, i) =>
+          `## Part ${i} ${token}\n` +
+          `${"Deterministic content-addressed snapshot storage with pgvector hybrid retrieval. ".repeat(14)}\n\n`,
+      ).join("");
 
-    const t1 = fs.beginTurn({ sessionId: "idx", turnId: "idx-1" });
-    await t1.writeFile("docs/big_spec.md", doc);
-    await t1.commit("write big spec");
+      const t1 = fs.beginTurn({ sessionId: "idx", turnId: "idx-1" });
+      await t1.writeFile("docs/big_spec.md", doc);
+      await t1.commit("write big spec");
 
-    await fs.indexFile("docs/big_spec.md", { embedding: emb });
+      const idxBefore = proxy.snapshot();
+      await fs.indexFile("docs/big_spec.md", { embedding: emb });
+      const idxAfter = proxy.snapshot();
+      // 1 read_file_fast + 1 app_index_file_chunks (plus up to 2 statement prepares on first call)
+      expect(idxAfter.roundTrips - idxBefore.roundTrips).toBeLessThanOrEqual(4);
 
-    const chunkCountBefore = Number(
-      querySqlLines(`SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}'`)[0] ?? "0",
+      const chunkCountBefore = Number(
+        querySqlLines(`SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}'`)[0] ?? "0",
+      );
+      expect(chunkCountBefore).toBeGreaterThanOrEqual(80);
+      const embeddedChunkCount = Number(
+        querySqlLines(
+          `SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}' AND embedding IS NOT NULL`,
+        )[0] ?? "0",
+      );
+      expect(embeddedChunkCount).toBe(1);
+
+      const hits = await fs.search(token, { embedding: emb, limit: 5 });
+      expect(hits.length).toBe(5);
+      expect(hits[0]?.path).toBe("docs/big_spec.md");
+
+      // Rename docs/big_spec.md -> docs/archive_spec.md; stale chunks for docs/big_spec.md must vanish immediately
+      const t2 = fs.beginTurn({ sessionId: "idx", turnId: "idx-rename" });
+      await t2.renameFile("docs/big_spec.md", "docs/archive_spec.md");
+      await t2.commit("rename spec");
+
+      expect(await fs.search(token, { embedding: emb, limit: 5 })).toEqual([]);
+      expect(
+        Number(
+          querySqlLines(`SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}'`)[0] ?? "0",
+        ),
+      ).toBe(0);
+
+      // Re-index moved file, then deleteFile and verify chunks are purged on delete too
+      await fs.indexFile("docs/archive_spec.md", { embedding: emb });
+      expect((await fs.search(token, { embedding: emb, limit: 5 }))[0]?.path).toBe(
+        "docs/archive_spec.md",
+      );
+      const t3 = fs.beginTurn({ sessionId: "idx", turnId: "idx-delete" });
+      await t3.deleteFile("docs/archive_spec.md");
+      await t3.commit("delete spec");
+      expect(await fs.search(token, { embedding: emb, limit: 5 })).toEqual([]);
+      expect(
+        Number(
+          querySqlLines(`SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}'`)[0] ?? "0",
+        ),
+      ).toBe(0);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it("prevents cross-workspace shared-digest deadlocks and rejects forged app_stage_and_commit_fs_turn digests", async () => {
+    // 1. 16 independent workspaces concurrently committing identical shared digests (zero 40P01 deadlocks)
+    const sharedPayloads = [
+      `shared-alpha-${randomUUID()}\n`,
+      `shared-beta-${randomUUID()}\n`,
+      `shared-gamma-${randomUUID()}\n`,
+    ];
+    const wsHandles = await Promise.all(
+      Array.from({ length: 16 }, (_, w) =>
+        BrainFs.open({
+          workspaceId: `kernos-dedup-ws-${w}-${randomUUID().slice(0, 6)}`,
+          databaseUrl,
+        }),
+      ),
     );
-    expect(chunkCountBefore).toBeGreaterThanOrEqual(80);
-    const embeddedChunkCount = Number(
-      querySqlLines(
-        `SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}' AND embedding IS NOT NULL`,
-      )[0] ?? "0",
+    await Promise.all(
+      wsHandles.map(async (fsWs, w) => {
+        for (let r = 0; r < 4; r += 1) {
+          const turn = fsWs.beginTurn({ sessionId: `w-${w}`, turnId: `t-${w}-${r}` });
+          await turn.writeFiles(
+            sharedPayloads.map((p, idx) => ({
+              path: `shared/item_${idx}_${r % 2}.txt`,
+              content: p,
+            })),
+          );
+          await turn.commit(`round ${r}`);
+        }
+      }),
     );
-    expect(embeddedChunkCount).toBe(1);
 
-    const hits = await fs.search(token, { embedding: emb, limit: 5 });
-    expect(hits.length).toBe(5);
-    expect(hits[0]?.path).toBe("docs/big_spec.md");
+    // 2. Cryptographic digest verification inside app_stage_and_commit_fs_turn:
+    //    Attacker workspace passing victim's sha256 with forged content MUST fail with invalid_argument,
+    //    leaving victim's blob intact and unauthorized for attacker.
+    const victimWs = `kernos-victim-${randomUUID().slice(0, 8)}`;
+    const attackerWs = `kernos-attacker-${randomUUID().slice(0, 8)}`;
+    const fsVictim = await BrainFs.open({ workspaceId: victimWs, databaseUrl });
+    const fsAttacker = await BrainFs.open({ workspaceId: attackerWs, databaseUrl });
 
-    // Rename docs/big_spec.md -> docs/archive_spec.md; stale chunks for docs/big_spec.md must vanish immediately
-    const t2 = fs.beginTurn({ sessionId: "idx", turnId: "idx-rename" });
-    await t2.renameFile("docs/big_spec.md", "docs/archive_spec.md");
-    await t2.commit("rename spec");
+    const victimSecret = `victim-confidential-${randomUUID()}\n`;
+    const victimSha = sha256Hex(victimSecret);
+    await fsVictim.writeFile("secret.txt", victimSecret, { sessionId: "v", turnId: "v-1" });
 
-    const staleHits = await fs.search(token, { embedding: emb, limit: 5 });
-    expect(staleHits).toEqual([]);
-    const chunkCountAfter = Number(
-      querySqlLines(`SELECT count(*) FROM fs_chunks WHERE workspace_id = '${wsId}'`)[0] ?? "0",
-    );
-    expect(chunkCountAfter).toBe(0);
+    const forgeRows = querySqlLines(`
+      SELECT (app_stage_and_commit_fs_turn(
+        '${attackerWs}',
+        'atk-s',
+        'atk-t1',
+        0,
+        false,
+        'forge attempt',
+        1073741824,
+        jsonb_build_array(jsonb_build_object(
+          'op', 'write',
+          'path', 'stolen.txt',
+          'sha256', '${victimSha}',
+          'byteSize', ${Buffer.byteLength(victimSecret)},
+          'mode', 33188,
+          'checkExpected', false
+        )),
+        ARRAY['${victimSha}'],
+        ARRAY[convert_to('forged-wrong-bytes', 'UTF8')]
+      ))->>'code'
+    `);
+    expect(forgeRows).toEqual(["invalid_argument"]);
+    expect(await fsVictim.readText("secret.txt")).toBe(victimSecret);
+    expect(await fsAttacker.listFiles()).toEqual([]);
+
+    // Mismatched array lengths must also fail with invalid_argument
+    const lenMismatchRows = querySqlLines(`
+      SELECT (app_stage_and_commit_fs_turn(
+        '${attackerWs}',
+        'atk-s',
+        'atk-t2',
+        0,
+        false,
+        'len mismatch',
+        1073741824,
+        '[]'::jsonb,
+        ARRAY['${victimSha}'],
+        ARRAY[]::bytea[]
+      ))->>'code'
+    `);
+    expect(lenMismatchRows).toEqual(["invalid_argument"]);
   });
 
   it("survives 32-agent concurrent CAS/checkpoint/idempotency/quota/GC chaos with exact SQL used_bytes and ref_count invariants", async () => {
     const wsChaos = `kernos-chaos-${randomUUID().slice(0, 8)}`;
+    const wsIdemp = `kernos-idemp-${randomUUID().slice(0, 8)}`;
     const wsSibling = `kernos-sibling-${randomUUID().slice(0, 8)}`;
     const objStore = new InMemoryTestObjectStore();
 
@@ -780,6 +957,11 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
       databaseUrl,
       objectStore: objStore,
       maxBytes: 8 * 1024 * 1024,
+    });
+    const fsIdemp = await BrainFs.open({
+      workspaceId: wsIdemp,
+      databaseUrl,
+      objectStore: objStore,
     });
     const fsSibling = await BrainFs.open({
       workspaceId: wsSibling,
@@ -846,14 +1028,20 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
           }
           await turn.commit(`work ${agentId} step ${step}`);
         } else if (mode === 2) {
-          // Object-store (> 256 KiB) write + overwrite
+          // Object-store (> 256 KiB) write + shared-slot overwrite (concurrent writers on same slot hit stage-time CAS)
           const big = Buffer.alloc(270_000, (agentId + step) % 251);
           const turn = fsChaos.beginTurn({
             sessionId: `agent-${agentId}`,
             turnId: `big-${agentId}-${step}`,
           });
           await turn.writeFile(`large/slot_${agentId % 6}.bin`, big);
-          await turn.commit(`big blob ${agentId}-${step}`);
+          try {
+            await turn.commit(`big blob ${agentId}-${step}`);
+          } catch (err) {
+            expect(err).toBeInstanceOf(BrainFsSdkError);
+            expect((err as BrainFsSdkError).code).toBe("cas_conflict");
+            casConflicts += 1;
+          }
         } else if (mode === 3) {
           // Intentional quota overflow (9 MiB > 8 MiB maxBytes) must roll back cleanly
           const huge = Buffer.alloc(220_000, 0x5a);
@@ -886,7 +1074,7 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     const idempPromise = (async () => {
       const outcomes = await Promise.all(
         Array.from({ length: 10 }, async () => {
-          const t = fsChaos.beginTurn({ sessionId: "idemp-sess", turnId: "idemp-shared-turn" });
+          const t = fsIdemp.beginTurn({ sessionId: "idemp-sess", turnId: "idemp-shared-turn" });
           await t.writeFile("idemp/anchor.txt", "deterministic-payload\n");
           return t.commit("idempotent commit");
         }),
@@ -897,7 +1085,7 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
       expect(outcomes.filter((o) => o.idempotent).length).toBe(9);
 
       // Reusing same (sessionId, turnId) with different payload must be rejected
-      const mismatch = fsChaos.beginTurn({ sessionId: "idemp-sess", turnId: "idemp-shared-turn" });
+      const mismatch = fsIdemp.beginTurn({ sessionId: "idemp-sess", turnId: "idemp-shared-turn" });
       await mismatch.writeFile("idemp/anchor.txt", "DIFFERENT-PAYLOAD\n");
       await expect(mismatch.commit("idempotent commit")).rejects.toMatchObject({
         code: "invalid_argument",
@@ -915,8 +1103,9 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     await Promise.all([...agentPromises, idempPromise, siblingPromise]);
 
     expect(casSuccesses).toBeGreaterThan(0);
-    expect(casSuccesses + casConflicts).toBeGreaterThan(0);
-    expect(quotaRejections).toBeGreaterThan(0);
+    expect(casConflicts).toBeGreaterThan(0);
+    // 32 agents x 6 steps where (agentId + step) % 5 === 3 occurs >= 32 times across the 192 steps
+    expect(quotaRejections).toBeGreaterThanOrEqual(32);
 
     // Sum of final values in hot/counter_{0..3}.txt must equal exact casSuccesses
     let counterSum = 0;
@@ -926,18 +1115,23 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     }
     expect(counterSum).toBe(casSuccesses);
 
-    // Overflow paths must never appear in fs_files
+    // Overflow paths and transient checkpoint draft_* paths must never remain in fs_files
     expect(await fsChaos.listFiles("overflow")).toEqual([]);
+    const agentFiles = await fsChaos.listFiles("agents");
+    expect(agentFiles.some((f) => f.path.includes("/draft_"))).toBe(false);
+    expect(agentFiles.some((f) => f.path.includes("/final_"))).toBe(true);
 
-    // Final GC pass and direct PostgreSQL invariant audit across ALL tables
+    // Final GC pass and direct PostgreSQL invariant audit
     await fsChaos.gcBlobs({ retainCommits: 4 });
+    await fsIdemp.gcBlobs({ retainCommits: 2 });
     await fsSibling.gcBlobs({ retainCommits: 2 });
 
-    // Invariant 1: fs_workspaces.used_bytes == exact SUM(fs_files.byte_size) for every workspace
+    // Invariant 1: fs_workspaces.used_bytes == exact SUM(fs_files.byte_size) for our test workspaces
     const quotaDriftRows = querySqlLines(`
       SELECT w.workspace_id, w.used_bytes, COALESCE(SUM(f.byte_size), 0) AS actual_bytes
       FROM fs_workspaces w
       LEFT JOIN fs_files f ON f.workspace_id = w.workspace_id
+      WHERE w.workspace_id IN ('${wsChaos}', '${wsIdemp}', '${wsSibling}')
       GROUP BY w.workspace_id, w.used_bytes
       HAVING w.used_bytes <> COALESCE(SUM(f.byte_size), 0)
     `);

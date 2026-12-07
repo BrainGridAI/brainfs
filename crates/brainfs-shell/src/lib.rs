@@ -188,7 +188,8 @@ impl FsBackend for TurnFsBackend {
             for f in files {
                 if f.path == rel || f.path.starts_with(&prefix) {
                     self.turn
-                        .delete_file_sync(&format!("/{}", f.path), None)
+                        .delete_file(&format!("/{}", f.path), None)
+                        .await
                         .map_err(map_fs_err)?;
                 }
             }
@@ -198,7 +199,7 @@ impl FsBackend for TurnFsBackend {
             if self.turn.shell_remove_vdir(&abs, false) {
                 return Ok(());
             }
-            self.turn.delete_file_sync(&abs, None).map_err(map_fs_err)
+            self.turn.delete_file(&abs, None).await.map_err(map_fs_err)
         }
     }
 

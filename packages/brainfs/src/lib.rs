@@ -793,9 +793,13 @@ impl BrainFsStore for JsDbAdapterStore {
     ) -> std::result::Result<CommitTurnOutcome, BrainFsError> {
         let mutations_str = serde_json::to_string(&input.mutations)
             .map_err(|e| BrainFsError::Storage(format!("serialize mutations failed: {e}")))?;
+        let base_cid_val = match input.base_commit_id {
+            Some(cid) => json!(cid.to_string()),
+            None => Value::Null,
+        };
         let rows = self
             .query_rows(
-                "SELECT app_commit_fs_turn($1, $2, $3, $4::int4, $5::bool, $6, $7::bigint, $8::jsonb) AS res",
+                "SELECT app_commit_fs_turn($1, $2, $3, $4::int4, $5::bool, $6, $7::bigint, $8::jsonb, $9::bigint) AS res",
                 vec![
                     json!(input.workspace_id),
                     json!(input.session_id),
@@ -805,6 +809,7 @@ impl BrainFsStore for JsDbAdapterStore {
                     json!(input.message),
                     json!(input.default_max_bytes.to_string()),
                     json!(mutations_str),
+                    base_cid_val,
                 ],
             )
             .await?;
@@ -1907,12 +1912,70 @@ impl NativeBrainFsTurn {
     }
 
     #[napi]
-    pub fn try_write_files_sync(&self, paths: Vec<String>, contents: Vec<Buffer>) -> Result<bool> {
-        let items: Vec<(String, Vec<u8>)> = paths
-            .into_iter()
-            .zip(contents.into_iter().map(|b| b.to_vec()))
-            .collect();
-        self.turn.try_write_files_sync(items).map_err(to_napi_err)
+    pub async fn write_files(
+        &self,
+        paths: Vec<String>,
+        contents: Vec<Buffer>,
+        modes: Option<Vec<Option<i32>>>,
+        symlink_targets: Option<Vec<Option<String>>>,
+        check_expecteds: Option<Vec<bool>>,
+        expected_sha256s: Option<Vec<Option<String>>>,
+    ) -> Result<()> {
+        let len = paths.len();
+        if contents.len() != len {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(format!(
+                "write_files length mismatch: {} paths vs {} contents",
+                len,
+                contents.len()
+            ))));
+        }
+        if let Some(ref m) = modes
+            && m.len() != len
+        {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(
+                "write_files modes length mismatch".to_string(),
+            )));
+        }
+        if let Some(ref s) = symlink_targets
+            && s.len() != len
+        {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(
+                "write_files symlink_targets length mismatch".to_string(),
+            )));
+        }
+        if let Some(ref c) = check_expecteds
+            && c.len() != len
+        {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(
+                "write_files check_expecteds length mismatch".to_string(),
+            )));
+        }
+        if let Some(ref e) = expected_sha256s
+            && e.len() != len
+        {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(
+                "write_files expected_sha256s length mismatch".to_string(),
+            )));
+        }
+
+        let mut items = Vec::with_capacity(len);
+        for i in 0..len {
+            let mode = modes.as_ref().and_then(|v| v[i]);
+            let symlink_target = symlink_targets.as_ref().and_then(|v| v[i].clone());
+            let check_exp = check_expecteds.as_ref().is_some_and(|v| v[i]);
+            let exp_val = expected_sha256s.as_ref().and_then(|v| v[i].clone());
+            items.push(brainfs_core::turn::WriteBatchItem {
+                path: paths[i].clone(),
+                bytes: contents[i].to_vec(),
+                opts: WriteFileOptions {
+                    mode,
+                    symlink_target,
+                    expected_sha256: if check_exp { Some(exp_val) } else { None },
+                },
+            });
+        }
+
+        self.turn.write_files(items).await.map_err(to_napi_err)
     }
 
     #[napi]
@@ -1975,21 +2038,6 @@ impl NativeBrainFsTurn {
             .edit_file(&path, &old_text, &new_text)
             .await
             .map_err(to_napi_err)
-    }
-
-    #[napi]
-    pub fn delete_file_sync(
-        &self,
-        path: String,
-        check_expected: bool,
-        expected_sha256: Option<String>,
-    ) -> Result<()> {
-        let exp = if check_expected {
-            Some(expected_sha256)
-        } else {
-            None
-        };
-        self.turn.delete_file_sync(&path, exp).map_err(to_napi_err)
     }
 
     #[napi]

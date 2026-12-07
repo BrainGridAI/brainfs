@@ -189,7 +189,14 @@ interface NativeTurnBinding {
   readFile(path: string): Promise<Buffer>;
   readFiles(paths: string[]): Promise<Buffer[]>;
   readLines(path: string, startLine: number, endLine: number): Promise<string>;
-  tryWriteFilesSync(paths: string[], contents: Buffer[]): boolean;
+  writeFiles(
+    paths: string[],
+    contents: Buffer[],
+    modes?: Array<number | null> | null,
+    symlinkTargets?: Array<string | null> | null,
+    checkExpecteds?: boolean[] | null,
+    expectedSha256s?: Array<string | null> | null,
+  ): Promise<void>;
   tryWriteFileSync(
     path: string,
     content: Buffer,
@@ -207,11 +214,6 @@ interface NativeTurnBinding {
     expectedSha256: string | null | undefined,
   ): Promise<void>;
   editFile(path: string, oldText: string, newText: string): Promise<string>;
-  deleteFileSync(
-    path: string,
-    checkExpected: boolean,
-    expectedSha256: string | null | undefined,
-  ): void;
   deleteFile(
     path: string,
     checkExpected: boolean,
@@ -692,29 +694,38 @@ export class BrainFsTurn {
     if (items.length === 0) {
       return;
     }
-    const allDefaultOpts = items.every(
-      (item) =>
-        item.mode === undefined &&
-        item.symlinkTarget === undefined &&
-        !Object.hasOwn(item, "expectedHash"),
-    );
-    if (allDefaultOpts) {
-      const paths = new Array<string>(items.length);
-      const contents = new Array<Buffer>(items.length);
-      for (let i = 0; i < items.length; i += 1) {
-        paths[i] = items[i].path;
-        contents[i] = toBuffer(items[i].content);
-      }
-      try {
-        if (this._native.tryWriteFilesSync(paths, contents)) {
-          return;
-        }
-      } catch (err) {
-        unwrapNativeError(err);
-      }
+    const paths = new Array<string>(items.length);
+    const contents = new Array<Buffer>(items.length);
+    let anyMode = false;
+    let anySymlink = false;
+    let anyExpected = false;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      paths[i] = item.path;
+      contents[i] = toBuffer(item.content);
+      if (item.mode !== undefined) anyMode = true;
+      if (item.symlinkTarget !== undefined) anySymlink = true;
+      if (Object.hasOwn(item, "expectedHash")) anyExpected = true;
     }
-    for (const item of items) {
-      await this.writeFile(item.path, item.content, item);
+    const modes = anyMode ? items.map((it) => it.mode ?? null) : null;
+    const symlinkTargets = anySymlink ? items.map((it) => it.symlinkTarget ?? null) : null;
+    const checkExpecteds = anyExpected
+      ? items.map((it) => Object.hasOwn(it, "expectedHash"))
+      : null;
+    const expectedSha256s = anyExpected
+      ? items.map((it) => (Object.hasOwn(it, "expectedHash") ? (it.expectedHash ?? null) : null))
+      : null;
+    try {
+      await this._native.writeFiles(
+        paths,
+        contents,
+        modes,
+        symlinkTargets,
+        checkExpecteds,
+        expectedSha256s,
+      );
+    } catch (err) {
+      unwrapNativeError(err);
     }
   }
 
@@ -741,7 +752,7 @@ export class BrainFsTurn {
   async deleteFile(path: string, opts: { expectedHash?: string | null } = {}): Promise<void> {
     const hasExpected = Object.hasOwn(opts, "expectedHash");
     try {
-      this._native.deleteFileSync(path, hasExpected, opts.expectedHash ?? null);
+      await this._native.deleteFile(path, hasExpected, opts.expectedHash ?? null);
     } catch (err) {
       unwrapNativeError(err);
     }

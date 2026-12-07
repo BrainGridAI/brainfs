@@ -104,6 +104,8 @@ pub struct CommitTurnInput {
     pub message: String,
     pub default_max_bytes: u64,
     pub mutations: Vec<RawMutation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,24 +711,61 @@ fn pg_err(context: &str, err: tokio_postgres::Error) -> BrainFsError {
 #[async_trait]
 impl BrainFsStore for PostgresStore {
     async fn migrate(&self, with_search: bool) -> Result<(), BrainFsError> {
-        let client =
+        let mut client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
             })?;
-        client
-            .batch_execute(CORE_MIGRATION_SQL)
+        let tx = client
+            .transaction()
             .await
-            .map_err(|e| BrainFsError::Storage(format!("core migration failed: {e}")))?;
+            .map_err(|e| pg_err("start migration transaction failed", e))?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('brainfs_schema_migrate', 0))",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("acquire migration advisory lock failed", e))?;
+
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS fs_schema_migrations (
+               version text PRIMARY KEY,
+               applied_at timestamptz NOT NULL DEFAULT now()
+             )",
+        )
+        .await
+        .map_err(|e| pg_err("create fs_schema_migrations failed", e))?;
+
+        let applied_rows = tx
+            .query("SELECT version FROM fs_schema_migrations", &[])
+            .await
+            .map_err(|e| pg_err("read fs_schema_migrations failed", e))?;
+        let applied: std::collections::HashSet<String> =
+            applied_rows.into_iter().map(|r| r.get(0)).collect();
+
+        let mut steps: Vec<(&str, &str)> =
+            vec![("20261206060000_brainfs_core", CORE_MIGRATION_SQL)];
         if with_search {
-            client
-                .batch_execute(SEARCH_MIGRATION_SQL)
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("search migration failed: {e}")))?;
+            steps.push(("20261206060001_brainfs_search", SEARCH_MIGRATION_SQL));
         }
-        client
-            .batch_execute(PERF_MIGRATION_SQL)
+        steps.push(("20261206221023_perf_bulk_ops", PERF_MIGRATION_SQL));
+
+        for (version, sql) in steps {
+            if !applied.contains(version) {
+                tx.batch_execute(sql)
+                    .await
+                    .map_err(|e| pg_err(&format!("migration {version} failed"), e))?;
+                tx.execute(
+                    "INSERT INTO fs_schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING",
+                    &[&version],
+                )
+                .await
+                .map_err(|e| pg_err(&format!("record migration {version} failed"), e))?;
+            }
+        }
+
+        tx.commit()
             .await
-            .map_err(|e| BrainFsError::Storage(format!("perf migration failed: {e}")))?;
+            .map_err(|e| pg_err("commit migration transaction failed", e))?;
         Ok(())
     }
 
@@ -1043,6 +1082,19 @@ impl BrainFsStore for PostgresStore {
 
         let mut dedup: BTreeMap<&str, &[u8]> = BTreeMap::new();
         for (sha, bytes) in &inline_blobs {
+            if bytes.len() > K1_INLINE_BLOB_THRESHOLD {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "inline blob '{sha}' ({} bytes) exceeds inline threshold {}",
+                    bytes.len(),
+                    K1_INLINE_BLOB_THRESHOLD
+                )));
+            }
+            let actual = sha256_hex(bytes);
+            if actual != *sha {
+                return Err(BrainFsError::InvalidArgument(format!(
+                    "inline blob sha256 mismatch: expected '{sha}', computed '{actual}'"
+                )));
+            }
             dedup.insert(sha.as_str(), bytes.as_slice());
         }
         let shas: Vec<&str> = dedup.keys().copied().collect();
@@ -1050,12 +1102,10 @@ impl BrainFsStore for PostgresStore {
 
         let stmt = client
             .prepare_cached(
-                "SELECT app_stage_and_commit_fs_turn($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                "SELECT app_stage_and_commit_fs_turn($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .await
-            .map_err(|e| {
-                BrainFsError::Storage(format!("prepare app_stage_and_commit_fs_turn failed: {e}"))
-            })?;
+            .map_err(|e| pg_err("prepare app_stage_and_commit_fs_turn failed", e))?;
         let row = client
             .query_one(
                 &stmt,
@@ -1070,12 +1120,11 @@ impl BrainFsStore for PostgresStore {
                     &mutations_json,
                     &shas,
                     &contents,
+                    &input.base_commit_id,
                 ],
             )
             .await
-            .map_err(|e| {
-                BrainFsError::Storage(format!("app_stage_and_commit_fs_turn failed: {e}"))
-            })?;
+            .map_err(|e| pg_err("app_stage_and_commit_fs_turn failed", e))?;
         let res: Value = row.get(0);
         parse_commit_rpc_result(res)
     }
@@ -1253,6 +1302,11 @@ impl BrainFsStore for PostgresStore {
         };
 
         if let Some(bytes) = inline {
+            if range.is_none() && sha256_hex(&bytes) != sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{sha256}'"
+                )));
+            }
             return Ok((byte_size, bytes));
         }
 
@@ -1413,6 +1467,11 @@ impl BrainFsStore for PostgresStore {
         };
         let total_size = raw_size as u64;
         if let Some(bytes) = row.get::<_, Option<Vec<u8>>>(3) {
+            if range.is_none() && sha256_hex(&bytes) != sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{sha256}'"
+                )));
+            }
             return Ok(GatewayBlobLookup::Found { total_size, bytes });
         }
         if let Some((start, _)) = range
@@ -1461,19 +1520,20 @@ impl BrainFsStore for PostgresStore {
             .prepare_cached(
                 "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
                         f.symlink_target, f.commit_id, f.updated_at,
-                        b.content, b.storage_key
+                        b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
                  FROM fs_files f
-                 JOIN fs_blobs b ON b.sha256 = f.sha256
+                 LEFT JOIN fs_blobs b
+                   ON b.sha256 = f.sha256
+                  AND b.gc_locked_until IS NULL
                  WHERE f.workspace_id = $1
-                   AND f.path = $2
-                   AND b.gc_locked_until IS NULL",
+                   AND f.path = $2",
             )
             .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare read_file_fast failed: {e}")))?;
+            .map_err(|e| pg_err("prepare read_file_fast failed", e))?;
         let Some(row) = client
             .query_opt(&stmt, &[&workspace_id, &rel_path])
             .await
-            .map_err(|e| BrainFsError::Storage(format!("read_file_fast failed: {e}")))?
+            .map_err(|e| pg_err("read_file_fast failed", e))?
         else {
             return Ok(None);
         };
@@ -1488,10 +1548,23 @@ impl BrainFsStore for PostgresStore {
             commit_id: row.get(6),
             updated_at: row.get(7),
         };
+        let has_blob: bool = row.get(10);
         if entry.symlink_target.is_some() {
             return Ok(Some((entry, None)));
         }
+        if !has_blob {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{}' missing or GC-locked for live path '{}'",
+                entry.sha256, entry.path
+            )));
+        }
         if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
+            if sha256_hex(&inline) != entry.sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{}'",
+                    entry.sha256
+                )));
+            }
             return Ok(Some((entry, Some(inline))));
         }
         let Some(key) = row.get::<_, Option<String>>(9) else {
@@ -1644,19 +1717,20 @@ impl BrainFsStore for PostgresStore {
             .prepare_cached(
                 "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
                         f.symlink_target, f.commit_id, f.updated_at,
-                        b.content, b.storage_key
+                        b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
                  FROM fs_files f
-                 JOIN fs_blobs b ON b.sha256 = f.sha256
+                 LEFT JOIN fs_blobs b
+                   ON b.sha256 = f.sha256
+                  AND b.gc_locked_until IS NULL
                  WHERE f.workspace_id = $1
-                   AND f.path = ANY($2)
-                   AND b.gc_locked_until IS NULL",
+                   AND f.path = ANY($2)",
             )
             .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare read_files_batch failed: {e}")))?;
+            .map_err(|e| pg_err("prepare read_files_batch failed", e))?;
         let rows = client
             .query(&stmt, &[&workspace_id, &rel_paths])
             .await
-            .map_err(|e| BrainFsError::Storage(format!("read_files_batch failed: {e}")))?;
+            .map_err(|e| pg_err("read_files_batch failed", e))?;
 
         let mut out = BTreeMap::new();
         for row in rows {
@@ -1670,12 +1744,25 @@ impl BrainFsStore for PostgresStore {
                 commit_id: row.get(6),
                 updated_at: row.get(7),
             };
+            let has_blob: bool = row.get(10);
             let rel_key = entry.path.clone();
             if entry.symlink_target.is_some() {
                 out.insert(rel_key, (entry, None));
                 continue;
             }
+            if !has_blob {
+                return Err(BrainFsError::Storage(format!(
+                    "blob '{}' missing or GC-locked for live path '{}'",
+                    entry.sha256, entry.path
+                )));
+            }
             if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
+                if sha256_hex(&inline) != entry.sha256 {
+                    return Err(BrainFsError::Storage(format!(
+                        "integrity mismatch reading inline blob '{}'",
+                        entry.sha256
+                    )));
+                }
                 out.insert(rel_key, (entry, Some(inline)));
                 continue;
             }
@@ -1976,7 +2063,7 @@ impl BrainFsStore for PostgresStore {
         let max_bytes_i64 = i64::try_from(input.default_max_bytes).unwrap_or(i64::MAX);
 
         let stmt = client
-            .prepare_cached("SELECT app_commit_fs_turn($1, $2, $3, $4, $5, $6, $7, $8)")
+            .prepare_cached("SELECT app_commit_fs_turn($1, $2, $3, $4, $5, $6, $7, $8, $9)")
             .await
             .map_err(|e| {
                 BrainFsError::Storage(format!("prepare app_commit_fs_turn failed: {e}"))
@@ -1993,6 +2080,7 @@ impl BrainFsStore for PostgresStore {
                     &input.message,
                     &max_bytes_i64,
                     &mutations_json,
+                    &input.base_commit_id,
                 ],
             )
             .await
@@ -3447,6 +3535,43 @@ impl BrainFsStore for MemoryStore {
                     return Err(BrainFsError::CasConflict {
                         path: m.path.clone(),
                         expected: m.expected_sha256.clone(),
+                        actual,
+                    });
+                }
+            } else if let Some(base_cid) = input.base_commit_id
+                && ws.head_commit_id > base_cid
+            {
+                let cur_file = st.files.get(&(input.workspace_id.clone(), m.path.clone()));
+                let live_modified_externally = cur_file.is_some_and(|f| {
+                    f.commit_id > base_cid
+                        && st
+                            .commits
+                            .iter()
+                            .find(|c| c.commit_id == f.commit_id)
+                            .is_none_or(|c| {
+                                !(c.session_id == input.session_id && c.turn_id == input.turn_id)
+                            })
+                });
+                let touched_externally = live_modified_externally
+                    || st.changes.iter().any(|ch| {
+                        ch.workspace_id == input.workspace_id
+                            && ch.commit_id > base_cid
+                            && (ch.path == m.path
+                                || ch.previous_path.as_deref() == Some(m.path.as_str()))
+                            && st
+                                .commits
+                                .iter()
+                                .find(|c| c.commit_id == ch.commit_id)
+                                .is_none_or(|c| {
+                                    !(c.session_id == input.session_id
+                                        && c.turn_id == input.turn_id)
+                                })
+                    });
+                if touched_externally {
+                    let actual = cur_file.map(|f| f.sha256.clone());
+                    return Err(BrainFsError::CasConflict {
+                        path: m.path.clone(),
+                        expected: None,
                         actual,
                     });
                 }

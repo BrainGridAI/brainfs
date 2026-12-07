@@ -832,7 +832,11 @@ async fn handle_get_blob(
     // 1-RTT combined session-verification + blob-read fast path when token has unrestricted
     // read roots, valid 64-hex digest, and either full GET or bounded `bytes=start-end` Range.
     if valid_sha && !policy.is_read_restricted() {
-        if range_header.is_none() {
+        let fast_range = match range_header.as_deref() {
+            None => Some(None),
+            Some(raw) => preparse_bounded_range(raw).map(Some),
+        };
+        if let Some(opt_range) = fast_range {
             match svc
                 .store
                 .read_gateway_blob(
@@ -840,60 +844,7 @@ async fn handle_get_blob(
                     &claims.session_id,
                     now_epoch,
                     &sha256,
-                    None,
-                    svc.object_store.as_deref(),
-                )
-                .await
-            {
-                Ok(GatewayBlobLookup::SessionMissing) => {
-                    return auth_error_response(GatewayAuthError::unauthorized(
-                        "invalid_token",
-                        "gateway session does not exist",
-                    ));
-                }
-                Ok(GatewayBlobLookup::SessionRevoked) => {
-                    return auth_error_response(GatewayAuthError::unauthorized(
-                        "session_revoked",
-                        "gateway session has been revoked",
-                    ));
-                }
-                Ok(GatewayBlobLookup::SessionExpired) => {
-                    return auth_error_response(GatewayAuthError::unauthorized(
-                        "session_max_exceeded",
-                        "gateway session exceeded max_session_secs",
-                    ));
-                }
-                Ok(GatewayBlobLookup::BlobNotFound) => {
-                    return error_response(
-                        StatusCode::NOT_FOUND,
-                        "not_found",
-                        &format!("blob '{sha256}' not found"),
-                    );
-                }
-                Ok(GatewayBlobLookup::Found { bytes, .. }) => {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/octet-stream")
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::ETAG, format!("\"{sha256}\""))
-                        .body(Body::from(bytes))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                }
-                Err(err) => return brainfs_error_response(err),
-            }
-        }
-
-        if let Some(ref raw_range) = range_header
-            && let Some((req_start, req_end)) = preparse_bounded_range(raw_range)
-        {
-            match svc
-                .store
-                .read_gateway_blob(
-                    &claims.workspace_id,
-                    &claims.session_id,
-                    now_epoch,
-                    &sha256,
-                    Some((req_start, req_end)),
+                    opt_range,
                     svc.object_store.as_deref(),
                 )
                 .await
@@ -924,25 +875,34 @@ async fn handle_get_blob(
                     );
                 }
                 Ok(GatewayBlobLookup::Found { total_size, bytes }) => {
-                    let (start, end) = match parse_http_byte_range(raw_range, total_size) {
-                        Ok(r) => r,
-                        Err(msg) => {
-                            return error_response(
-                                StatusCode::RANGE_NOT_SATISFIABLE,
-                                "invalid_range",
-                                &msg,
-                            );
-                        }
-                    };
+                    if let Some(ref raw_range) = range_header {
+                        let (start, end) = match parse_http_byte_range(raw_range, total_size) {
+                            Ok(r) => r,
+                            Err(msg) => {
+                                return error_response(
+                                    StatusCode::RANGE_NOT_SATISFIABLE,
+                                    "invalid_range",
+                                    &msg,
+                                );
+                            }
+                        };
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::ETAG, format!("\"{sha256}\""))
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total_size}"),
+                            )
+                            .body(Body::from(bytes))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
                     return Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
+                        .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/octet-stream")
                         .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::ETAG, format!("\"{sha256}\""))
-                        .header(
-                            header::CONTENT_RANGE,
-                            format!("bytes {start}-{end}/{total_size}"),
-                        )
                         .body(Body::from(bytes))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
@@ -1119,12 +1079,14 @@ async fn handle_post_commits(
     } else {
         from_rels_to_fetch.sort();
         from_rels_to_fetch.dedup();
-        svc.store
+        match svc
+            .store
             .get_files_batch(&claims.workspace_id, &from_rels_to_fetch)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        {
+            Ok(map) => map,
+            Err(err) => return brainfs_error_response(err),
+        }
     };
 
     let mut validated_paths = Vec::with_capacity(req.mutations.len());
@@ -1481,6 +1443,7 @@ async fn handle_post_commits(
         message: req.message,
         default_max_bytes: svc.default_max_bytes,
         mutations: raw_mutations,
+        base_commit_id: None,
     };
 
     let commit_res = if staged_in_req.is_empty() {

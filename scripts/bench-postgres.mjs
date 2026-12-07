@@ -108,6 +108,8 @@ function parseArgs(argv) {
       opts.skipBuild = true;
     } else if (arg === "--quiet") {
       opts.quiet = true;
+    } else {
+      throw new Error(`Unknown or incomplete CLI flag '${arg}'. Run with --help for usage.`);
     }
   }
   return opts;
@@ -210,26 +212,38 @@ async function startEphemeralPostgres() {
     ],
     { encoding: "utf8" },
   ).trim();
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-  }).trim();
-  const port = portLine.split(":").pop();
-  for (let i = 0; i < 50; i += 1) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_bench", "-tAc", "SELECT 1"],
-        { stdio: "ignore" },
-      );
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 200));
+  const cleanup = registerEphemeralCleanup(cid);
+  try {
+    const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
+      encoding: "utf8",
+    }).trim();
+    const port = portLine.split(":").pop();
+    let ready = false;
+    for (let i = 0; i < 300; i += 1) {
+      try {
+        execFileSync(
+          "docker",
+          ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_bench", "-tAc", "SELECT 1"],
+          { stdio: "ignore" },
+        );
+        ready = true;
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 200));
+      }
     }
+    if (!ready) {
+      throw new Error(`Ephemeral PostgreSQL container ${cid} failed to become ready within 60s`);
+    }
+    return {
+      cid,
+      cleanup,
+      dbUrl: `postgresql://postgres:postgres@127.0.0.1:${port}/brainfs_bench`,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
   }
-  return {
-    cid,
-    dbUrl: `postgresql://postgres:postgres@127.0.0.1:${port}/brainfs_bench`,
-  };
 }
 
 function registerEphemeralCleanup(cid) {
@@ -495,8 +509,20 @@ function formatSingleTable(results, baselineMap) {
   return header.join("\n");
 }
 
-function resetPostgresSchema(containerNameOrId, dbName = "brainfs_bench") {
+function dbNameFromUrl(rawUrl) {
+  if (!rawUrl) return "brainfs_bench";
+  try {
+    const parsed = new URL(rawUrl);
+    const cleaned = parsed.pathname.replace(/^\/+/, "");
+    return cleaned || "brainfs_bench";
+  } catch {
+    return "brainfs_bench";
+  }
+}
+
+function resetPostgresSchema(containerNameOrId, dbUrl) {
   if (!containerNameOrId) return;
+  const dbName = dbNameFromUrl(dbUrl);
   execFileSync(
     "docker",
     [
@@ -517,23 +543,49 @@ function resetPostgresSchema(containerNameOrId, dbName = "brainfs_bench") {
 async function runAlternatingAb(opts) {
   let tempWorktreeDir = "";
   let baselineRoot = opts.abBaselineRoot;
-  if (!baselineRoot) {
-    tempWorktreeDir = path.join(opts.repoRoot, ".context", "bench", `ab-worktree-${process.pid}`);
-    mkdirSync(path.dirname(tempWorktreeDir), { recursive: true });
-    execFileSync("git", ["worktree", "add", "--detach", tempWorktreeDir, opts.abRef], {
-      cwd: opts.repoRoot,
-      stdio: "inherit",
-    });
-    execFileSync(
-      "ln",
-      ["-s", path.join(opts.repoRoot, "node_modules"), path.join(tempWorktreeDir, "node_modules")],
-      { stdio: "ignore" },
-    );
-    baselineRoot = tempWorktreeDir;
-  }
+  const removeWorktree = () => {
+    if (!tempWorktreeDir) return;
+    try {
+      execFileSync("git", ["worktree", "remove", "--force", tempWorktreeDir], {
+        cwd: opts.repoRoot,
+        stdio: "ignore",
+      });
+    } catch {
+      // best-effort worktree teardown
+    }
+  };
+  const onSigIntWt = () => {
+    removeWorktree();
+    process.exit(130);
+  };
+  const onSigTermWt = () => {
+    removeWorktree();
+    process.exit(143);
+  };
 
   let cleanupEphemeral = null;
   try {
+    if (!baselineRoot) {
+      tempWorktreeDir = path.join(opts.repoRoot, ".context", "bench", `ab-worktree-${process.pid}`);
+      mkdirSync(path.dirname(tempWorktreeDir), { recursive: true });
+      process.once("SIGINT", onSigIntWt);
+      process.once("SIGTERM", onSigTermWt);
+      execFileSync("git", ["worktree", "add", "--detach", tempWorktreeDir, opts.abRef], {
+        cwd: opts.repoRoot,
+        stdio: "inherit",
+      });
+      execFileSync(
+        "ln",
+        [
+          "-s",
+          path.join(opts.repoRoot, "node_modules"),
+          path.join(tempWorktreeDir, "node_modules"),
+        ],
+        { stdio: "ignore" },
+      );
+      baselineRoot = tempWorktreeDir;
+    }
+
     if (
       !opts.skipBuild ||
       !existsSync(path.join(baselineRoot, "packages", "brainfs", "brainfs.node"))
@@ -551,7 +603,7 @@ async function runAlternatingAb(opts) {
     let containerRef = opts.pgContainer;
     if (!dbUrl) {
       const ephemeral = await startEphemeralPostgres();
-      cleanupEphemeral = registerEphemeralCleanup(ephemeral.cid);
+      cleanupEphemeral = ephemeral.cleanup;
       dbUrl = ephemeral.dbUrl;
       containerRef = ephemeral.cid;
     }
@@ -566,7 +618,7 @@ async function runAlternatingAb(opts) {
       const optJsonPath = path.join(tmpDir, `opt-${r}.json`);
 
       const runChild = (targetRoot, outPath, lbl) => {
-        resetPostgresSchema(containerRef);
+        resetPostgresSchema(containerRef, dbUrl);
         execFileSync(
           process.execPath,
           [
@@ -666,16 +718,9 @@ async function runAlternatingAb(opts) {
     if (cleanupEphemeral) {
       cleanupEphemeral();
     }
-    if (tempWorktreeDir) {
-      try {
-        execFileSync("git", ["worktree", "remove", "--force", tempWorktreeDir], {
-          cwd: opts.repoRoot,
-          stdio: "ignore",
-        });
-      } catch {
-        // best-effort worktree teardown
-      }
-    }
+    process.removeListener("SIGINT", onSigIntWt);
+    process.removeListener("SIGTERM", onSigTermWt);
+    removeWorktree();
   }
 }
 
@@ -689,7 +734,7 @@ async function runMultiScale(opts) {
   let containerRef = opts.pgContainer;
   if (!dbUrl) {
     const ephemeral = await startEphemeralPostgres();
-    cleanupEphemeral = registerEphemeralCleanup(ephemeral.cid);
+    cleanupEphemeral = ephemeral.cleanup;
     dbUrl = ephemeral.dbUrl;
     containerRef = ephemeral.cid;
   }
@@ -700,7 +745,7 @@ async function runMultiScale(opts) {
     const scalePayloads = [];
 
     for (const fileCount of opts.scaleList) {
-      resetPostgresSchema(containerRef);
+      resetPostgresSchema(containerRef, dbUrl);
       const outPath = path.join(tmpDir, `scale-${fileCount}.json`);
       execFileSync(
         process.execPath,
@@ -824,10 +869,10 @@ async function main() {
   let rawDbUrl = opts.dbUrl;
   if (!rawDbUrl) {
     const ephemeral = await startEphemeralPostgres();
-    cleanupEphemeral = registerEphemeralCleanup(ephemeral.cid);
+    cleanupEphemeral = ephemeral.cleanup;
     rawDbUrl = ephemeral.dbUrl;
   } else if (opts.pgContainer) {
-    resetPostgresSchema(opts.pgContainer);
+    resetPostgresSchema(opts.pgContainer, rawDbUrl);
   }
 
   const parsedDb = new URL(rawDbUrl);

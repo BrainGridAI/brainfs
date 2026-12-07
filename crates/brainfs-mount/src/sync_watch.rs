@@ -747,16 +747,28 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        // Pre-warm uncached blobs in bounded parallel (`16` concurrent fetches) when eager
-        // hydration is requested (`lazy_hydrate == false`) so `brainfs sync` over multi-thousand
-        // file workspaces does not serialize HTTP blob fetches one-by-one.
+        // Pre-warm uncached blobs in bounded parallel (`max_inflight_fetches`, capped at `32`)
+        // when eager hydration is requested (`lazy_hydrate == false`) so `brainfs sync` over
+        // multi-thousand file workspaces does not serialize HTTP blob fetches one-by-one.
         if !lazy_hydrate {
             use futures_util::StreamExt;
 
             let ram_limit = self.core.cache().in_ram_limit();
+            let concurrency = self
+                .core
+                .budget()
+                .config()
+                .max_inflight_fetches
+                .clamp(1, 32);
             let mut to_prefetch = BTreeSet::new();
             for entry in &snapshot.entries {
+                let valid_hex = entry.sha256.len() == 64
+                    && entry
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
                 if entry.symlink_target.is_none()
+                    && valid_hex
                     && entry.byte_size <= ram_limit
                     && validate_rel_segments(&entry.path).is_ok()
                     && self.core.cache().get_if_cached(&entry.sha256).is_none()
@@ -765,16 +777,23 @@ impl WorkspaceStagingDaemon {
                 }
             }
             if !to_prefetch.is_empty() {
+                let budget = Arc::clone(self.core.budget());
                 let mut stream = futures_util::stream::iter(to_prefetch.into_iter().map(|sha| {
                     let client = self.client.clone();
+                    let budget = Arc::clone(&budget);
                     async move {
+                        let _permit = budget.acquire_inflight_fetch();
                         let res = client.fetch_blob_bytes(&sha, None).await;
                         (sha, res)
                     }
                 }))
-                .buffer_unordered(16);
-                while let Some((sha, Ok(bytes))) = stream.next().await {
-                    let _ = self.core.cache().put_clean_blob(&sha, bytes);
+                .buffer_unordered(concurrency);
+                while let Some((sha, res)) = stream.next().await {
+                    if let Ok(bytes) = res
+                        && sha256_hex(&bytes) == sha
+                    {
+                        let _ = self.core.cache().put_clean_blob(&sha, bytes);
+                    }
                 }
             }
         }

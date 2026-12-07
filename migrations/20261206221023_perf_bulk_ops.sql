@@ -5,9 +5,9 @@
 CREATE INDEX IF NOT EXISTS idx_fs_files_ws_path_pattern
   ON fs_files (workspace_id, path text_pattern_ops);
 
-CREATE INDEX IF NOT EXISTS idx_fs_commit_changes_ws_commit_live
-  ON fs_commit_changes (workspace_id, commit_id, path)
-  WHERE NOT is_coalesced;
+CREATE INDEX IF NOT EXISTS idx_fs_blobs_gc_candidates
+  ON fs_blobs (sha256)
+  WHERE ref_count <= 0 AND gc_locked_until IS NULL;
 
 -- Redundant prefix index covered by fs_chunks PRIMARY KEY (workspace_id, path, chunk_index).
 DROP INDEX IF EXISTS idx_fs_chunks_ws_path;
@@ -34,8 +34,8 @@ $$;
 
 -- Upgraded set-based atomic CAS commit function:
 --   * 1 pre-snapshot query on fs_files for both Pass 1 CAS and Pass 2 history/quota math
---   * 1 ordered FOR SHARE query on fs_blobs for deadlock-free lock + tenant authorization
---   * 0 claim queries/glob checks when no other session holds active claims
+--   * 1 ordered FOR NO KEY UPDATE query on fs_blobs (zero lock upgrades across workspaces)
+--   * 0 claim queries when no foreign claims exist, 1 set-based check when they do
 --   * Set-based DELETE + INSERT ON CONFLICT for fs_files, fs_workspace_blobs, fs_commit_changes
 --   * B-tree index-only ancestor + bytewise descendant prefix-exclusivity checks
 --   * Partial-index UNION ref_count updates with zero sequential table scans
@@ -48,7 +48,10 @@ CREATE OR REPLACE FUNCTION app_commit_fs_turn_impl(
   p_message text,
   p_default_max_bytes bigint,
   p_mutations jsonb,
-  p_preauthorized_shas text[]
+  p_preauthorized_shas text[],
+  p_blob_shas text[] DEFAULT NULL,
+  p_blob_contents bytea[] DEFAULT NULL,
+  p_base_commit_id bigint DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql
 AS $$
@@ -81,12 +84,14 @@ DECLARE
   v_blobs jsonb;
   v_req_sha text;
   v_has_other_claims boolean;
-  v_claim record;
+  v_claim_conflict jsonb;
+  v_early_err jsonb;
   v_cp_change record;
   v_upsert_paths text[];
   v_ancestors text[];
   v_written_shas text[];
   v_ref_shas text[];
+  v_cp_shas text[];
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0));
 
@@ -213,24 +218,36 @@ BEGIN
         AND checkpoint_seq >= 1
         AND superseded_by IS NULL;
 
-      UPDATE fs_blobs b
-      SET ref_count = (
-        (SELECT count(*) FROM fs_files f WHERE f.sha256 = b.sha256)
-        + (
-          SELECT count(*) FROM (
-            SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256
-            UNION
-            SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256
-          ) u
-        )
-      )
-      WHERE b.sha256 IN (
+      SELECT ARRAY(
         SELECT DISTINCT s FROM (
           SELECT cc.sha256 AS s FROM fs_commit_changes cc WHERE cc.commit_id = v_commit_id AND cc.sha256 IS NOT NULL
           UNION ALL
           SELECT cc.previous_sha256 AS s FROM fs_commit_changes cc WHERE cc.commit_id = v_commit_id AND cc.previous_sha256 IS NOT NULL
         ) t
-      );
+        WHERE s IS NOT NULL
+        ORDER BY s
+      ) INTO v_cp_shas;
+
+      IF array_length(v_cp_shas, 1) IS NOT NULL THEN
+        PERFORM 1
+        FROM fs_blobs
+        WHERE sha256 = ANY(v_cp_shas)
+        ORDER BY sha256
+        FOR NO KEY UPDATE;
+
+        UPDATE fs_blobs b
+        SET ref_count = (
+          (SELECT count(*) FROM fs_files f WHERE f.sha256 = b.sha256)
+          + (
+            SELECT count(*) FROM (
+              SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256
+              UNION
+              SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256
+            ) u
+          )
+        )
+        WHERE b.sha256 = ANY(v_cp_shas);
+      END IF;
     END IF;
 
     UPDATE fs_workspaces
@@ -285,7 +302,8 @@ BEGIN
         'sha256', f.sha256,
         'byte_size', f.byte_size,
         'mode', f.mode,
-        'symlink_target', f.symlink_target
+        'symlink_target', f.symlink_target,
+        'commit_id', f.commit_id
       )
     ),
     '{}'::jsonb
@@ -307,216 +325,319 @@ BEGIN
       )
     );
 
-  -- Single ordered FOR SHARE lock + tenant authorization lookup across all referenced blobs
-  WITH needed_shas AS (
-    SELECT DISTINCT s FROM (
-      SELECT m.value->>'sha256' AS s
-      FROM jsonb_array_elements(v_muts) m
-      WHERE (m.value->>'sha256') IS NOT NULL
+  -- Single set-based path claim check when another session holds active claims in this workspace
+  IF v_has_other_claims THEN
+    WITH mut_paths AS (
+      SELECT
+        m.ord,
+        1 AS sub_ord,
+        m.val->>'path' AS path
+      FROM jsonb_array_elements(v_muts) WITH ORDINALITY AS m(val, ord)
+      WHERE (m.val->>'path') IS NOT NULL
       UNION ALL
-      SELECT (v_pre_files->(m.value->>'fromPath'))->>'sha256' AS s
-      FROM jsonb_array_elements(v_muts) m
-      WHERE (m.value->>'op') = 'rename'
-        AND (m.value->>'sha256') IS NULL
-        AND (m.value->>'fromPath') IS NOT NULL
-    ) raw_s
-    WHERE s IS NOT NULL
-  ),
-  locked_blobs AS (
-    SELECT
-      b.sha256,
-      b.byte_size,
-      (
-        b.sha256 = ANY(v_preauth)
-        OR EXISTS (
-          SELECT 1 FROM fs_workspace_blobs wb
-          WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = b.sha256
-        )
-        OR EXISTS (
-          SELECT 1 FROM fs_files f
-          WHERE f.workspace_id = p_workspace_id AND f.sha256 = b.sha256
-        )
-        OR EXISTS (
-          SELECT 1 FROM fs_commit_changes cc
-          WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256
-        )
-        OR EXISTS (
-          SELECT 1 FROM fs_commit_changes cc
-          WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256
-        )
-      ) AS is_auth
-    FROM fs_blobs b
-    WHERE b.sha256 = ANY(ARRAY(SELECT s FROM needed_shas))
-      AND b.gc_locked_until IS NULL
-    ORDER BY b.sha256
-    FOR SHARE OF b
-  )
-  SELECT COALESCE(
-    jsonb_object_agg(
-      lb.sha256,
-      jsonb_build_object('byte_size', lb.byte_size, 'auth', lb.is_auth)
+      SELECT
+        m.ord,
+        2 AS sub_ord,
+        m.val->>'fromPath' AS path
+      FROM jsonb_array_elements(v_muts) WITH ORDINALITY AS m(val, ord)
+      WHERE (m.val->>'op') = 'rename'
+        AND NOT COALESCE((m.val->>'copySource')::boolean, false)
+        AND (m.val->>'fromPath') IS NOT NULL
+    )
+    SELECT jsonb_build_object(
+      'ok', false,
+      'code', 'path_claimed',
+      'path', mp.path,
+      'claimedBySession', c.session_id,
+      'pattern', c.pattern
+    )
+    INTO v_claim_conflict
+    FROM mut_paths mp
+    JOIN fs_path_claims c
+      ON c.workspace_id = p_workspace_id
+     AND c.session_id <> p_session_id
+     AND c.expires_at > now()
+     AND app_glob_matches(c.pattern, '/' || mp.path)
+    ORDER BY mp.ord ASC, mp.sub_ord ASC, c.claim_id ASC
+    LIMIT 1;
+
+    IF v_claim_conflict IS NOT NULL THEN
+      RETURN v_claim_conflict;
+    END IF;
+  END IF;
+
+  -- Stage inline blobs, acquire ordered FOR NO KEY UPDATE blob locks, validate Pass 1, and apply Pass 2
+  -- inside one subtransaction so any validation/quota/prefix rejection rolls back staged rows cleanly.
+  BEGIN
+    IF p_blob_shas IS NOT NULL AND array_length(p_blob_shas, 1) IS NOT NULL THEN
+      INSERT INTO fs_blobs (
+        sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until
+      )
+      SELECT
+        u.sha,
+        octet_length(u.content)::bigint,
+        u.content,
+        NULL,
+        0,
+        now() + interval '15 minutes',
+        NULL
+      FROM (
+        SELECT DISTINCT ON (t.sha) t.sha, t.content
+        FROM unnest(p_blob_shas, p_blob_contents) AS t(sha, content)
+        ORDER BY t.sha
+      ) u
+      ORDER BY u.sha
+      ON CONFLICT (sha256) DO UPDATE
+      SET content = EXCLUDED.content,
+          gc_locked_until = NULL,
+          pending_until = GREATEST(
+            COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+            now() + interval '15 minutes'
+          )
+      WHERE fs_blobs.gc_locked_until IS NOT NULL
+        AND fs_blobs.storage_key IS NULL;
+    END IF;
+
+    -- Single ordered FOR NO KEY UPDATE lock across ALL blobs touched by Pass 1 or Pass 2
+    -- (written digests, pre-existing digests on touched paths, and superseded checkpoint digests)
+    -- so multi-workspace commits sharing digests never upgrade FOR SHARE -> FOR NO KEY UPDATE.
+    WITH all_touched_shas AS (
+      SELECT DISTINCT s FROM (
+        SELECT m.value->>'sha256' AS s
+        FROM jsonb_array_elements(v_muts) m
+        WHERE (m.value->>'sha256') IS NOT NULL
+        UNION ALL
+        SELECT kv.value->>'sha256' AS s
+        FROM jsonb_each(v_pre_files) kv
+        WHERE (kv.value->>'sha256') IS NOT NULL
+        UNION ALL
+        SELECT cc.sha256 AS s
+        FROM fs_commit_changes cc
+        JOIN fs_commits c ON c.commit_id = cc.commit_id
+        WHERE p_checkpoint_seq = 0
+          AND c.workspace_id = p_workspace_id
+          AND c.session_id = p_session_id
+          AND c.turn_id = p_turn_id
+          AND c.checkpoint_seq >= 1
+          AND c.superseded_by IS NULL
+          AND cc.sha256 IS NOT NULL
+        UNION ALL
+        SELECT cc.previous_sha256 AS s
+        FROM fs_commit_changes cc
+        JOIN fs_commits c ON c.commit_id = cc.commit_id
+        WHERE p_checkpoint_seq = 0
+          AND c.workspace_id = p_workspace_id
+          AND c.session_id = p_session_id
+          AND c.turn_id = p_turn_id
+          AND c.checkpoint_seq >= 1
+          AND c.superseded_by IS NULL
+          AND cc.previous_sha256 IS NOT NULL
+      ) raw_s
+      WHERE s IS NOT NULL
     ),
-    '{}'::jsonb
-  )
-  INTO v_blobs
-  FROM locked_blobs lb;
+    locked_blobs AS (
+      SELECT
+        b.sha256,
+        b.byte_size,
+        (
+          b.sha256 = ANY(v_preauth)
+          OR EXISTS (
+            SELECT 1 FROM fs_workspace_blobs wb
+            WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = b.sha256
+          )
+          OR EXISTS (
+            SELECT 1 FROM fs_files f
+            WHERE f.workspace_id = p_workspace_id AND f.sha256 = b.sha256
+          )
+          OR EXISTS (
+            SELECT 1 FROM fs_commit_changes cc
+            WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256
+          )
+          OR EXISTS (
+            SELECT 1 FROM fs_commit_changes cc
+            WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256
+          )
+        ) AS is_auth
+      FROM fs_blobs b
+      WHERE b.sha256 = ANY(ARRAY(SELECT s FROM all_touched_shas))
+        AND b.gc_locked_until IS NULL
+      ORDER BY b.sha256
+      FOR NO KEY UPDATE OF b
+    )
+    SELECT COALESCE(
+      jsonb_object_agg(
+        lb.sha256,
+        jsonb_build_object('byte_size', lb.byte_size, 'auth', lb.is_auth)
+      ),
+      '{}'::jsonb
+    )
+    INTO v_blobs
+    FROM locked_blobs lb;
 
-  -- Pass 1: pure in-memory validation over pre-fetched v_pre_files and v_blobs
-  FOR v_mut IN SELECT value FROM jsonb_array_elements(v_muts)
-  LOOP
-    v_op := v_mut->>'op';
-    v_path := v_mut->>'path';
-    v_expected_present := COALESCE((v_mut->>'checkExpected')::boolean, false);
-    v_expected_hash := v_mut->>'expectedSha256';
-    v_cur_json := v_pre_files->v_path;
+    -- Pass 1: pure in-memory validation over pre-fetched v_pre_files and v_blobs
+    FOR v_mut IN SELECT value FROM jsonb_array_elements(v_muts)
+    LOOP
+      v_op := v_mut->>'op';
+      v_path := v_mut->>'path';
+      v_expected_present := COALESCE((v_mut->>'checkExpected')::boolean, false);
+      v_expected_hash := v_mut->>'expectedSha256';
+      v_cur_json := v_pre_files->v_path;
 
-    IF v_has_other_claims THEN
-      FOR v_claim IN
-        SELECT claim_id, session_id, pattern
-        FROM fs_path_claims
-        WHERE workspace_id = p_workspace_id
-          AND session_id <> p_session_id
-          AND expires_at > now()
-      LOOP
-        IF app_glob_matches(v_claim.pattern, '/' || v_path) THEN
-          RETURN jsonb_build_object(
-            'ok', false,
-            'code', 'path_claimed',
-            'path', v_path,
-            'claimedBySession', v_claim.session_id,
-            'pattern', v_claim.pattern
-          );
-        END IF;
-        IF v_op = 'rename' AND NOT COALESCE((v_mut->>'copySource')::boolean, false) THEN
-          v_from_path := v_mut->>'fromPath';
-          IF v_from_path IS NOT NULL AND app_glob_matches(v_claim.pattern, '/' || v_from_path) THEN
-            RETURN jsonb_build_object(
+      IF v_expected_present THEN
+        IF v_cur_json IS NULL THEN
+          IF v_expected_hash IS NOT NULL THEN
+            v_early_err := jsonb_build_object(
               'ok', false,
-              'code', 'path_claimed',
-              'path', v_from_path,
-              'claimedBySession', v_claim.session_id,
-              'pattern', v_claim.pattern
+              'code', 'cas_conflict',
+              'path', v_path,
+              'expectedSha256', v_expected_hash,
+              'actualSha256', NULL
             );
+            RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+          END IF;
+        ELSE
+          IF v_expected_hash IS DISTINCT FROM (v_cur_json->>'sha256') THEN
+            v_early_err := jsonb_build_object(
+              'ok', false,
+              'code', 'cas_conflict',
+              'path', v_path,
+              'expectedSha256', v_expected_hash,
+              'actualSha256', v_cur_json->>'sha256'
+            );
+            RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
           END IF;
         END IF;
-      END LOOP;
-    END IF;
-
-    IF v_expected_present THEN
-      IF v_cur_json IS NULL THEN
-        IF v_expected_hash IS NOT NULL THEN
-          RETURN jsonb_build_object(
+      ELSIF p_base_commit_id IS NOT NULL AND v_ws.head_commit_id > p_base_commit_id THEN
+        IF (
+             v_cur_json IS NOT NULL
+             AND (v_cur_json->>'commit_id')::bigint > p_base_commit_id
+             AND NOT EXISTS (
+               SELECT 1
+               FROM fs_commits own_c
+               WHERE own_c.commit_id = (v_cur_json->>'commit_id')::bigint
+                 AND own_c.session_id = p_session_id
+                 AND own_c.turn_id = p_turn_id
+             )
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM fs_commit_changes cc
+             JOIN fs_commits c ON c.commit_id = cc.commit_id
+             WHERE cc.workspace_id = p_workspace_id
+               AND cc.commit_id > p_base_commit_id
+               AND (cc.path = v_path OR cc.previous_path = v_path)
+               AND NOT (c.session_id = p_session_id AND c.turn_id = p_turn_id)
+           )
+        THEN
+          v_early_err := jsonb_build_object(
             'ok', false,
             'code', 'cas_conflict',
             'path', v_path,
-            'expectedSha256', v_expected_hash,
-            'actualSha256', NULL
+            'expectedSha256', NULL,
+            'actualSha256', CASE WHEN v_cur_json IS NULL THEN NULL ELSE v_cur_json->>'sha256' END
           );
-        END IF;
-      ELSE
-        IF v_expected_hash IS DISTINCT FROM (v_cur_json->>'sha256') THEN
-          RETURN jsonb_build_object(
-            'ok', false,
-            'code', 'cas_conflict',
-            'path', v_path,
-            'expectedSha256', v_expected_hash,
-            'actualSha256', v_cur_json->>'sha256'
-          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
         END IF;
       END IF;
-    END IF;
 
-    IF v_op = 'rename' THEN
-      v_from_path := v_mut->>'fromPath';
-      v_src_json := v_pre_files->v_from_path;
-      IF v_from_path IS NULL OR v_src_json IS NULL THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'not_found',
-          'path', COALESCE(v_from_path, '')
-        );
-      END IF;
-
-      v_src_expected_present := COALESCE((v_mut->>'checkSourceExpected')::boolean, false);
-      v_src_expected_hash := v_mut->>'sourceExpectedSha256';
-      IF v_src_expected_present AND v_src_expected_hash IS DISTINCT FROM (v_src_json->>'sha256') THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'cas_conflict',
-          'path', v_from_path,
-          'expectedSha256', v_src_expected_hash,
-          'actualSha256', v_src_json->>'sha256'
-        );
-      END IF;
-
-      v_symlink_target := COALESCE(v_mut->>'symlinkTarget', v_src_json->>'symlink_target');
-      IF v_symlink_target IS NOT NULL AND NOT app_is_valid_rel_symlink(v_path, v_symlink_target) THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'invalid_argument',
-          'path', v_path,
-          'message', format('symlink target %L escapes workspace root at destination %L', v_symlink_target, v_path)
-        );
-      END IF;
-
-      IF (v_mut->>'sha256') IS NULL THEN
-        IF (v_blobs->(v_src_json->>'sha256')) IS NULL THEN
-          RETURN jsonb_build_object(
+      IF v_op = 'rename' THEN
+        v_from_path := v_mut->>'fromPath';
+        v_src_json := v_pre_files->v_from_path;
+        IF v_from_path IS NULL OR v_src_json IS NULL THEN
+          v_early_err := jsonb_build_object(
             'ok', false,
             'code', 'not_found',
-            'path', v_from_path
+            'path', COALESCE(v_from_path, '')
           );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
         END IF;
-      END IF;
-    END IF;
 
-    IF v_op = 'write' OR (v_op = 'rename' AND (v_mut->>'sha256') IS NOT NULL) THEN
-      v_symlink_target := v_mut->>'symlinkTarget';
-      IF v_symlink_target IS NOT NULL AND NOT app_is_valid_rel_symlink(v_path, v_symlink_target) THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'invalid_argument',
-          'path', v_path,
-          'message', format('symlink target %L escapes workspace root at %L', v_symlink_target, v_path)
-        );
-      END IF;
+        v_src_expected_present := COALESCE((v_mut->>'checkSourceExpected')::boolean, false);
+        v_src_expected_hash := v_mut->>'sourceExpectedSha256';
+        IF v_src_expected_present AND v_src_expected_hash IS DISTINCT FROM (v_src_json->>'sha256') THEN
+          v_early_err := jsonb_build_object(
+            'ok', false,
+            'code', 'cas_conflict',
+            'path', v_from_path,
+            'expectedSha256', v_src_expected_hash,
+            'actualSha256', v_src_json->>'sha256'
+          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
 
-      v_sha256 := v_mut->>'sha256';
-      IF v_sha256 IS NULL THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'invalid_argument',
-          'path', v_path,
-          'message', 'write mutation requires sha256'
-        );
-      END IF;
-
-      v_blob_json := v_blobs->v_sha256;
-      IF v_blob_json IS NULL OR NOT COALESCE((v_blob_json->>'auth')::boolean, false) THEN
-        RETURN jsonb_build_object(
-          'ok', false,
-          'code', 'not_found',
-          'path', v_path
-        );
-      END IF;
-
-      IF (v_mut->>'byteSize') IS NOT NULL THEN
-        v_client_byte_size := (v_mut->>'byteSize')::bigint;
-        v_actual_byte_size := (v_blob_json->>'byte_size')::bigint;
-        IF v_client_byte_size <> v_actual_byte_size THEN
-          RETURN jsonb_build_object(
+        v_symlink_target := COALESCE(v_mut->>'symlinkTarget', v_src_json->>'symlink_target');
+        IF v_symlink_target IS NOT NULL AND NOT app_is_valid_rel_symlink(v_path, v_symlink_target) THEN
+          v_early_err := jsonb_build_object(
             'ok', false,
             'code', 'invalid_argument',
             'path', v_path,
-            'message', format('byteSize mismatch for %s: got %s, actual %s', v_sha256, v_client_byte_size, v_actual_byte_size)
+            'message', format('symlink target %L escapes workspace root at destination %L', v_symlink_target, v_path)
           );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
+
+        IF (v_mut->>'sha256') IS NULL THEN
+          IF (v_blobs->(v_src_json->>'sha256')) IS NULL THEN
+            v_early_err := jsonb_build_object(
+              'ok', false,
+              'code', 'not_found',
+              'path', v_from_path
+            );
+            RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+          END IF;
         END IF;
       END IF;
-    END IF;
-  END LOOP;
 
-  -- Pass 2: set-based apply inside subtransaction so quota/prefix violations roll back cleanly
-  BEGIN
+      IF v_op = 'write' OR (v_op = 'rename' AND (v_mut->>'sha256') IS NOT NULL) THEN
+        v_symlink_target := v_mut->>'symlinkTarget';
+        IF v_symlink_target IS NOT NULL AND NOT app_is_valid_rel_symlink(v_path, v_symlink_target) THEN
+          v_early_err := jsonb_build_object(
+            'ok', false,
+            'code', 'invalid_argument',
+            'path', v_path,
+            'message', format('symlink target %L escapes workspace root at %L', v_symlink_target, v_path)
+          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
+
+        v_sha256 := v_mut->>'sha256';
+        IF v_sha256 IS NULL THEN
+          v_early_err := jsonb_build_object(
+            'ok', false,
+            'code', 'invalid_argument',
+            'path', v_path,
+            'message', 'write mutation requires sha256'
+          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
+
+        v_blob_json := v_blobs->v_sha256;
+        IF v_blob_json IS NULL OR NOT COALESCE((v_blob_json->>'auth')::boolean, false) THEN
+          v_early_err := jsonb_build_object(
+            'ok', false,
+            'code', 'not_found',
+            'path', v_path
+          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
+
+        IF (v_mut->>'byteSize') IS NOT NULL THEN
+          v_client_byte_size := (v_mut->>'byteSize')::bigint;
+          v_actual_byte_size := (v_blob_json->>'byte_size')::bigint;
+          IF v_client_byte_size <> v_actual_byte_size THEN
+            v_early_err := jsonb_build_object(
+              'ok', false,
+              'code', 'invalid_argument',
+              'path', v_path,
+              'message', format('byteSize mismatch for %s: got %s, actual %s', v_sha256, v_client_byte_size, v_actual_byte_size)
+            );
+            RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+          END IF;
+        END IF;
+      END IF;
+    END LOOP;
+
+    -- Pass 2: set-based apply
     INSERT INTO fs_commits (
       workspace_id, parent_commit_id, session_id, turn_id,
       checkpoint_seq, is_checkpoint, message, request_sha256
@@ -922,7 +1043,9 @@ BEGIN
     );
   EXCEPTION
     WHEN OTHERS THEN
-      IF SQLERRM LIKE 'BRAINFS_QUOTA_EXCEEDED:%' THEN
+      IF SQLERRM = 'BRAINFS_EARLY_RETURN' THEN
+        RETURN v_early_err;
+      ELSIF SQLERRM LIKE 'BRAINFS_QUOTA_EXCEEDED:%' THEN
         RETURN jsonb_build_object(
           'ok', false,
           'code', 'quota_exceeded',
@@ -957,7 +1080,8 @@ CREATE OR REPLACE FUNCTION app_commit_fs_turn(
   p_is_checkpoint boolean,
   p_message text,
   p_default_max_bytes bigint,
-  p_mutations jsonb
+  p_mutations jsonb,
+  p_base_commit_id bigint DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE sql
 AS $$
@@ -970,11 +1094,16 @@ AS $$
     p_message,
     p_default_max_bytes,
     p_mutations,
-    NULL
+    NULL,
+    NULL,
+    NULL,
+    p_base_commit_id
   );
 $$;
 
 -- Single-RPC inline blob staging + atomic CAS commit (`1` network round trip per turn commit).
+-- Enforces equal array lengths, 256 KiB inline ceiling, and cryptographic SHA-256 digest verification
+-- before authorizing any inline blob for the caller's workspace.
 CREATE OR REPLACE FUNCTION app_stage_and_commit_fs_turn(
   p_workspace_id text,
   p_session_id text,
@@ -985,70 +1114,59 @@ CREATE OR REPLACE FUNCTION app_stage_and_commit_fs_turn(
   p_default_max_bytes bigint,
   p_mutations jsonb,
   p_blob_shas text[],
-  p_blob_contents bytea[]
+  p_blob_contents bytea[],
+  p_base_commit_id bigint DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql
 AS $$
-DECLARE
-  v_res jsonb;
 BEGIN
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0));
-
-  BEGIN
-    IF p_blob_shas IS NOT NULL AND array_length(p_blob_shas, 1) IS NOT NULL THEN
-      INSERT INTO fs_blobs (
-        sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until
-      )
-      SELECT
-        u.sha,
-        octet_length(u.content)::bigint,
-        u.content,
-        NULL,
-        2,
-        NULL,
-        NULL
-      FROM (
-        SELECT DISTINCT ON (t.sha) t.sha, t.content
-        FROM unnest(p_blob_shas, p_blob_contents) AS t(sha, content)
-        ORDER BY t.sha
-      ) u
-      ORDER BY u.sha
-      ON CONFLICT (sha256) DO UPDATE
-      SET content = EXCLUDED.content,
-          gc_locked_until = NULL,
-          pending_until = NULL
-      WHERE fs_blobs.gc_locked_until IS NOT NULL
-         OR fs_blobs.content IS NULL;
+  IF p_blob_shas IS NOT NULL OR p_blob_contents IS NOT NULL THEN
+    IF COALESCE(array_length(p_blob_shas, 1), 0) <> COALESCE(array_length(p_blob_contents, 1), 0) THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'code', 'invalid_argument',
+        'path', '',
+        'message', 'p_blob_shas and p_blob_contents must have equal length'
+      );
     END IF;
 
-    v_res := app_commit_fs_turn_impl(
-      p_workspace_id,
-      p_session_id,
-      p_turn_id,
-      p_checkpoint_seq,
-      p_is_checkpoint,
-      p_message,
-      p_default_max_bytes,
-      p_mutations,
-      p_blob_shas
-    );
-
-    IF NOT COALESCE((v_res->>'ok')::boolean, false) THEN
-      RAISE EXCEPTION 'BRAINFS_ROLLBACK_STAGING';
+    IF COALESCE(array_length(p_blob_shas, 1), 0) > 0 AND EXISTS (
+      SELECT 1
+      FROM unnest(p_blob_shas, p_blob_contents) AS t(sha, c)
+      WHERE t.sha IS NULL
+         OR t.c IS NULL
+         OR octet_length(t.c) > 262144
+         OR t.sha <> encode(sha256(t.c), 'hex')
+    ) THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'code', 'invalid_argument',
+        'path', '',
+        'message', 'inline blob digest mismatch or exceeds 256 KiB inline tier'
+      );
     END IF;
+  END IF;
 
-    RETURN v_res;
-  EXCEPTION
-    WHEN OTHERS THEN
-      IF SQLERRM = 'BRAINFS_ROLLBACK_STAGING' THEN
-        RETURN v_res;
-      END IF;
-      RAISE;
-  END;
+  RETURN app_commit_fs_turn_impl(
+    p_workspace_id,
+    p_session_id,
+    p_turn_id,
+    p_checkpoint_seq,
+    p_is_checkpoint,
+    p_message,
+    p_default_max_bytes,
+    p_mutations,
+    p_blob_shas,
+    p_blob_shas,
+    p_blob_contents,
+    p_base_commit_id
+  );
 END;
 $$;
 
 -- Single-RPC chunk replacement (`DELETE` + `UNNEST INSERT`) so indexing 100+ chunks runs in 1 RTT.
+-- Uses dynamic SQL guarded by to_regclass('fs_chunks') so databases opened with with_search = false
+-- (without pgvector installed) can still apply this migration cleanly.
 CREATE OR REPLACE FUNCTION app_index_file_chunks(
   p_workspace_id text,
   p_path text,
@@ -1059,28 +1177,40 @@ CREATE OR REPLACE FUNCTION app_index_file_chunks(
 ) RETURNS void
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_len integer := COALESCE(array_length(p_chunk_indices, 1), 0);
 BEGIN
-  DELETE FROM fs_chunks
-  WHERE workspace_id = p_workspace_id
-    AND path = p_path;
+  IF to_regclass('fs_chunks') IS NULL THEN
+    RETURN;
+  END IF;
 
-  IF p_chunk_indices IS NOT NULL AND array_length(p_chunk_indices, 1) IS NOT NULL
-     AND EXISTS (
-       SELECT 1 FROM fs_files f
-       WHERE f.workspace_id = p_workspace_id
-         AND f.path = p_path
-         AND f.sha256 = p_sha256
-     ) THEN
-    INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding, updated_at)
-    SELECT
-      p_workspace_id,
-      p_path,
-      t.chunk_index,
-      p_sha256,
-      t.content,
-      CASE WHEN t.embedding IS NULL THEN NULL ELSE t.embedding::vector END,
-      now()
-    FROM unnest(p_chunk_indices, p_contents, p_embeddings) AS t(chunk_index, content, embedding);
+  IF v_len <> COALESCE(array_length(p_contents, 1), 0)
+     OR v_len <> COALESCE(array_length(p_embeddings, 1), 0) THEN
+    RAISE EXCEPTION 'app_index_file_chunks array length mismatch';
+  END IF;
+
+  EXECUTE 'DELETE FROM fs_chunks WHERE workspace_id = $1 AND path = $2'
+    USING p_workspace_id, p_path;
+
+  IF v_len > 0 AND EXISTS (
+    SELECT 1 FROM fs_files f
+    WHERE f.workspace_id = p_workspace_id
+      AND f.path = p_path
+      AND f.sha256 = p_sha256
+  ) THEN
+    EXECUTE $sql$
+      INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding, updated_at)
+      SELECT
+        $1,
+        $2,
+        t.chunk_index,
+        $3,
+        t.content,
+        CASE WHEN t.embedding IS NULL THEN NULL ELSE t.embedding::vector END,
+        now()
+      FROM unnest($4::integer[], $5::text[], $6::text[]) AS t(chunk_index, content, embedding)
+    $sql$
+    USING p_workspace_id, p_path, p_sha256, p_chunk_indices, p_contents, p_embeddings;
   END IF;
 END;
 $$;
