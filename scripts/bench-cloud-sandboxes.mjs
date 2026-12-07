@@ -239,23 +239,31 @@ function createCleanupTracker() {
     }
   }
 
+  function runEntry(id) {
+    const entry = active.get(id);
+    if (!entry) return Promise.resolve();
+    if (!entry.promise) {
+      entry.promise = (async () => {
+        try {
+          await entry.fn();
+          active.delete(id);
+          stats.pending = active.size;
+          if (entry.counterKey) stats[entry.counterKey] += 1;
+        } catch (err) {
+          entry.promise = null;
+          stats.failed += 1;
+          stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      })();
+    }
+    return entry.promise;
+  }
+
   function register(label, fn, counterKey = null) {
     const id = nextId++;
-    active.set(id, { label, fn, counterKey });
+    active.set(id, { label, fn, counterKey, promise: null });
     stats.pending = active.size;
-    return async () => {
-      const entry = active.get(id);
-      if (!entry) return;
-      try {
-        await entry.fn();
-        active.delete(id);
-        stats.pending = active.size;
-        if (entry.counterKey) stats[entry.counterKey] += 1;
-      } catch (err) {
-        stats.failed += 1;
-        stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    };
+    return () => runEntry(id);
   }
 
   async function drainAll() {
@@ -265,16 +273,8 @@ function createCleanupTracker() {
       if (inFlight.size > 0) {
         await Promise.race([Promise.allSettled([...inFlight]), sleep(15_000)]);
       }
-      for (const [id, entry] of [...active.entries()].reverse()) {
-        try {
-          await entry.fn();
-          active.delete(id);
-          stats.pending = active.size;
-          if (entry.counterKey) stats[entry.counterKey] += 1;
-        } catch (err) {
-          stats.failed += 1;
-          stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
-        }
+      for (const id of [...active.keys()].reverse()) {
+        await runEntry(id);
       }
     })();
     return drainPromise;
