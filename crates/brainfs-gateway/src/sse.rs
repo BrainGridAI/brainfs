@@ -59,6 +59,7 @@ struct SseState {
     policy: AccessPolicy,
     cursor: i64,
     sent_connected_banner: bool,
+    has_more_catchup: bool,
     pending_frames: std::collections::VecDeque<Bytes>,
 }
 
@@ -89,6 +90,7 @@ pub fn build_sse_commit_stream(
         policy: params.policy,
         cursor: params.since_commit_id.max(0),
         sent_connected_banner: false,
+        has_more_catchup: true,
         pending_frames: std::collections::VecDeque::new(),
     };
 
@@ -100,19 +102,7 @@ pub fn build_sse_commit_stream(
 
             if !st.sent_connected_banner {
                 st.sent_connected_banner = true;
-                if st.cursor > 0
-                    && let Ok(Some(ws)) = st.store.get_workspace(&st.workspace_id).await
-                    && st.cursor <= ws.pruned_through_commit_id
-                {
-                    st.cursor = ws.head_commit_id;
-                    let resync_frame = format!(
-                        "event: resync\ndata: {{\"headCommitId\":{}}}\n\n",
-                        ws.head_commit_id
-                    );
-                    st.pending_frames.push_back(Bytes::from(resync_frame));
-                } else {
-                    enqueue_missed_commits(&mut st).await;
-                }
+                enqueue_one_catchup_page(&mut st).await;
                 let banner = format!(
                     ": connected workspace={} cursor={}\n\n",
                     st.workspace_id, st.cursor
@@ -120,14 +110,33 @@ pub fn build_sse_commit_stream(
                 return Some((Ok(Bytes::from(banner)), st));
             }
 
-            if let Some(frame) = st.pending_frames.pop_front() {
-                return Some((Ok(frame), st));
+            if let Some(first) = st.pending_frames.pop_front() {
+                if st.pending_frames.is_empty() {
+                    return Some((Ok(first), st));
+                }
+                let mut combined = Vec::with_capacity((first.len() * 8).min(65_536));
+                combined.extend_from_slice(&first);
+                while combined.len() < 65_536 {
+                    let Some(next) = st.pending_frames.front() else {
+                        break;
+                    };
+                    if combined.len() + next.len() > 65_536 && !combined.is_empty() {
+                        break;
+                    }
+                    if let Some(frame) = st.pending_frames.pop_front() {
+                        combined.extend_from_slice(&frame);
+                    }
+                }
+                return Some((Ok(Bytes::from(combined)), st));
             }
 
-            // Catch up any commits committed either before or since the last poll
-            enqueue_missed_commits(&mut st).await;
-            if let Some(frame) = st.pending_frames.pop_front() {
-                return Some((Ok(frame), st));
+            // Stream remaining catch-up pages one bounded page (256 commits) at a time
+            // with session revocation re-verified between every page.
+            if st.has_more_catchup {
+                enqueue_one_catchup_page(&mut st).await;
+                if !st.pending_frames.is_empty() {
+                    continue;
+                }
             }
 
             tokio::select! {
@@ -138,14 +147,14 @@ pub fn build_sse_commit_stream(
                                 return None;
                             }
                             if sig.workspace_id == st.workspace_id && sig.commit_id > st.cursor {
-                                enqueue_missed_commits(&mut st).await;
+                                enqueue_one_catchup_page(&mut st).await;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if !is_session_still_active(&st).await {
                                 return None;
                             }
-                            enqueue_missed_commits(&mut st).await;
+                            enqueue_one_catchup_page(&mut st).await;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             return None;
@@ -156,7 +165,7 @@ pub fn build_sse_commit_stream(
                     if !is_session_still_active(&st).await {
                         return None;
                     }
-                    enqueue_missed_commits(&mut st).await;
+                    enqueue_one_catchup_page(&mut st).await;
                 }
             }
         }
@@ -178,61 +187,47 @@ async fn is_session_still_active(st: &SseState) -> bool {
     }
 }
 
-async fn enqueue_missed_commits(st: &mut SseState) {
+const CATCHUP_PAGE_LIMIT: usize = 256;
+
+async fn enqueue_one_catchup_page(st: &mut SseState) {
     let start_cursor = st.cursor;
-    if start_cursor > 0
-        && let Ok(Some(ws)) = st.store.get_workspace(&st.workspace_id).await
-        && start_cursor <= ws.pruned_through_commit_id
-    {
-        st.cursor = ws.head_commit_id;
-        let resync_frame = format!(
-            "event: resync\ndata: {{\"headCommitId\":{}}}\n\n",
-            ws.head_commit_id
-        );
-        st.pending_frames.push_back(Bytes::from(resync_frame));
+    let Ok(events) = st
+        .store
+        .commits_since(&st.workspace_id, start_cursor, CATCHUP_PAGE_LIMIT)
+        .await
+    else {
+        st.has_more_catchup = false;
         return;
-    }
+    };
 
-    let mut staged_frames = Vec::new();
+    let batch_len = events.len();
+    st.has_more_catchup = batch_len >= CATCHUP_PAGE_LIMIT;
+
+    let mut staged_frames = Vec::with_capacity(batch_len);
     let mut next_cursor = start_cursor;
-    loop {
-        let Ok(events) = st
-            .store
-            .commits_since(&st.workspace_id, next_cursor, 256)
-            .await
-        else {
-            return;
-        };
-        if events.is_empty() {
-            break;
+    for ev in events {
+        if ev.commit_id > next_cursor {
+            next_cursor = ev.commit_id;
         }
-        let batch_len = events.len();
-        for ev in events {
-            if ev.commit_id > next_cursor {
-                next_cursor = ev.commit_id;
-            }
-            if let Some(filtered) = filter_event_for_policy(ev, &st.policy)
-                && let Ok(json) = serde_json::to_string(&filtered)
-            {
-                let frame = format!(
-                    "id: {}\nevent: commit\ndata: {json}\n\n",
-                    filtered.commit_id
-                );
-                staged_frames.push(Bytes::from(frame));
-            }
-        }
-        if batch_len < 256 {
-            break;
+        if let Some(filtered) = filter_event_for_policy(ev, &st.policy)
+            && let Ok(json) = serde_json::to_string(&filtered)
+        {
+            let frame = format!(
+                "id: {}\nevent: commit\ndata: {json}\n\n",
+                filtered.commit_id
+            );
+            staged_frames.push(Bytes::from(frame));
         }
     }
 
-    // Re-check pruned watermark AFTER reading commits_since so a concurrent GC prune
-    // cannot drop intermediate commit events without triggering `event: resync`.
+    // Check pruned watermark AFTER reading commits_since so both initial and concurrent GC
+    // prunes emit `event: resync` in a single workspace check instead of two.
     if start_cursor > 0
         && let Ok(Some(ws_after)) = st.store.get_workspace(&st.workspace_id).await
         && start_cursor <= ws_after.pruned_through_commit_id
     {
         st.cursor = ws_after.head_commit_id;
+        st.has_more_catchup = false;
         let resync_frame = format!(
             "event: resync\ndata: {{\"headCommitId\":{}}}\n\n",
             ws_after.head_commit_id

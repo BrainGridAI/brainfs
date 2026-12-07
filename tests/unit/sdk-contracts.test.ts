@@ -472,4 +472,91 @@ describe("BrainFS SDK and core unit contracts", () => {
     expect(cargoLock).not.toMatch(/name\s*=\s*"openssl-sys"/);
     expect(cargoLock).not.toMatch(/name\s*=\s*"native-tls"/);
   });
+
+  it("BFS-7: Batch readFiles and writeFiles preserve overlay isolation, symlink resolution, and CAS semantics", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos" });
+    const seed = fs.beginTurn({ sessionId: "s-batch", turnId: "t-batch-1" });
+    await seed.writeFiles([
+      { path: "pkg/a.ts", content: "export const a = 1;\n" },
+      { path: "pkg/b.ts", content: "export const b = 2;\n" },
+    ]);
+    await seed.writeSymlink("pkg/link_a.ts", "a.ts");
+    await seed.commit("seed batch unit");
+
+    const baseReads = await fs.readFiles(["pkg/b.ts", "pkg/link_a.ts", "pkg/a.ts"]);
+    expect(baseReads.map((x) => x.toString("utf8"))).toEqual([
+      "export const b = 2;\n",
+      "export const a = 1;\n",
+      "export const a = 1;\n",
+    ]);
+
+    const t2 = fs.beginTurn({ sessionId: "s-batch", turnId: "t-batch-2" });
+    const turnReadsBefore = await t2.readFiles(["pkg/a.ts", "pkg/b.ts"]);
+    expect(turnReadsBefore.map((x) => x.toString("utf8"))).toEqual([
+      "export const a = 1;\n",
+      "export const b = 2;\n",
+    ]);
+
+    // Concurrent external modification to pkg/a.ts must trigger CAS conflict on t2 commit
+    await fs.writeFile("pkg/a.ts", "export const a = 999;\n", {
+      sessionId: "intruder",
+      turnId: "intruder-1",
+    });
+
+    await t2.writeFiles([{ path: "pkg/a.ts", content: "export const a = 3;\n" }]);
+    const overlayRead = await t2.readFiles(["pkg/a.ts", "pkg/link_a.ts"]);
+    expect(overlayRead.map((x) => x.toString("utf8"))).toEqual([
+      "export const a = 3;\n",
+      "export const a = 3;\n",
+    ]);
+
+    await expect(t2.commit("must conflict on pkg/a.ts")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+  });
+
+  it("BFS-7: Blind writeFile, writeFiles, deleteFile, and renameFile snapshot stage-time base digests (RB5)", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos" });
+    const seed = fs.beginTurn({ sessionId: "s-rb5", turnId: "t-rb5-seed" });
+    await seed.writeFiles([
+      { path: "rb5/w.txt", content: "v1-w\n" },
+      { path: "rb5/batch.txt", content: "v1-batch\n" },
+      { path: "rb5/del.txt", content: "v1-del\n" },
+      { path: "rb5/src.txt", content: "v1-src\n" },
+      { path: "rb5/dst.txt", content: "v1-dst\n" },
+    ]);
+    await seed.commit("seed rb5");
+
+    // 1. Blind writeFile (never called readFile first) must reject external edit between stage and commit
+    const tw = fs.beginTurn({ sessionId: "s-rb5", turnId: "t-rb5-write" });
+    await tw.writeFile("rb5/w.txt", "turn-w\n");
+    await fs.writeFile("rb5/w.txt", "external-w\n", { sessionId: "ext", turnId: "ext-1" });
+    await expect(tw.commit("blind write conflict")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+
+    // 2. Blind writeFiles must reject external edit between stage and commit
+    const tb = fs.beginTurn({ sessionId: "s-rb5", turnId: "t-rb5-batch" });
+    await tb.writeFiles([{ path: "rb5/batch.txt", content: "turn-batch\n" }]);
+    await fs.writeFile("rb5/batch.txt", "external-batch\n", { sessionId: "ext", turnId: "ext-2" });
+    await expect(tb.commit("blind batch conflict")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+
+    // 3. Blind deleteFile must reject external edit between stage and commit
+    const td = fs.beginTurn({ sessionId: "s-rb5", turnId: "t-rb5-del" });
+    await td.deleteFile("rb5/del.txt");
+    await fs.writeFile("rb5/del.txt", "external-del\n", { sessionId: "ext", turnId: "ext-3" });
+    await expect(td.commit("blind delete conflict")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+
+    // 4. Blind renameFile must reject external edit to target path between stage and commit
+    const tr = fs.beginTurn({ sessionId: "s-rb5", turnId: "t-rb5-ren" });
+    await tr.renameFile("rb5/src.txt", "rb5/dst.txt");
+    await fs.writeFile("rb5/dst.txt", "external-dst\n", { sessionId: "ext", turnId: "ext-4" });
+    await expect(tr.commit("blind rename target conflict")).rejects.toMatchObject({
+      code: "cas_conflict",
+    });
+  });
 });

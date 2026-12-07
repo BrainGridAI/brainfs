@@ -352,6 +352,64 @@ impl BrainFsHandle {
         self.read_rel_follow_symlinks(&rel, 0).await
     }
 
+    /// Batch-read multiple files in a single SQL round trip (`UNNEST` join against `fs_files` +
+    /// `fs_blobs`), transparently falling back to `read_file` for `.history/`, projections, or
+    /// symlinks so behavior matches sequential `read_file` calls byte-for-byte.
+    pub async fn read_files(&self, raw_paths: &[String]) -> Result<Vec<Vec<u8>>, BrainFsError> {
+        if raw_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; raw_paths.len()];
+        let mut batch_indices: Vec<usize> = Vec::with_capacity(raw_paths.len());
+        let mut batch_rels: Vec<String> = Vec::with_capacity(raw_paths.len());
+
+        for (idx, raw) in raw_paths.iter().enumerate() {
+            let raw_norm = vfs::normalize_rel_path(raw, PathViolationContext::Read)?;
+            if parse_history_virtual_path(&raw_norm).is_some() {
+                results[idx] = Some(self.read_file(raw).await?);
+                continue;
+            }
+            let rel = self.policy().check_read(raw)?;
+            let abs = to_abs_path(&rel);
+            if self.projections().resolve(&abs).is_some() {
+                results[idx] = Some(self.read_file(raw).await?);
+                continue;
+            }
+            batch_indices.push(idx);
+            batch_rels.push(rel);
+        }
+
+        if !batch_rels.is_empty() {
+            let mut unique_rels = batch_rels.clone();
+            unique_rels.sort();
+            unique_rels.dedup();
+            let fetched: std::collections::HashMap<String, (FileEntry, Option<Vec<u8>>)> = self
+                .store()
+                .read_files_batch(self.workspace_id(), &unique_rels, self.object_store())
+                .await?
+                .into_iter()
+                .collect();
+            for (idx, rel) in batch_indices.into_iter().zip(batch_rels) {
+                let Some((entry, bytes_opt)) = fetched.get(&rel) else {
+                    return Err(BrainFsError::NotFound { path: rel });
+                };
+                if entry.symlink_target.is_some() {
+                    results[idx] = Some(self.read_rel_follow_symlinks(&rel, 0).await?);
+                } else {
+                    let bytes = bytes_opt
+                        .clone()
+                        .ok_or(BrainFsError::NotFound { path: rel })?;
+                    results[idx] = Some(bytes);
+                }
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|opt| opt.unwrap_or_default())
+            .collect())
+    }
+
     async fn read_rel_follow_symlinks(
         &self,
         rel_path: &str,
@@ -366,7 +424,11 @@ impl BrainFsHandle {
         if !self.policy().is_readable_abs(&abs) {
             return Err(BrainFsError::OutsideReadRoots { path: abs });
         }
-        let Some(entry) = self.store().get_file(self.workspace_id(), rel_path).await? else {
+        let Some((entry, bytes_opt)) = self
+            .store()
+            .read_file_fast(self.workspace_id(), rel_path, self.object_store())
+            .await?
+        else {
             return Err(BrainFsError::NotFound {
                 path: rel_path.to_string(),
             });
@@ -375,14 +437,9 @@ impl BrainFsHandle {
             let resolved = resolve_symlink_rel(rel_path, target, PathViolationContext::Read)?;
             return Box::pin(self.read_rel_follow_symlinks(&resolved, depth + 1)).await;
         }
-        self.store()
-            .read_blob_authorized(
-                self.workspace_id(),
-                &entry.sha256,
-                None,
-                self.object_store(),
-            )
-            .await
+        bytes_opt.ok_or_else(|| BrainFsError::NotFound {
+            path: rel_path.to_string(),
+        })
     }
 
     pub async fn write_projection_or_turn(
@@ -523,20 +580,17 @@ impl BrainFsHandle {
         embedding: Option<Vec<f32>>,
     ) -> Result<(), BrainFsError> {
         let rel = self.policy().check_read(raw_path)?;
-        let entry = self
+        let Some((entry, bytes_opt)) = self
             .store()
-            .get_file(self.workspace_id(), &rel)
+            .read_file_fast(self.workspace_id(), &rel, self.object_store())
             .await?
-            .ok_or_else(|| BrainFsError::NotFound { path: rel.clone() })?;
-        let bytes = self
-            .store()
-            .read_blob_authorized(
-                self.workspace_id(),
-                &entry.sha256,
-                None,
-                self.object_store(),
-            )
-            .await?;
+        else {
+            return Err(BrainFsError::NotFound { path: rel });
+        };
+        let bytes = match bytes_opt {
+            Some(b) => b,
+            None => self.read_rel_follow_symlinks(&rel, 0).await?,
+        };
         let text = String::from_utf8_lossy(&bytes);
         let pieces = chunk_text_default(&text, 2_048);
         let chunks: Vec<ChunkInput> = pieces

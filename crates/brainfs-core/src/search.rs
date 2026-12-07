@@ -46,14 +46,15 @@ pub fn normalize_embedding_1536(raw: &[f32]) -> Result<Vec<f32>, BrainFsError> {
 }
 
 pub fn format_pgvector_literal(vec1536: &[f32]) -> String {
-    let mut out = String::with_capacity(vec1536.len() * 8 + 2);
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(vec1536.len() * 10 + 2);
     out.push('[');
     for (idx, val) in vec1536.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
         let clean = if val.is_finite() { *val } else { 0.0 };
-        out.push_str(&format!("{clean:.6}"));
+        let _ = write!(out, "{clean:.6}");
     }
     out.push(']');
     out

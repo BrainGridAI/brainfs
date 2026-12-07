@@ -170,6 +170,11 @@ export interface TurnWriteOptions {
   expectedHash?: string | null;
 }
 
+export interface TurnWriteBatchItem extends TurnWriteOptions {
+  path: string;
+  content: Buffer | Uint8Array | string;
+}
+
 export class BrainFsSdkError extends Error {
   readonly code: string;
 
@@ -182,7 +187,24 @@ export class BrainFsSdkError extends Error {
 
 interface NativeTurnBinding {
   readFile(path: string): Promise<Buffer>;
+  readFiles(paths: string[]): Promise<Buffer[]>;
   readLines(path: string, startLine: number, endLine: number): Promise<string>;
+  writeFiles(
+    paths: string[],
+    contents: Buffer[],
+    modes?: Array<number | null> | null,
+    symlinkTargets?: Array<string | null> | null,
+    checkExpecteds?: boolean[] | null,
+    expectedSha256s?: Array<string | null> | null,
+  ): Promise<void>;
+  tryWriteFileSync(
+    path: string,
+    content: Buffer,
+    mode: number | null | undefined,
+    symlinkTarget: string | null | undefined,
+    checkExpected: boolean,
+    expectedSha256: string | null | undefined,
+  ): boolean;
   writeFile(
     path: string,
     content: Buffer,
@@ -216,6 +238,7 @@ interface NativeFsBinding {
   statFile(path: string): Promise<string | null>;
   inspectBlob(sha256: string): Promise<string | null>;
   readFile(path: string): Promise<Buffer>;
+  readFiles(paths: string[]): Promise<Buffer[]>;
   writeProjectionOrTurn(
     sessionId: string,
     turnId: string,
@@ -614,6 +637,14 @@ export class BrainFsTurn {
     }
   }
 
+  async readFiles(paths: string[]): Promise<Buffer[]> {
+    try {
+      return await this._native.readFiles(paths);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
   async readText(path: string): Promise<string> {
     const buf = await this.readFile(path);
     return buf.toString("utf8");
@@ -633,14 +664,65 @@ export class BrainFsTurn {
     opts: TurnWriteOptions = {},
   ): Promise<void> {
     const hasExpected = Object.hasOwn(opts, "expectedHash");
+    const buf = toBuffer(content);
     try {
-      await this._native.writeFile(
+      const handledSync = this._native.tryWriteFileSync(
         path,
-        toBuffer(content),
+        buf,
         opts.mode ?? null,
         opts.symlinkTarget ?? null,
         hasExpected,
         opts.expectedHash ?? null,
+      );
+      if (handledSync) {
+        return;
+      }
+      await this._native.writeFile(
+        path,
+        buf,
+        opts.mode ?? null,
+        opts.symlinkTarget ?? null,
+        hasExpected,
+        opts.expectedHash ?? null,
+      );
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async writeFiles(items: TurnWriteBatchItem[]): Promise<void> {
+    if (items.length === 0) {
+      return;
+    }
+    const paths = new Array<string>(items.length);
+    const contents = new Array<Buffer>(items.length);
+    let anyMode = false;
+    let anySymlink = false;
+    let anyExpected = false;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      paths[i] = item.path;
+      contents[i] = toBuffer(item.content);
+      if (item.mode !== undefined) anyMode = true;
+      if (item.symlinkTarget !== undefined) anySymlink = true;
+      if (Object.hasOwn(item, "expectedHash")) anyExpected = true;
+    }
+    const modes = anyMode ? items.map((it) => it.mode ?? null) : null;
+    const symlinkTargets = anySymlink ? items.map((it) => it.symlinkTarget ?? null) : null;
+    const checkExpecteds = anyExpected
+      ? items.map((it) => Object.hasOwn(it, "expectedHash"))
+      : null;
+    const expectedSha256s = anyExpected
+      ? items.map((it) => (Object.hasOwn(it, "expectedHash") ? (it.expectedHash ?? null) : null))
+      : null;
+    try {
+      await this._native.writeFiles(
+        paths,
+        contents,
+        modes,
+        symlinkTargets,
+        checkExpecteds,
+        expectedSha256s,
       );
     } catch (err) {
       unwrapNativeError(err);
@@ -858,6 +940,14 @@ export class BrainFs {
   async readFile(path: string): Promise<Buffer> {
     try {
       return await this._native.readFile(path);
+    } catch (err) {
+      unwrapNativeError(err);
+    }
+  }
+
+  async readFiles(paths: string[]): Promise<Buffer[]> {
+    try {
+      return await this._native.readFiles(paths);
     } catch (err) {
       unwrapNativeError(err);
     }

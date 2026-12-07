@@ -202,8 +202,7 @@ pub async fn mint_session_tokens(
     })
 }
 
-pub async fn verify_access_token_active(
-    store: &dyn BrainFsStore,
+pub fn verify_access_token_stateless(
     signing_secret: &[u8],
     token: &str,
     now_epoch_secs: i64,
@@ -241,6 +240,22 @@ pub async fn verify_access_token_active(
             ),
         ));
     }
+    Ok(claims)
+}
+
+pub async fn verify_access_token_active(
+    store: &dyn BrainFsStore,
+    signing_secret: &[u8],
+    token: &str,
+    now_epoch_secs: i64,
+    requested_workspace_id: Option<&str>,
+) -> Result<AccessTokenClaims, GatewayAuthError> {
+    let claims = verify_access_token_stateless(
+        signing_secret,
+        token,
+        now_epoch_secs,
+        requested_workspace_id,
+    )?;
 
     let session = store
         .get_gateway_session(&claims.workspace_id, &claims.session_id)
