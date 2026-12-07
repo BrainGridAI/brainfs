@@ -824,6 +824,47 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     });
   });
 
+  it("BFS-17 AC7.5: a remote commit during the conflict resolution wins over its snapshot", async () => {
+    await withMount(h, "ac7-5", { seed: { "other/x.txt": "base" } }, async (m) => {
+      const head = async () =>
+        (JSON.parse((await m.cli("status", m.dir, "--json")).stdout) as { headCommitId: number })
+          .headCommitId;
+      // Download the file first: then the only blob download of the save is the conflict
+      // branch's fetch of the remote version.
+      expect(await m.read("other/x.txt")).toBe("base");
+      m.proxy.holdRequests("/v1/blobs/");
+      await m.write("other/x.txt", "local");
+      const first = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-5-1" });
+      await first.writeFile("other/x.txt", "remote-1");
+      await first.commit("remote agent writes other/x.txt");
+      await waitUntil(() => m.proxy.heldCount > 0, 8000);
+
+      const second = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-5-2" });
+      await second.writeFile("other/x.txt", "remote-2");
+      const out = await second.commit("remote agent writes other/x.txt again");
+      await waitUntil(async () => (await head()) === out.commitId, 8000);
+      m.proxy.releaseHeld();
+
+      await waitUntil(async () => (await m.read("other/x.txt")) === "remote-2", 8000);
+      expect(await m.read("other/x.txt.brainfs-conflict"), await m.daemonLog()).toBe("local");
+      expect(await m.workspaceText("other/x.txt")).toBe("remote-2");
+    });
+  });
+
+  it("BFS-17 AC20: a remote commit that the mount applies starts no save", async () => {
+    await withMount(h, "ac20", {}, async (m) => {
+      await sleep(500);
+      m.proxy.resetCounts();
+      const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac20" });
+      await remote.writeFile("other/r.txt", "remote\n");
+      const out = await remote.commit("remote agent writes other/r.txt");
+      await waitUntil(async () => (await m.read("other/r.txt")) === "remote\n", 5000);
+      await sleep(3000);
+      expect(m.proxy.requestCount("/v1/commits"), JSON.stringify(m.proxy.requests())).toBe(0);
+      expect(await m.head()).toBe(out.commitId);
+    });
+  });
+
   it.runIf(h.linux)("BFS-17 AC18: A conflict waits for the open writer", async () => {
     await withMount(h, "ac18", { seed: { "other/x.txt": "base\n" } }, async (m) => {
       const writer = await holdOpen(m, "other/x.txt", "local-1\n", "local-2\n", true);

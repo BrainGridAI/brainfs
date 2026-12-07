@@ -386,6 +386,8 @@ pub struct WorkspaceStagingDaemon {
     saves_stopping: std::sync::atomic::AtomicBool,
     auto_sync_mode: Mutex<AutoSync>,
     projection_hashes: Mutex<BTreeMap<String, String>>,
+    /// Serializes the reads and writes of the `conflict_backups` runtime file.
+    conflict_backups_io: Mutex<()>,
     authorized_peer_uid: Option<u32>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
     remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
@@ -472,6 +474,7 @@ impl WorkspaceStagingDaemon {
             saves_stopping: std::sync::atomic::AtomicBool::new(false),
             auto_sync_mode: Mutex::new(AutoSync::Off),
             projection_hashes: Mutex::new(BTreeMap::new()),
+            conflict_backups_io: Mutex::new(()),
             authorized_peer_uid,
             projected_tools: Mutex::new(BTreeMap::new()),
             remote_update_hook: Mutex::new(None),
@@ -609,6 +612,10 @@ impl WorkspaceStagingDaemon {
     /// Records a conflict backup. While it is on the mount, the dirty marker stays, so a remount
     /// moves the staging files with the backup to a `preserved-dirty-` directory.
     fn record_conflict_backup(&self, backup_rel: &str) {
+        let _io = self
+            .conflict_backups_io
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
         let mut list = std::fs::read_to_string(&path).unwrap_or_default();
         list.push_str(backup_rel);
@@ -620,6 +627,10 @@ impl WorkspaceStagingDaemon {
     /// True while a recorded conflict backup is on the mount. It forgets the backups that the
     /// operator removed.
     pub fn has_conflict_backup(&self) -> bool {
+        let _io = self
+            .conflict_backups_io
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
         let Ok(list) = std::fs::read_to_string(&path) else {
             return false;
@@ -789,7 +800,7 @@ impl WorkspaceStagingDaemon {
     /// After a rename of `from` to `to`, move the open-writer counts, the writer handles and the
     /// deferred remote paths of `from` and of every path under it. The rename holds one guard on
     /// `from`, and that count stays on `from` until the guard drops.
-    fn move_open_writers(&self, from: &str, to: &str) {
+    fn move_open_writers_locked(st: &mut PathIoState, from: &str, to: &str) {
         let from_prefix = format!("{from}/");
         let remap = |k: &str| -> Option<String> {
             if k == from {
@@ -799,7 +810,6 @@ impl WorkspaceStagingDaemon {
                     .map(|rest| format!("{to}/{rest}"))
             }
         };
-        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
         let moving: Vec<(String, String, usize)> = st
             .open_writers
             .iter()
@@ -823,7 +833,6 @@ impl WorkspaceStagingDaemon {
                 *rel = new;
             }
         }
-        let st = &mut *st;
         for set in [&mut st.deferred_remote_sync, &mut st.waiting_on_close] {
             let moving: Vec<String> = set.iter().filter(|k| remap(k).is_some()).cloned().collect();
             for old in moving {
@@ -944,6 +953,9 @@ impl WorkspaceStagingDaemon {
         let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
         self.unhydrated_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The writer counts move in the same critical section as the rename: a save asks
+        // `has_open_write` under this lock, so it never sees a new path without its writers.
+        let mut io = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
         let rc = unsafe {
             libc::renameat(
                 from_parent_fd.as_raw_fd(),
@@ -956,9 +968,10 @@ impl WorkspaceStagingDaemon {
             return Err(std::io::Error::last_os_error());
         }
         if from_clean != to_clean {
-            // Still under the rename's guards: a save cannot see the new path without its
-            // writers.
-            self.move_open_writers(from_clean, to_clean);
+            Self::move_open_writers_locked(&mut io, from_clean, to_clean);
+        }
+        drop(io);
+        if from_clean != to_clean {
             let to_prefix = format!("{to_clean}/");
             guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
             let from_prefix = format!("{from_clean}/");
@@ -1696,10 +1709,12 @@ impl WorkspaceStagingDaemon {
             }
         }
         self.save_persisted_sync_baseline(&base);
-        drop(base);
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         self.core.apply_remote_commit_event(&event, now_ns);
+        // The head moves while the baseline lock is held: a conflict resolution that takes the
+        // lock next sees that this commit came after its snapshot.
         self.set_head_commit_id(event.commit_id);
+        drop(base);
         Ok(())
     }
 
@@ -1887,7 +1902,6 @@ impl WorkspaceStagingDaemon {
             }
         }
         self.save_persisted_sync_baseline(&base);
-        drop(base);
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         self.core.apply_tree_snapshot(
             snap.head_commit_id,
@@ -1896,6 +1910,7 @@ impl WorkspaceStagingDaemon {
             now_ns,
         );
         self.set_head_commit_id(snap.head_commit_id);
+        drop(base);
         Ok(())
     }
 
@@ -2121,9 +2136,21 @@ impl WorkspaceStagingDaemon {
                     self.defer_save_until_close(proj_rel);
                     continue;
                 }
-                let Ok((bytes, _, _)) = read_confined_regular_file(&self.work_dir, proj_rel) else {
+                let Ok((bytes, fstat_before, fstat_after)) =
+                    read_confined_regular_file(&self.work_dir, proj_rel)
+                else {
                     continue;
                 };
+                // A writer that opened during the read: never send what it may have half written.
+                let raced = self.has_open_write(proj_rel)
+                    || fstat_before.size != bytes.len() as u64
+                    || fstat_after.size != bytes.len() as u64
+                    || (fstat_before.mtime_secs, fstat_before.mtime_nsec)
+                        != (fstat_after.mtime_secs, fstat_after.mtime_nsec);
+                if raced {
+                    self.defer_save_until_close(proj_rel);
+                    continue;
+                }
                 // Send it only when the content changed.
                 let digest = sha256_hex(&bytes);
                 let unchanged = self
@@ -2756,6 +2783,17 @@ impl WorkspaceStagingDaemon {
         }
 
         let mut base = self.baseline.lock().await;
+        // A remote commit that came after the snapshot can change `rel` again. Its apply kept
+        // the local file because the file is dirty, so the snapshot is old now: never write it.
+        // Try again with a new snapshot.
+        if self.head_commit_id() > snap.head_commit_id {
+            drop(base);
+            if local_stamp != LocalStamp::Missing {
+                unlink_confined(&self.work_dir, &backup_rel);
+            }
+            self.keep_dirty();
+            return AutoSyncOutcome::Busy;
+        }
         match (&remote_entry, remote_bytes) {
             (Some(entry), _) if entry.symlink_target.is_some() => {
                 let target = entry.symlink_target.as_deref().unwrap_or_default();
