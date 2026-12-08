@@ -230,45 +230,54 @@ function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
-function ensureReleaseNativeAddon() {
-  if (process.env.BRAINFS_BENCH_ALLOW_DEBUG_NAPI === "1") {
-    return;
+export function ensureReleaseNativeAddon(deps = {}) {
+  const env = deps.env ?? process.env;
+  if (env.BRAINFS_BENCH_ALLOW_DEBUG_NAPI === "1") {
+    return { skipped: true, builtPath: null, addonDest: null };
   }
-  const os = platform();
+  const repoRoot = deps.repoRoot ?? REPO_ROOT;
+  const os = deps.platform ?? platform();
   const libName =
     os === "darwin"
       ? "libbrainfs_napi.dylib"
       : os === "win32"
         ? "brainfs_napi.dll"
         : "libbrainfs_napi.so";
-  const rel = `target/release/${libName}`;
-  const commonRoot = resolveCommonRepoRoot();
-  let builtPath = [join(REPO_ROOT, rel), join(commonRoot, rel)].find((p) => existsSync(p)) ?? null;
-  if (!builtPath) {
-    execFileSync("cargo", ["build", "--release", "--package", "brainfs-napi", "--locked"], {
-      cwd: REPO_ROOT,
-      stdio: "inherit",
-      env: {
-        ...process.env,
-        PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-      },
+  const runCargoBuild =
+    deps.runCargoBuild ??
+    ((cwd, buildEnv) => {
+      execFileSync("cargo", ["build", "--release", "--package", "brainfs-napi", "--locked"], {
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: buildEnv,
+      });
     });
-    builtPath = join(REPO_ROOT, rel);
-  }
+
+  const buildEnv = {
+    ...env,
+    PATH: `${env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${env.PATH ?? ""}`,
+  };
+  runCargoBuild(repoRoot, buildEnv);
+
+  const targetDir = env.CARGO_TARGET_DIR
+    ? resolve(repoRoot, env.CARGO_TARGET_DIR)
+    : join(repoRoot, "target");
+  const builtPath = join(targetDir, "release", libName);
   if (!existsSync(builtPath)) {
-    return;
+    throw new Error(`Expected release native addon at ${builtPath} after cargo build --release`);
   }
-  const addonDest = join(REPO_ROOT, "packages/brainfs/brainfs.node");
+  const addonDest = join(repoRoot, "packages/brainfs/brainfs.node");
   if (
     existsSync(addonDest) &&
     statSync(addonDest).size === statSync(builtPath).size &&
     sha256File(addonDest) === sha256File(builtPath)
   ) {
-    return;
+    return { skipped: false, staged: false, builtPath, addonDest };
   }
   const tmpDest = `${addonDest}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
   copyFileSync(builtPath, tmpDest);
   renameSync(tmpDest, addonDest);
+  return { skipped: false, staged: true, builtPath, addonDest };
 }
 
 function mountRuntimeDirFor(canonicalMountpoint) {
@@ -319,6 +328,13 @@ export function createCleanupTracker() {
     if (draining) throw new Error("Cleanup tracker is already draining");
   }
 
+  function syncFailureStats() {
+    stats.pending = active.size;
+    const failedEntries = [...active.values()].filter((e) => e.lastError !== null);
+    stats.failed = failedEntries.length;
+    stats.errors = failedEntries.map((e) => `${e.label}: ${e.lastError}`);
+  }
+
   function runEntry(id) {
     const entry = active.get(id);
     if (!entry) return Promise.resolve();
@@ -327,13 +343,12 @@ export function createCleanupTracker() {
         try {
           await entry.fn();
           active.delete(id);
-          stats.pending = active.size;
+          syncFailureStats();
           if (entry.counterKey) stats[entry.counterKey] += 1;
         } catch (err) {
           entry.promise = null;
-          entry.failedOnce = true;
-          stats.failed += 1;
-          stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+          entry.lastError = err instanceof Error ? err.message : String(err);
+          syncFailureStats();
         }
       })();
     }
@@ -342,8 +357,8 @@ export function createCleanupTracker() {
 
   function register(label, fn, counterKey = null) {
     const id = nextId++;
-    active.set(id, { label, fn, counterKey, promise: null, failedOnce: false });
-    stats.pending = active.size;
+    active.set(id, { label, fn, counterKey, promise: null, lastError: null });
+    syncFailureStats();
     if (drained) {
       const p = runEntry(id).finally(() => lateRuns.delete(p));
       lateRuns.add(p);
@@ -397,9 +412,7 @@ export function createCleanupTracker() {
           await Promise.allSettled([...inFlight]);
           continue;
         }
-        const nextBatch = [...active.keys()]
-          .reverse()
-          .filter((id) => !triedInDrain.has(id) && !active.get(id)?.failedOnce);
+        const nextBatch = [...active.keys()].reverse().filter((id) => !triedInDrain.has(id));
         if (nextBatch.length === 0) {
           if (inFlight.size > 0) continue;
           break;

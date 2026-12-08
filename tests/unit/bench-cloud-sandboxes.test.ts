@@ -77,6 +77,17 @@ interface BenchCloudModule {
     cleanup: CleanupTracker | null,
     io?: { error: (...args: unknown[]) => void; exit: (code: number) => void },
   ) => void;
+  ensureReleaseNativeAddon: (deps?: {
+    env?: Record<string, string | undefined>;
+    repoRoot?: string;
+    platform?: string;
+    runCargoBuild?: (cwd: string, env: Record<string, string | undefined>) => void;
+  }) => {
+    skipped: boolean;
+    staged?: boolean;
+    builtPath: string | null;
+    addonDest: string | null;
+  };
   benchAsync: (
     iters: number,
     warmup: number,
@@ -354,9 +365,11 @@ appendFileSync(logFile, JSON.stringify(entries) + "\\n");
     });
     await releaseBroken();
     await normalCleanup.drainAll();
-    // Entry that already failed once during explicit release is not re-invoked during drainAll
-    expect(releaseCalls).toBe(1);
+    // Final drain retries an explicit release failure once, keeping failed=1 and errors deduplicated if it fails again
+    expect(releaseCalls).toBe(2);
+    expect(normalCleanup.stats.pending).toBe(1);
     expect(normalCleanup.stats.failed).toBe(1);
+    expect(normalCleanup.stats.errors).toEqual(["broken-teardown: simulated teardown failure"]);
     expect(normalCleanup.isShuttingDown()).toBe(true);
     expect(normalCleanup.isSignalShuttingDown()).toBe(false);
 
@@ -795,5 +808,82 @@ appendFileSync(logFile, JSON.stringify(entries) + "\\n");
 
     const benchSrc = readFileSync(BENCH_SCRIPT_PATH, "utf8");
     expect(benchSrc).not.toContain("Atomics.wait");
+  });
+
+  it("retries transiently failed explicit releases during drainAll and always builds the current worktree release addon", async () => {
+    const mod = await loadBenchModule();
+
+    // 1. Transient explicit release failure recovers cleanly when retried in drainAll
+    const cleanup = mod.createCleanupTracker();
+    let attempts = 0;
+    const releaseSnap = cleanup.register(
+      "vercel-snapshot",
+      async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("transient 503 during snapshot.delete");
+        }
+      },
+      "snapshotsDeleted",
+    );
+    await releaseSnap();
+    expect(attempts).toBe(1);
+    expect(cleanup.stats.pending).toBe(1);
+    expect(cleanup.stats.failed).toBe(1);
+
+    await cleanup.drainAll();
+    expect(attempts).toBe(2);
+    expect(cleanup.stats.snapshotsDeleted).toBe(1);
+    expect(cleanup.stats.pending).toBe(0);
+    expect(cleanup.stats.failed).toBe(0);
+    expect(cleanup.stats.errors).toEqual([]);
+
+    // 2. ensureReleaseNativeAddon invokes cargo build in the candidate worktree and never copies from another checkout
+    const scratch = mkdtempSync(join(tmpdir(), "brainfs-addon-fresh-"));
+    try {
+      const fakeWorktree = join(scratch, "worktree");
+      const fakeCommon = join(scratch, "common-main");
+      mkdirSync(join(fakeWorktree, "packages/brainfs"), { recursive: true });
+      mkdirSync(join(fakeCommon, "target/release"), { recursive: true });
+      writeFileSync(
+        join(fakeCommon, "target/release/libbrainfs_napi.dylib"),
+        "STALE_COMMON_CHECKOUT_ADDON",
+      );
+      writeFileSync(join(fakeWorktree, "packages/brainfs/brainfs.node"), "OLD_WORKTREE_ADDON");
+
+      const buildCalls: string[] = [];
+      const res = mod.ensureReleaseNativeAddon({
+        repoRoot: fakeWorktree,
+        platform: "darwin",
+        env: {},
+        runCargoBuild: (cwd) => {
+          buildCalls.push(cwd);
+          mkdirSync(join(cwd, "target/release"), { recursive: true });
+          writeFileSync(
+            join(cwd, "target/release/libbrainfs_napi.dylib"),
+            "FRESH_WORKTREE_RELEASE_ADDON",
+          );
+        },
+      });
+      expect(buildCalls).toEqual([fakeWorktree]);
+      expect(res.staged).toBe(true);
+      expect(readFileSync(join(fakeWorktree, "packages/brainfs/brainfs.node"), "utf8")).toBe(
+        "FRESH_WORKTREE_RELEASE_ADDON",
+      );
+
+      // Second run with identical SHA-256 still runs Cargo's fast fingerprint check in fakeWorktree and skips redundant file rename
+      const res2 = mod.ensureReleaseNativeAddon({
+        repoRoot: fakeWorktree,
+        platform: "darwin",
+        env: {},
+        runCargoBuild: (cwd) => {
+          buildCalls.push(cwd);
+        },
+      });
+      expect(buildCalls).toEqual([fakeWorktree, fakeWorktree]);
+      expect(res2.staged).toBe(false);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 });
