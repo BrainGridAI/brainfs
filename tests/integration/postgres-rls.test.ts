@@ -1638,6 +1638,27 @@ describe("BFS-9 Postgres row-level security", () => {
         );
         expect(res.status).toBe(404);
       }
+      // Naming a digest is no proof of its bytes: a write that only references S_in or S_obj
+      // by sha256 is refused, so the outsider cannot authorize itself for content it never held.
+      for (const sha of [S_IN, S_OBJ]) {
+        const res = await gateway(
+          new Request("http://gw.local/v1/commits", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${tok.accessToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              turnId: `ac71-${sha.slice(0, 8)}`,
+              message: "reference a digest it never held",
+              mutations: [{ op: "write", path: `stolen/${sha.slice(0, 8)}`, sha256: sha }],
+            }),
+          }),
+        );
+        expect(res.status, await res.clone().text()).not.toBe(200);
+      }
+      expect(await outsider.listFiles("stolen")).toEqual([]);
+      expect(await outsider.inspectBlob(S_OBJ)).toBeNull();
     });
 
     const directDml: Array<[string, string]> = [
