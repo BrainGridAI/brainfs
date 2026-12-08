@@ -29,6 +29,10 @@ export function startTestPostgresContainer(namePrefix = "brainfs-cli-it"): {
       "-p",
       "127.0.0.1::5432",
       "pgvector/pgvector:pg17",
+      // One container serves a whole test file. A BrainFs handle keeps its pool until it is
+      // collected, so ~100 mounts in mount-auto-save pass the default limit of 100 clients.
+      "-c",
+      "max_connections=300",
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
