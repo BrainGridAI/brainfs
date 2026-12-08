@@ -1850,11 +1850,9 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
         // Only the pin methods return BlobNotFound, and the gateway has no pin route (BFS-15
         // R10). Should it ever surface here, it keeps the gateway's existing not_found body, so
         // the gateway gains no new error shape.
-        BrainFsError::BlobNotFound { .. } => error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            &err.to_string(),
-        ),
+        BrainFsError::BlobNotFound { .. } => {
+            error_response(StatusCode::NOT_FOUND, "not_found", &err.to_string())
+        }
         BrainFsError::InvalidArgument(_) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_argument",
