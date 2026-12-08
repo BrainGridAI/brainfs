@@ -91,11 +91,23 @@ function cargoBuild(args: string[]): Promise<void> {
 }
 
 // A fix proof runs this file in a fresh checkout of each commit. BRAINFS_TEST_BUILD=1 builds the
-// mount binaries of that checkout first, so the test runs that commit's code.
+// mount binaries of that checkout first, so the test runs that commit's code. A shared target
+// directory keeps the registry crates; the workspace crates are cleaned first, because cargo
+// judges them fresh by the sources of the checkout that built them last.
 beforeAll(async () => {
   if (process.env.BRAINFS_TEST_BUILD !== "1") {
     return;
   }
+  const crates = [
+    "brainfs-core",
+    "brainfs-shell",
+    "brainfs-gateway",
+    "brainfs-mount",
+    "brainfs-cli",
+  ];
+  const only = crates.flatMap((c) => ["-p", c]);
+  await cargoBuild(["clean", ...only]);
+  await cargoBuild(["clean", "--target", LINUX_TRIPLE, ...only]);
   await cargoBuild(["build", "-p", "brainfs-cli", "--locked"]);
   await cargoBuild(["zigbuild", "--target", LINUX_TRIPLE, "-p", "brainfs-cli", "--locked"]);
 }, 1_800_000);
