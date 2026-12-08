@@ -763,7 +763,35 @@ impl WorkspaceStagingDaemon {
             let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::release_writer_locked(&mut st, cleaned)
         };
+        // A rename waits until no path guard holds its source.
+        self.path_io.cvar.notify_all();
         self.after_writer_release(release);
+    }
+
+    /// The path guards (one RPC each, for example an NFSv3 WRITE) on `rel` or a path under it.
+    /// Open FUSE3 handles are not path guards: a rename moves them with the file.
+    fn path_guards_at_or_under(st: &PathIoState, rel: &str) -> usize {
+        let prefix = format!("{rel}/");
+        let in_scope = |k: &str| k == rel || k.starts_with(&prefix);
+        let mut handles: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in st.writer_handles.values().filter(|p| in_scope(p)) {
+            *handles.entry(p.as_str()).or_insert(0) += 1;
+        }
+        st.open_writers
+            .iter()
+            .filter(|(k, _)| in_scope(k))
+            .map(|(k, &c)| c.saturating_sub(handles.get(k.as_str()).copied().unwrap_or(0)))
+            .sum()
+    }
+
+    /// Wait until no path guard holds `rel` or a path under it. A guard is released at the path
+    /// it took, so a rename that ran under it would leave the guard on a path the file left: a
+    /// save would then read the moved file while the RPC still writes it.
+    fn wait_for_path_guards(coord: &PathIoCoord, rel: &str) {
+        let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        while Self::path_guards_at_or_under(&st, rel) > 0 {
+            st = coord.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn after_writer_release(&self, release: WriterRelease) {
@@ -868,38 +896,6 @@ impl WorkspaceStagingDaemon {
             }
         }
         held
-    }
-
-    /// The path that the renames in `log` moved `rel` to, or `rel` when no rename moved it.
-    fn rename_forward(log: &[(String, String)], rel: &str) -> String {
-        let mut p = rel.to_string();
-        for (from, to) in log {
-            if p == *from {
-                p = to.clone();
-            } else if let Some(rest) = p.strip_prefix(&format!("{from}/")) {
-                p = format!("{to}/{rest}");
-            }
-        }
-        p
-    }
-
-    /// Each open path that a rename moved away while a writer still held it there, with the
-    /// path the rename moved it to. A rename moves only handle counts, so a path guard (an
-    /// NFSv3 WRITE) stays on the old path. An open path that is still on disk is the file that
-    /// is open there now, so it moves nowhere.
-    fn moved_open_paths(
-        log: &[(String, String)],
-        open_paths: &[String],
-        on_disk: impl Fn(&str) -> bool,
-    ) -> Vec<(String, String)> {
-        open_paths
-            .iter()
-            .filter(|x| !on_disk(x))
-            .filter_map(|x| {
-                let to = Self::rename_forward(log, x);
-                (to != *x).then(|| (x.clone(), to))
-            })
-            .collect()
     }
 
     /// The rename log, the open paths, the last rename sequence, and whether the log dropped a
@@ -1189,81 +1185,92 @@ impl WorkspaceStagingDaemon {
         if from_clean.is_empty() || to_clean.is_empty() {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
+        // The guards this rename takes on its own source: `to` under `from` holds one more.
+        let own_guards = 1 + usize::from(to_clean.starts_with(&format!("{from_clean}/")));
 
-        // Hold exclusive `namespace_lock` across subtree symlink validation AND `renameat`
-        // so no concurrent `symlink` or `rename` can race into the moved subtree!
-        let _ns_write = self
-            .namespace_lock
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            // Wait for each RPC that writes the source, with no lock held, so it never waits on
+            // this rename. A guard that comes in after the wait makes the rename start again.
+            Self::wait_for_path_guards(&self.path_io, from_clean);
 
-        let (from_parent_fd, from_leaf) =
-            confined_open_parent_and_leaf(&self.work_dir, Path::new(from_clean))?;
-        let (to_parent_fd, to_leaf) =
-            confined_open_parent_and_leaf(&self.work_dir, Path::new(to_clean))?;
+            // Hold exclusive `namespace_lock` across subtree symlink validation AND `renameat`
+            // so no concurrent `symlink` or `rename` can race into the moved subtree!
+            let _ns_write = self
+                .namespace_lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
 
-        validate_renamed_entry_symlinks_at(&from_parent_fd, &from_leaf, to_clean)
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+            let (from_parent_fd, from_leaf) =
+                confined_open_parent_and_leaf(&self.work_dir, Path::new(from_clean))?;
+            let (to_parent_fd, to_leaf) =
+                confined_open_parent_and_leaf(&self.work_dir, Path::new(to_clean))?;
 
-        let (_g1, _g2) = if from_clean <= to_clean {
-            let g1 = self.acquire_write_guard(from_clean);
-            let g2 = if from_clean != to_clean {
-                Some(self.acquire_write_guard(to_clean))
+            validate_renamed_entry_symlinks_at(&from_parent_fd, &from_leaf, to_clean)
+                .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+
+            let (_g1, _g2) = if from_clean <= to_clean {
+                let g1 = self.acquire_write_guard(from_clean);
+                let g2 = if from_clean != to_clean {
+                    Some(self.acquire_write_guard(to_clean))
+                } else {
+                    None
+                };
+                (g1, g2)
             } else {
-                None
+                let g1 = self.acquire_write_guard(to_clean);
+                let g2 = Some(self.acquire_write_guard(from_clean));
+                (g1, g2)
             };
-            (g1, g2)
-        } else {
-            let g1 = self.acquire_write_guard(to_clean);
-            let g2 = Some(self.acquire_write_guard(from_clean));
-            (g1, g2)
-        };
-        let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
-        self.unhydrated_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The writer counts move in the same critical section as the rename: a save asks
-        // `has_open_write` under this lock, so it never sees a new path without its writers.
-        let mut io = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        let rc = unsafe {
-            libc::renameat(
-                from_parent_fd.as_raw_fd(),
-                from_leaf.as_ptr(),
-                to_parent_fd.as_raw_fd(),
-                to_leaf.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if from_clean != to_clean {
-            Self::move_open_writers_locked(&mut io, from_clean, to_clean);
-        }
-        drop(io);
-        if from_clean != to_clean {
-            let to_prefix = format!("{to_clean}/");
-            guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
-            let from_prefix = format!("{from_clean}/");
-            let moving: Vec<String> = guard
-                .keys()
-                .filter(|k| *k == from_clean || k.starts_with(&from_prefix))
-                .cloned()
-                .collect();
-            for key in moving {
-                if let Some(entry) = guard.remove(&key) {
-                    let new_key = if key == from_clean {
-                        to_clean.to_string()
-                    } else {
-                        format!("{to_clean}/{}", &key[from_prefix.len()..])
-                    };
-                    guard.insert(new_key, entry);
+            let mut guard = self.unhydrated.lock().unwrap_or_else(|e| e.into_inner());
+            self.unhydrated_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The writer counts move in the same critical section as the rename: a save asks
+            // `has_open_write` under this lock, so it never sees a new path without its writers.
+            let mut io = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+            if Self::path_guards_at_or_under(&io, from_clean) > own_guards {
+                continue;
+            }
+            let rc = unsafe {
+                libc::renameat(
+                    from_parent_fd.as_raw_fd(),
+                    from_leaf.as_ptr(),
+                    to_parent_fd.as_raw_fd(),
+                    to_leaf.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if from_clean != to_clean {
+                Self::move_open_writers_locked(&mut io, from_clean, to_clean);
+            }
+            drop(io);
+            if from_clean != to_clean {
+                let to_prefix = format!("{to_clean}/");
+                guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
+                let from_prefix = format!("{from_clean}/");
+                let moving: Vec<String> = guard
+                    .keys()
+                    .filter(|k| *k == from_clean || k.starts_with(&from_prefix))
+                    .cloned()
+                    .collect();
+                for key in moving {
+                    if let Some(entry) = guard.remove(&key) {
+                        let new_key = if key == from_clean {
+                            to_clean.to_string()
+                        } else {
+                            format!("{to_clean}/{}", &key[from_prefix.len()..])
+                        };
+                        guard.insert(new_key, entry);
+                    }
                 }
             }
+            self.unhydrated_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
+            self.note_local_activity();
+            return Ok(());
         }
-        self.unhydrated_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        drop(guard);
-        self.note_local_activity();
-        Ok(())
     }
 
     pub fn rename_unhydrated_prefix(&self, from_rel: &str, to_rel: &str) {
@@ -2526,29 +2533,14 @@ impl WorkspaceStagingDaemon {
         // so its old path stays too, and the whole rename commits after the close.
         let (rename_log, open_paths, rename_seq, renames_overflowed) = self.rename_log_snapshot();
         let hold_all_tracked = renames_overflowed && !open_paths.is_empty();
-        // A writer that stays on a path a rename moved away still writes the file at the new
-        // path: the save neither reads the new path nor deletes the old path until it ends.
-        let moved_open = Self::moved_open_paths(&rename_log, &open_paths, |p| {
-            lstat_confined(&self.work_dir, p).is_ok()
-        });
-        let mut hold_open_paths = open_paths.clone();
-        hold_open_paths.extend(moved_open.iter().map(|(_, to)| to.clone()));
         let held_paths = Self::held_rename_paths(
             &rename_log,
-            &hold_open_paths,
+            &open_paths,
             |p| base.contains_key(p),
             |p| disk_files.contains(p),
         );
-        let at_or_under = |rel: &str, p: &str| {
-            rel == p || rel.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
-        };
-        let held = |rel: &str| {
-            held_paths.contains(rel)
-                || (hold_all_tracked && base.contains_key(rel))
-                || moved_open
-                    .iter()
-                    .any(|(from, to)| at_or_under(rel, from) || at_or_under(rel, to))
-        };
+        let held =
+            |rel: &str| held_paths.contains(rel) || (hold_all_tracked && base.contains_key(rel));
         let mut skipped_raced_file = false;
         for (rel, b) in base.iter() {
             if held(rel) {
@@ -5354,39 +5346,61 @@ mod tests {
     }
 
     #[test]
-    fn bfs_17_a_path_guard_that_a_rename_left_behind_follows_the_file() {
-        let moved = |log: &[(&str, &str)], open: &[&str], disk: &[&str]| {
-            let log: Vec<(String, String)> = log
-                .iter()
-                .map(|(f, t)| (f.to_string(), t.to_string()))
-                .collect();
-            let open: Vec<String> = open.iter().map(|p| p.to_string()).collect();
-            WorkspaceStagingDaemon::moved_open_paths(&log, &open, |p| disk.contains(&p))
+    fn bfs_17_a_rename_waits_for_each_path_guard_on_its_source() {
+        let mut st = PathIoState::default();
+        // G22, G23: an NFSv3 WRITE holds a path guard on dir/a.txt; a FUSE3 handle holds
+        // dir/b.txt and two more on dir/c.txt, one of them with a path guard as well.
+        st.open_writers.insert("dir/a.txt".to_string(), 1);
+        st.open_writers.insert("dir/b.txt".to_string(), 1);
+        st.writer_handles.insert(1, "dir/b.txt".to_string());
+        st.open_writers.insert("dir/c.txt".to_string(), 3);
+        st.writer_handles.insert(2, "dir/c.txt".to_string());
+        st.writer_handles.insert(3, "dir/c.txt".to_string());
+        st.open_writers.insert("dir2/x.txt".to_string(), 1);
+        assert_eq!(
+            WorkspaceStagingDaemon::path_guards_at_or_under(&st, "dir"),
+            2
+        );
+        assert_eq!(
+            WorkspaceStagingDaemon::path_guards_at_or_under(&st, "dir/a.txt"),
+            1
+        );
+        assert_eq!(
+            WorkspaceStagingDaemon::path_guards_at_or_under(&st, "dir/b.txt"),
+            0
+        );
+        assert_eq!(
+            WorkspaceStagingDaemon::path_guards_at_or_under(&st, "di"),
+            0
+        );
+
+        // The rename waits until the WRITE releases its guard, and goes on at once after it.
+        let coord = std::sync::Arc::new(PathIoCoord::default());
+        coord
+            .state
+            .lock()
+            .unwrap()
+            .open_writers
+            .insert("a".to_string(), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let coord = coord.clone();
+            std::thread::spawn(move || {
+                WorkspaceStagingDaemon::wait_for_path_guards(&coord, "a");
+                tx.send(()).unwrap();
+            })
         };
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-        // G22: an NFSv3 WRITE holds dir/a.txt while dir moves to dir2.
-        assert_eq!(
-            moved(&[("dir", "dir2")], &["dir/a.txt"], &["dir2/a.txt"]),
-            vec![pair("dir/a.txt", "dir2/a.txt")]
-        );
-        // G22: the same WRITE on a file that moves a to b.
-        assert_eq!(moved(&[("a", "b")], &["a"], &["b"]), vec![pair("a", "b")]);
-        // Two renames in turn: the file is at the last name.
-        assert_eq!(
-            moved(&[("a", "b"), ("d", "e"), ("b", "e/c")], &["a"], &["e/c"]),
-            vec![pair("a", "e/c")]
-        );
-        // A rotated log: a new file is open at the old name, so nothing moves.
         assert!(
-            moved(
-                &[("log.txt", "log.txt.1")],
-                &["log.txt"],
-                &["log.txt", "log.txt.1"]
-            )
-            .is_empty()
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err()
         );
-        // An open path that no rename moved stays.
-        assert!(moved(&[("x", "y")], &["run.log"], &["y"]).is_empty());
+        {
+            let mut st = coord.state.lock().unwrap();
+            WorkspaceStagingDaemon::release_writer_locked(&mut st, "a");
+        }
+        coord.cvar.notify_all();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]
