@@ -230,4 +230,40 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
     expect(fail.passed).toBe(false);
     expect(fail.failures[0]).toContain("W7 regressed +5.1% > +5.0%");
   });
+
+  it("BFS-9 AC13.12: a candidate that adds round trips gets no larger allowance", () => {
+    const base = samples(CORE, () => 5).map((s) => ({ ...s, sqlRoundTrips: 2 }));
+    // The baseline makes 2 round trips (0.08 ms); 5% of 5 ms is 0.25 ms. A candidate at
+    // 5.8 ms with 20 round trips must fail, not borrow 20 x 0.04 = 0.8 ms.
+    const cand = base.map((s) => (s.id === "W2" ? { ...s, p50Ms: 5.8, sqlRoundTrips: 20 } : s));
+    const gate = evaluateRegressionGate(base, cand, CORE_OPTS);
+    expect(gate.passed).toBe(false);
+    expect(gate.failures).toEqual([
+      "W2 regressed +16.0% > +5.0% and +0.800 ms > 0.080 ms (2 round trips x 0.04 ms) (5.80 ms vs 5.00 ms)",
+    ]);
+  });
+
+  it("BFS-9 AC13.13: a baseline round-trip count of NaN, Infinity, -1, 1.5 or text fails", () => {
+    const full = samples(CORE, () => 5).map((s) => ({ ...s, sqlRoundTrips: 2 }));
+    const cand = full.map((s) => (s.id === "W3" ? { ...s, p50Ms: 50 } : s));
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, "unknown"]) {
+      const base = full.map((s) =>
+        s.id === "W3" ? { ...s, sqlRoundTrips: bad as unknown as number } : s,
+      );
+      const gate = evaluateRegressionGate(base, cand, CORE_OPTS);
+      expect(gate.passed).toBe(false);
+      expect(gate.failures).toEqual([
+        `baseline: invalid sqlRoundTrips W3=${String(bad)} (need an integer >= 0)`,
+      ]);
+    }
+    // The search gate has no round-trip allowance, so a bad count cannot open it.
+    const sBase = samples(SEARCH, () => 40).map((s) => ({
+      ...s,
+      sqlRoundTrips: Number.NaN,
+    }));
+    const sCand = sBase.map((s) => (s.id === "S1" ? { ...s, p50Ms: 400 } : s));
+    const search = evaluateRegressionGate(sBase, sCand, SEARCH_OPTS);
+    expect(search.passed).toBe(false);
+    expect(search.failures[0]).toContain("S1 regressed +900.0% > +10.0%");
+  });
 });

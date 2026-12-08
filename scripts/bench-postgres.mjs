@@ -732,7 +732,7 @@ export function aggregateRuns(runs, opts = {}) {
  *
  * `perRoundTripMs` (decision D42) adds a fixed allowance per SQL round trip: a workload
  * passes when it regresses at most max(maxRegressionPct of its base median,
- * perRoundTripMs x its SQL round trips). The RLS guard costs a fixed 30-40 us on each RPC,
+ * perRoundTripMs x its baseline SQL round trips). The RLS guard costs a fixed 30-40 us on each RPC,
  * so a short read of many round trips can never fit a flat percentage. Workloads in
  * `flatIds` keep the flat percentage only.
  */
@@ -754,6 +754,20 @@ export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
   }
   failures.push(...validateResultSet(baselineAgg, expectedIds, "baseline"));
   failures.push(...validateResultSet(candidateAgg, expectedIds, "candidate"));
+  // The allowance counts the baseline's round trips only: a candidate that adds round trips
+  // must not buy itself a larger budget. A count that is present but not a non-negative
+  // integer fails the gate; a missing count gives no allowance (fail closed).
+  const allowanceIds = perRoundTripMs > 0 ? expectedIds.filter((id) => !flatIds.includes(id)) : [];
+  if (failures.length === 0) {
+    for (const id of allowanceIds) {
+      const count = baselineAgg.find((x) => x.id === id).sqlRoundTrips;
+      if (count !== undefined && count !== null && !(Number.isInteger(count) && count >= 0)) {
+        failures.push(
+          `baseline: invalid sqlRoundTrips ${id}=${String(count)} (need an integer >= 0)`,
+        );
+      }
+    }
+  }
   if (failures.length > 0) {
     return { passed: false, failures, rows: [] };
   }
@@ -762,9 +776,7 @@ export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
     const cand = candidateAgg.find((x) => x.id === id);
     const deltaMs = cand.p50Ms - base.p50Ms;
     const deltaPct = (deltaMs / base.p50Ms) * 100;
-    const roundTrips = flatIds.includes(id)
-      ? 0
-      : Math.max(cand.sqlRoundTrips ?? 0, base.sqlRoundTrips ?? 0);
+    const roundTrips = allowanceIds.includes(id) ? (base.sqlRoundTrips ?? 0) : 0;
     const rttAllowanceMs = perRoundTripMs * roundTrips;
     // Compare at the reported 0.1% precision so +5.0% passes a 5% budget.
     const overPct = Math.round(deltaPct * 10) / 10 > maxPct;
