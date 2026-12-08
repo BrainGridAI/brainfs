@@ -931,7 +931,7 @@ async fn handle_get_blob(
     }
 
     // When read_roots is restricted, query only paths referencing this sha256 via indexed
-    // lookup (`idx_fs_files_sha256`) rather than scanning the entire workspace file table.
+    // lookup (`idx_fs_files_sha256_ws`) rather than scanning the entire workspace file table.
     if policy.is_read_restricted() {
         let paths = match svc
             .store
@@ -941,6 +941,23 @@ async fn handle_get_blob(
             Ok(p) => p,
             Err(err) => return brainfs_error_response(err),
         };
+        // No path of this workspace names the digest. When the workspace cannot read the blob
+        // at all (absent, or held or pinned only by another workspace), answer 404 as for an
+        // absent digest, so nothing is revealed (BFS-15 R9). A blob the workspace holds only
+        // staged or in history keeps the 403 below.
+        if paths.is_empty() {
+            match svc.store.inspect_blob(&claims.workspace_id, &sha256).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        &format!("blob '{sha256}' not found"),
+                    );
+                }
+                Err(err) => return brainfs_error_response(err),
+            }
+        }
         let allowed = paths
             .iter()
             .any(|p| policy.check_read(&to_abs_path(p)).is_ok());
@@ -1829,6 +1846,12 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
                 }
             }),
         ),
+        // Only the pin methods return BlobNotFound, and the gateway has no pin route (BFS-15
+        // R10). Should it ever surface here, it keeps the gateway's existing not_found body, so
+        // the gateway gains no new error shape.
+        BrainFsError::BlobNotFound { .. } => {
+            error_response(StatusCode::NOT_FOUND, "not_found", &err.to_string())
+        }
         BrainFsError::InvalidArgument(_) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_argument",
@@ -1839,5 +1862,24 @@ fn brainfs_error_response(err: BrainFsError) -> Response {
             "storage_error",
             &err.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod error_body_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blob_not_found_keeps_the_gateway_not_found_body() {
+        let res = brainfs_error_response(BrainFsError::BlobNotFound {
+            sha256s: vec!["a".repeat(64)],
+        });
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"]["code"], "not_found");
+        assert!(body["error"].get("sha256s").is_none());
     }
 }

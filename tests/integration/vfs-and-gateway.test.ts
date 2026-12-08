@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as tls from "node:tls";
 import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
 import { createBrainFsTools } from "brainfs/ai";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
@@ -57,6 +59,10 @@ function startTestPostgresContainer(): { containerId: string; url: string } {
       "-p",
       "127.0.0.1::5432",
       "pgvector/pgvector:pg17",
+      "-c",
+      "max_connections=500",
+      "-c",
+      "track_activity_query_size=8192",
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
@@ -115,7 +121,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
   afterAll(() => {
     if (managedContainerId) {
       try {
-        execFileSync("docker", ["rm", "-f", managedContainerId], {
+        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
           stdio: "ignore",
           env: DOCKER_ENV,
         });
@@ -2502,6 +2508,1116 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         } finally {
           await srv.close();
         }
+      });
+    });
+
+    describe("BFS-8 scoped search regressions", () => {
+      interface AdapterQueryRecord {
+        sql: string;
+        params: unknown[];
+        rows: Record<string, unknown>[];
+      }
+
+      function angleEmbedding(theta: number): number[] {
+        const v = new Array<number>(1536).fill(0);
+        v[0] = Math.cos(theta);
+        v[1] = Math.sin(theta);
+        return v;
+      }
+
+      const BFS8_QUERY_EMB = angleEmbedding(0);
+
+      const AC5_BASELINE_EXPECTED = [
+        {
+          path: "projects/b/inv-01.md",
+          chunkIndex: 0,
+          sha256: "27aa63c68751d818f8182c292c0b219a496cbb91b20ff104e3006605abb2703c",
+          content: "invoice invoice invoice invoice invoice record b-01\n",
+          score: 0.03278688524590164,
+          ftsRank: 1,
+          vectorRank: 1,
+        },
+        {
+          path: "projects/b/inv-02.md",
+          chunkIndex: 0,
+          sha256: "4b4be6babc8efb745ab46e27844b33ffb292e31ef3ee122c8199c1685487ce8d",
+          content: "invoice invoice invoice invoice invoice record b-02\n",
+          score: 0.03225806451612903,
+          ftsRank: 2,
+          vectorRank: 2,
+        },
+        {
+          path: "projects/b/inv-03.md",
+          chunkIndex: 0,
+          sha256: "521466fc2f12ec618cee80487007aefd76cf5cfdb7596fff4bb3d9e8491ea78b",
+          content: "invoice invoice invoice invoice invoice record b-03\n",
+          score: 0.031746031746031744,
+          ftsRank: 3,
+          vectorRank: 3,
+        },
+        {
+          path: "projects/b/inv-04.md",
+          chunkIndex: 0,
+          sha256: "51fa35c445815a5ad47c685430ef2fe57fe9af3ea4c16e9c12bf6e1f2b53112d",
+          content: "invoice invoice invoice invoice invoice record b-04\n",
+          score: 0.03125,
+          ftsRank: 4,
+          vectorRank: 4,
+        },
+        {
+          path: "projects/b/inv-05.md",
+          chunkIndex: 0,
+          sha256: "a989e0154e63ba31d2d006823fa7fa3eacd5e2ba69f2f567dc7c002610893c21",
+          content: "invoice invoice invoice invoice invoice record b-05\n",
+          score: 0.03076923076923077,
+          ftsRank: 5,
+          vectorRank: 5,
+        },
+        {
+          path: "projects/b/inv-06.md",
+          chunkIndex: 0,
+          sha256: "f4af14efd6f3517617cf69d598167bbe385a24edfaef1c8368c1701c8fde0d69",
+          content: "invoice invoice invoice invoice invoice record b-06\n",
+          score: 0.030303030303030304,
+          ftsRank: 6,
+          vectorRank: 6,
+        },
+        {
+          path: "projects/b/inv-07.md",
+          chunkIndex: 0,
+          sha256: "3ad66b55c5c2b3f51e77819610ffd3f67d96613fd29e67cb904b3c3530397355",
+          content: "invoice invoice invoice invoice invoice record b-07\n",
+          score: 0.029850746268656716,
+          ftsRank: 7,
+          vectorRank: 7,
+        },
+        {
+          path: "projects/b/inv-08.md",
+          chunkIndex: 0,
+          sha256: "0fa9440dc0a0e28c0e60f27a5544c1e80e1ba90ab86efb261ef4faf132f4d267",
+          content: "invoice invoice invoice invoice invoice record b-08\n",
+          score: 0.029411764705882353,
+          ftsRank: 8,
+          vectorRank: 8,
+        },
+        {
+          path: "projects/b/inv-09.md",
+          chunkIndex: 0,
+          sha256: "02336e61f330720cae873c8c45e89f3a3fd2de12a6bb3d1ad59b4abf5d3c642d",
+          content: "invoice invoice invoice invoice invoice record b-09\n",
+          score: 0.028985507246376812,
+          ftsRank: 9,
+          vectorRank: 9,
+        },
+        {
+          path: "projects/b/inv-10.md",
+          chunkIndex: 0,
+          sha256: "22d9e361d51b4fd4857354e05f9f723e33018b0e08bfad12cc35d96fca0cdef1",
+          content: "invoice invoice invoice invoice invoice record b-10\n",
+          score: 0.02857142857142857,
+          ftsRank: 10,
+          vectorRank: 10,
+        },
+      ];
+
+      function runPsql(sqlInput: string, extraArgs: string[] = []): string {
+        if (managedContainerId) {
+          return execFileSync(
+            "docker",
+            [
+              "exec",
+              "-i",
+              managedContainerId,
+              "psql",
+              "-v",
+              "ON_ERROR_STOP=1",
+              "-U",
+              "postgres",
+              "-d",
+              "brainfs_test",
+              ...extraArgs,
+            ],
+            {
+              input: sqlInput,
+              encoding: "utf8",
+              env: DOCKER_ENV,
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+        }
+        if (!databaseUrl) {
+          throw new Error("psql helper requires managedContainerId or TEST_DATABASE_URL");
+        }
+        return execFileSync("psql", [databaseUrl, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
+          input: sqlInput,
+          encoding: "utf8",
+          env: DOCKER_ENV,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      }
+
+      function formatSqlLiteral(p: unknown): string {
+        if (p === null || p === undefined) {
+          return "NULL";
+        }
+        if (Buffer.isBuffer(p) || p instanceof Uint8Array) {
+          return `decode('${Buffer.from(p).toString("base64")}', 'base64')`;
+        }
+        if (typeof p === "boolean") {
+          return p ? "TRUE" : "FALSE";
+        }
+        if (typeof p === "number") {
+          return Number.isFinite(p) ? String(p) : "NULL";
+        }
+        return `'${String(p).replace(/'/g, "''")}'`;
+      }
+
+      function bindAdapterSql(sql: string, params?: unknown[]): string {
+        return params && params.length > 0
+          ? sql.replace(/\$(\d+)/g, (_, n: string) => formatSqlLiteral(params[Number(n) - 1]))
+          : sql;
+      }
+
+      function createPsqlDbAdapter() {
+        const log: AdapterQueryRecord[] = [];
+        const query = async (
+          sql: string,
+          params?: unknown[],
+        ): Promise<{ rows: Record<string, unknown>[] }> => {
+          const boundSql = bindAdapterSql(sql, params);
+          const trimmed = boundSql.trim().replace(/;$/, "");
+          const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
+          if (!hasResultRows) {
+            runPsql(boundSql);
+            log.push({ sql, params: params ?? [], rows: [] });
+            return { rows: [] };
+          }
+          const wrapped = `WITH _q AS (${trimmed}) SELECT COALESCE(json_agg(row_to_json(_q)), '[]'::json)::text FROM _q;`;
+          const out = runPsql(wrapped, ["-tAq"]).trim();
+          const parsed = out
+            ? (JSON.parse(out.split("\n").pop() ?? "[]") as Record<string, unknown>[])
+            : [];
+          log.push({ sql, params: params ?? [], rows: parsed });
+          return { rows: parsed };
+        };
+        return { query, log };
+      }
+
+      async function indexInBatches(
+        fs: BrainFs,
+        entries: Array<{ path: string; embedding?: number[] }>,
+        batchSize = 8,
+      ) {
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const slice = entries.slice(offset, offset + batchSize);
+          await Promise.all(
+            slice.map((entry) =>
+              fs.indexFile(
+                entry.path,
+                entry.embedding ? { embedding: entry.embedding } : undefined,
+              ),
+            ),
+          );
+        }
+      }
+
+      let ac1FixturePromise: Promise<{
+        ws: string;
+        unscoped: BrainFs;
+        scopedPg: BrainFs;
+      }> | null = null;
+
+      function getAc1Fixture() {
+        if (!ac1FixturePromise) {
+          ac1FixturePromise = (async () => {
+            const ws = `kernos-${randomUUID()}`;
+            const unscoped = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+            });
+            const turn = unscoped.beginTurn({ sessionId: "seed", turnId: "seed-53" });
+            const items: { path: string; content: string }[] = [];
+            const indexEntries: { path: string; embedding: number[] }[] = [];
+            for (let i = 1; i <= 50; i++) {
+              const pad = String(i).padStart(2, "0");
+              const path = `/projects/b/inv-${pad}.md`;
+              items.push({
+                path,
+                content: `invoice invoice invoice invoice invoice record b-${pad}\n`,
+              });
+              indexEntries.push({ path, embedding: angleEmbedding(0.01 + i * 0.002) });
+            }
+            for (let j = 1; j <= 3; j++) {
+              const path = `/projects/a/q${j}.md`;
+              items.push({
+                path,
+                content: `invoice record a-0${j}\n`,
+              });
+              indexEntries.push({ path, embedding: angleEmbedding(0.5 + j * 0.02) });
+            }
+            await turn.writeFiles(items);
+            await turn.commit("seed 53 files");
+            await indexInBatches(unscoped, indexEntries);
+
+            const scopedPg = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+              readRoots: ["/projects/a"],
+            });
+            return { ws, unscoped, scopedPg };
+          })();
+        }
+        return ac1FixturePromise;
+      }
+
+      it("BFS-8 AC1.1: databaseUrl full-text search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("invoice", { limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.2: databaseUrl vector search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.3: databaseUrl hybrid search fills limit from readable files", async () => {
+        const { scopedPg } = await getAc1Fixture();
+        const hits = await scopedPg.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.4: dbAdapter full-text search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("invoice", { limit: 10 });
+        expect(adapter.log.length).toBe(1);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.5: dbAdapter vector search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adapter.log.length).toBe(1);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC1.6: dbAdapter hybrid search fills limit from readable files", async () => {
+        const { ws } = await getAc1Fixture();
+        const adapter = createPsqlDbAdapter();
+        const scoped = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const hits = await scoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adapter.log.length).toBe(2);
+        expect(hits).toHaveLength(3);
+        expect(hits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+      });
+
+      it("BFS-8 AC3: Hidden chunks do not push ranks down", async () => {
+        const wsKernos = `kernos-${randomUUID()}`;
+        const wsSolo = `kernos-solo-${randomUUID()}`;
+        const q3Content = "invoice record q3\n";
+        const q3Emb = angleEmbedding(0.55);
+
+        const writer = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const t = writer.beginTurn({ sessionId: "seed", turnId: "seed-ac3" });
+        const items: { path: string; content: string }[] = [];
+        const indexEntries: { path: string; embedding: number[] }[] = [];
+        for (let i = 1; i <= 50; i++) {
+          const pad = String(i).padStart(2, "0");
+          const path = `/projects/b/inv-${pad}.md`;
+          items.push({
+            path,
+            content: `invoice invoice invoice invoice invoice record b-${pad}\n`,
+          });
+          indexEntries.push({ path, embedding: angleEmbedding(0.01 + i * 0.002) });
+        }
+        items.push({ path: "/projects/a/q3.md", content: q3Content });
+        indexEntries.push({ path: "/projects/a/q3.md", embedding: q3Emb });
+        await t.writeFiles(items);
+        await t.commit("seed ac3");
+        await indexInBatches(writer, indexEntries);
+
+        const solo = await BrainFs.open({
+          workspaceId: wsSolo,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tSolo = solo.beginTurn({ sessionId: "seed", turnId: "seed-solo" });
+        await tSolo.writeFile("/projects/a/q3.md", q3Content);
+        await tSolo.commit("seed solo");
+        await solo.indexFile("/projects/a/q3.md", { embedding: q3Emb });
+        const soloHits = await solo.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(soloHits).toHaveLength(1);
+
+        const scoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const hits = await scoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(1);
+        expect(hits[0]?.path).toBe("projects/a/q3.md");
+        expect(hits[0]?.ftsRank).toBe(1);
+        expect(hits[0]?.vectorRank).toBe(1);
+        expect(hits[0]?.score).toBe(soloHits[0]?.score);
+      });
+
+      interface Ac4StoreModes {
+        fts: string[];
+        vec: string[];
+        hybrid: string[];
+      }
+
+      let ac4FixturePromise: Promise<{
+        ws: string;
+        sampleScopedFtsSql: string;
+        sampleScopedVecSql: string;
+        sampleVecLit: string;
+        directStores: {
+          pg: Record<string, Ac4StoreModes>;
+          mem: Record<string, Ac4StoreModes>;
+        };
+      }> | null = null;
+
+      function getAc4Fixture() {
+        if (!ac4FixturePromise) {
+          ac4FixturePromise = (async () => {
+            const ws = `kernos-${randomUUID()}`;
+            const wsBoundary = `kernos-bnd-${randomUUID()}`;
+            const ac4Paths = [
+              "/projects/a/x.md",
+              "/projects/ab/y.md",
+              "/p%_a/z.md",
+              "/pxxa/w.md",
+              "/org/n.md",
+            ];
+            const boundaryPaths = [
+              "/projects/a/x.md",
+              "/projects/a.md",
+              "/projects/a-b/y.md",
+              "/projects/a0/z.md",
+              "/projects/ab/y.md",
+              "/projects/ä/u.md",
+            ];
+
+            const pgFs = await BrainFs.open({
+              workspaceId: ws,
+              databaseUrl,
+              withSearch: true,
+            });
+            const pgTurn = pgFs.beginTurn({ sessionId: "seed", turnId: "seed-ac4-pg" });
+            await pgTurn.writeFiles(ac4Paths.map((path) => ({ path, content: "invoice\n" })));
+            await pgTurn.commit("seed ac4 pg");
+            for (const p of ac4Paths) {
+              await pgFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
+            }
+
+            const bndFs = await BrainFs.open({
+              workspaceId: wsBoundary,
+              databaseUrl,
+              withSearch: true,
+            });
+            const bndTurn = bndFs.beginTurn({ sessionId: "seed", turnId: "seed-ac4-bnd" });
+            await bndTurn.writeFiles(boundaryPaths.map((path) => ({ path, content: "invoice\n" })));
+            await bndTurn.commit("seed ac4 boundary");
+            for (const p of boundaryPaths) {
+              await bndFs.indexFile(p, { embedding: BFS8_QUERY_EMB });
+            }
+
+            const bndAdapter = createPsqlDbAdapter();
+            const bndAdapterFs = await BrainFs.open({
+              workspaceId: wsBoundary,
+              dbAdapter: { query: bndAdapter.query },
+              withSearch: true,
+              readRoots: ["/projects/a"],
+            });
+            expect(
+              (await bndAdapterFs.search("invoice", { limit: 50 })).map((h) => h.path),
+            ).toEqual(["projects/a/x.md"]);
+            expect(
+              (await bndAdapterFs.search("", { embedding: BFS8_QUERY_EMB, limit: 50 })).map(
+                (h) => h.path,
+              ),
+            ).toEqual(["projects/a/x.md"]);
+            bndAdapter.log.length = 0;
+            expect(
+              (
+                await bndAdapterFs.search("invoice", {
+                  embedding: BFS8_QUERY_EMB,
+                  limit: 50,
+                })
+              ).map((h) => h.path),
+            ).toEqual(["projects/a/x.md"]);
+            expect(bndAdapter.log).toHaveLength(2);
+            expect(bndAdapter.log[0]?.rows.map((r) => String(r.path))).toEqual(["projects/a/x.md"]);
+            expect(bndAdapter.log[1]?.rows.map((r) => String(r.path))).toEqual(["projects/a/x.md"]);
+            const sampleScopedFtsSql = bndAdapter.log[0]?.sql ?? "";
+            const sampleScopedVecSql = bndAdapter.log[1]?.sql ?? "";
+            const sampleVecLit = String(bndAdapter.log[1]?.params[1] ?? "");
+
+            const outFile = join(process.cwd(), ".context", `ac4-direct-${ws}.json`);
+            const cargoEnv = {
+              ...process.env,
+              PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+              BRAINFS_AC4_TEST_DB_URL: databaseUrl,
+              BRAINFS_AC4_WS: ws,
+              BRAINFS_AC4_BOUNDARY_WS: wsBoundary,
+              BRAINFS_AC4_OUT_FILE: outFile,
+            };
+            try {
+              const cargoOut = execFileSync(
+                "cargo",
+                [
+                  "test",
+                  "--package",
+                  "brainfs-core",
+                  "--lib",
+                  "tests::bfs_8_ac4_postgres_store_direct",
+                  "--locked",
+                  "--",
+                  "--exact",
+                  "--ignored",
+                ],
+                { encoding: "utf8", env: cargoEnv, timeout: 180_000 },
+              );
+              expect(cargoOut).toContain("1 passed; 0 failed");
+              const directStores = JSON.parse(readFileSync(outFile, "utf8")) as {
+                pg: Record<string, Ac4StoreModes>;
+                mem: Record<string, Ac4StoreModes>;
+              };
+              return { ws, sampleScopedFtsSql, sampleScopedVecSql, sampleVecLit, directStores };
+            } finally {
+              rmSync(outFile, { force: true });
+            }
+          })();
+        }
+        return ac4FixturePromise;
+      }
+
+      async function assertAc4StoreRow(caseKey: string, roots: string[], expectedPaths: string[]) {
+        const { ws, sampleScopedFtsSql, sampleScopedVecSql, sampleVecLit, directStores } =
+          await getAc4Fixture();
+        const expectedSorted = [...expectedPaths].sort();
+        expect(directStores.pg[caseKey]).toEqual({
+          fts: expectedSorted,
+          vec: expectedSorted,
+          hybrid: expectedSorted,
+        });
+        expect(directStores.mem[caseKey]).toEqual({
+          fts: expectedSorted,
+          vec: expectedSorted,
+          hybrid: expectedSorted,
+        });
+
+        const adapter = createPsqlDbAdapter();
+        const adapterFs = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: roots,
+        });
+        adapter.log.length = 0;
+
+        if (roots.length === 0) {
+          const adpHits = await adapterFs.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 50,
+          });
+          expect(adpHits).toEqual([]);
+          expect(adapter.log).toHaveLength(0);
+
+          const directEmptyFts = await adapter.query(sampleScopedFtsSql, [
+            ws,
+            "invoice",
+            "200",
+            "[]",
+          ]);
+          const directEmptyVec = await adapter.query(sampleScopedVecSql, [
+            ws,
+            sampleVecLit,
+            "200",
+            "[]",
+          ]);
+          expect(directEmptyFts.rows).toEqual([]);
+          expect(directEmptyVec.rows).toEqual([]);
+          return;
+        }
+
+        const adpFtsHits = await adapterFs.search("invoice", { limit: 50 });
+        expect(adpFtsHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        const adpVecHits = await adapterFs.search("", { embedding: BFS8_QUERY_EMB, limit: 50 });
+        expect(adpVecHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+
+        adapter.log.length = 0;
+        const adpHits = await adapterFs.search("invoice", {
+          embedding: BFS8_QUERY_EMB,
+          limit: 50,
+        });
+        expect(adpHits.map((h) => h.path).sort()).toEqual(expectedSorted);
+        expect(adapter.log).toHaveLength(2);
+        expect(adapter.log[0]?.rows.map((r) => String(r.path)).sort()).toEqual(expectedSorted);
+        expect(adapter.log[1]?.rows.map((r) => String(r.path)).sort()).toEqual(expectedSorted);
+      }
+
+      it('BFS-8 AC4.1: directory scope ["/projects/a"] matches only projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow("ac4_1", ["/projects/a"], ["projects/a/x.md"]);
+      }, 180_000);
+
+      it('BFS-8 AC4.2: file scope ["/projects/a/x.md"] matches only projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow("ac4_2", ["/projects/a/x.md"], ["projects/a/x.md"]);
+      });
+
+      it('BFS-8 AC4.3: root scope ["/"] matches all 5 paths across all three stores', async () => {
+        await assertAc4StoreRow(
+          "ac4_3",
+          ["/"],
+          ["org/n.md", "p%_a/z.md", "projects/a/x.md", "projects/ab/y.md", "pxxa/w.md"],
+        );
+      });
+
+      it("BFS-8 AC4.4: empty scope [] matches no paths across all three stores", async () => {
+        await assertAc4StoreRow("ac4_4", [], []);
+      });
+
+      it('BFS-8 AC4.5: multi-root scope ["/projects/a", "/org"] matches org/n.md and projects/a/x.md across all three stores', async () => {
+        await assertAc4StoreRow("ac4_5", ["/projects/a", "/org"], ["org/n.md", "projects/a/x.md"]);
+      });
+
+      it('BFS-8 AC4.6: wildcard characters in ["/p%_a"] match literally across all three stores', async () => {
+        await assertAc4StoreRow("ac4_6", ["/p%_a"], ["p%_a/z.md"]);
+      });
+
+      it("BFS-8 AC4.7: 200-root scope matches org/n.md across all three stores", async () => {
+        const roots = [...Array.from({ length: 199 }, (_, i) => `/none-${i + 1}`), "/org"];
+        await assertAc4StoreRow("ac4_7", roots, ["org/n.md"]);
+      });
+
+      it("BFS-8 AC5: An unscoped handle gets the same results as before", async () => {
+        const { unscoped } = await getAc1Fixture();
+        const hits = await unscoped.search("invoice", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(hits).toHaveLength(10);
+        expect(hits.every((h) => h.path.startsWith("projects/b/"))).toBe(true);
+        expect(hits).toEqual(AC5_BASELINE_EXPECTED);
+      });
+
+      async function seedAc6Workspaces() {
+        const wsRival = `rival-${randomUUID()}`;
+        const wsKernos = `kernos-${randomUUID()}`;
+
+        const rival = await BrainFs.open({
+          workspaceId: wsRival,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tRival = rival.beginTurn({ sessionId: "seed", turnId: "seed-rival" });
+        await tRival.writeFile("/projects/a/secret.md", `${"invoice ".repeat(9)}rival secret\n`);
+        await tRival.commit("seed rival");
+        await rival.indexFile("/projects/a/secret.md");
+
+        const kernos = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const tKernos = kernos.beginTurn({ sessionId: "seed", turnId: "seed-kernos" });
+        await tKernos.writeFile("/projects/a/q3.md", "invoice kernos q3\n");
+        await tKernos.commit("seed kernos");
+        await kernos.indexFile("/projects/a/q3.md");
+
+        return { wsKernos };
+      }
+
+      it("BFS-8 AC6.1: Another tenant's chunks never reach a scoped search", async () => {
+        const { wsKernos } = await seedAc6Workspaces();
+        const scoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        const hits = await scoped.search("invoice", { limit: 10 });
+        expect(hits.map((h) => h.path)).toEqual(["projects/a/q3.md"]);
+      });
+
+      it("BFS-8 AC6.2: Another tenant's chunks never reach an unscoped search", async () => {
+        const { wsKernos } = await seedAc6Workspaces();
+        const unscoped = await BrainFs.open({
+          workspaceId: wsKernos,
+          databaseUrl,
+          withSearch: true,
+        });
+        const hits = await unscoped.search("invoice", { limit: 10 });
+        expect(hits.map((h) => h.path)).toEqual(["projects/a/q3.md"]);
+      });
+
+      it("BFS-8 AC8: Vector search under a scope is exact when the database uses its vector index", async () => {
+        const ws = `kernos-${randomUUID()}`;
+        const writer = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+        });
+
+        const totalB = 5_000;
+        const turn = writer.beginTurn({ sessionId: "seed", turnId: "seed-ac8" });
+        const items: { path: string; content: string }[] = [];
+        const indexEntries: { path: string; embedding: number[] }[] = [];
+        for (let i = 1; i <= totalB; i++) {
+          const pad = String(i).padStart(4, "0");
+          const path = `/projects/b/vec-${pad}.md`;
+          items.push({ path, content: `invoice b-${pad}\n` });
+          indexEntries.push({ path, embedding: angleEmbedding(0.005 + i * 0.00004) });
+        }
+        for (let j = 1; j <= 3; j++) {
+          const path = `/projects/a/q${j}.md`;
+          items.push({ path, content: `invoice a-${j}\n` });
+          indexEntries.push({ path, embedding: angleEmbedding(0.5 + j * 0.02) });
+        }
+        await turn.writeFiles(items);
+        await turn.commit("seed 5003 files for AC8");
+        await indexInBatches(writer, indexEntries, 8);
+
+        runPsql("ANALYZE fs_files, fs_chunks;");
+
+        const startPgParseWireTap = async (targetDatabaseUrl: string) => {
+          const parsedTarget = new URL(targetDatabaseUrl);
+          const targetHost = parsedTarget.hostname || "127.0.0.1";
+          const targetPort = Number(parsedTarget.port || "5432");
+          const sslMode = parsedTarget.searchParams.get("sslmode") ?? "";
+          const needsUpstreamTls = ["require", "verify-ca", "verify-full"].includes(sslMode);
+          const parsedQueries: string[] = [];
+          const openSockets = new Set<net.Socket>();
+
+          const tapServer = net.createServer({ noDelay: true }, (clientSock) => {
+            clientSock.setNoDelay(true);
+            openSockets.add(clientSock);
+            let activeUpstream: net.Socket | null = null;
+            let pendingClientChunks: Buffer[] | null = [];
+            let startupDone = false;
+            let frameBuf: Buffer = Buffer.alloc(0);
+
+            const cleanup = () => {
+              openSockets.delete(clientSock);
+              clientSock.destroy();
+              if (activeUpstream) {
+                openSockets.delete(activeUpstream);
+                activeUpstream.destroy();
+              }
+            };
+
+            const attachUpstream = (sock: net.Socket) => {
+              activeUpstream = sock;
+              openSockets.add(sock);
+              sock.on("data", (chunk: Buffer) => {
+                clientSock.write(chunk);
+              });
+              sock.on("error", cleanup);
+              sock.on("close", cleanup);
+              if (pendingClientChunks) {
+                for (const queued of pendingClientChunks) {
+                  sock.write(queued);
+                }
+                pendingClientChunks = null;
+              }
+            };
+
+            const rawUpstream = net.connect({ host: targetHost, port: targetPort, noDelay: true });
+            rawUpstream.setNoDelay(true);
+            rawUpstream.on("error", cleanup);
+            if (!needsUpstreamTls) {
+              rawUpstream.once("connect", () => attachUpstream(rawUpstream));
+            } else {
+              openSockets.add(rawUpstream);
+              rawUpstream.once("connect", () => {
+                rawUpstream.write(Buffer.from([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]));
+                rawUpstream.once("data", (sslResp: Buffer) => {
+                  if (sslResp[0] !== 0x53) {
+                    cleanup();
+                    return;
+                  }
+                  const tlsUpstream = tls.connect(
+                    {
+                      socket: rawUpstream,
+                      servername: targetHost,
+                      rejectUnauthorized: sslMode !== "require",
+                    },
+                    () => attachUpstream(tlsUpstream),
+                  );
+                  tlsUpstream.on("error", cleanup);
+                });
+              });
+            }
+
+            clientSock.on("data", (chunk: Buffer) => {
+              if (pendingClientChunks) {
+                pendingClientChunks.push(chunk);
+              } else {
+                activeUpstream?.write(chunk);
+              }
+
+              frameBuf = frameBuf.length === 0 ? chunk : Buffer.concat([frameBuf, chunk]);
+              while (frameBuf.length >= 5) {
+                if (!startupDone) {
+                  if (frameBuf.length < 8) break;
+                  const startupLen = frameBuf.readInt32BE(0);
+                  const protoCode = frameBuf.readInt32BE(4);
+                  if (startupLen < 8 || frameBuf.length < startupLen) break;
+                  frameBuf = frameBuf.subarray(startupLen);
+                  if (protoCode === 196608) {
+                    startupDone = true;
+                  }
+                  continue;
+                }
+                const tag = frameBuf[0];
+                const msgLen = frameBuf.readInt32BE(1);
+                if (msgLen < 4) {
+                  frameBuf = Buffer.alloc(0);
+                  break;
+                }
+                if (frameBuf.length < 1 + msgLen) break;
+                const payload = frameBuf.subarray(5, 1 + msgLen);
+                if (tag === 0x50) {
+                  const stmtEnd = payload.indexOf(0);
+                  const sqlEnd = stmtEnd >= 0 ? payload.indexOf(0, stmtEnd + 1) : -1;
+                  if (sqlEnd > stmtEnd) {
+                    parsedQueries.push(payload.subarray(stmtEnd + 1, sqlEnd).toString("utf8"));
+                  }
+                } else if (tag === 0x51) {
+                  const sqlEnd = payload.indexOf(0);
+                  if (sqlEnd > 0) {
+                    parsedQueries.push(payload.subarray(0, sqlEnd).toString("utf8"));
+                  }
+                }
+                frameBuf = frameBuf.subarray(1 + msgLen);
+              }
+            });
+            clientSock.on("error", cleanup);
+            clientSock.on("close", cleanup);
+          });
+
+          await new Promise<void>((resolvePromise, rejectPromise) => {
+            tapServer.once("error", rejectPromise);
+            tapServer.listen(0, "127.0.0.1", () => resolvePromise());
+          });
+          const tapPort = (tapServer.address() as AddressInfo).port;
+          const localUrl = new URL(targetDatabaseUrl);
+          localUrl.hostname = "127.0.0.1";
+          localUrl.port = String(tapPort);
+          localUrl.searchParams.delete("sslmode");
+
+          return {
+            localDatabaseUrl: localUrl.toString(),
+            findSql(needle: string): string {
+              return (
+                [...parsedQueries]
+                  .reverse()
+                  .find((sql) => sql.includes(needle))
+                  ?.replace(/[\r\n]+/g, " ")
+                  .trim() ?? ""
+              );
+            },
+            async close(): Promise<void> {
+              for (const s of openSockets) s.destroy();
+              await new Promise<void>((resolvePromise) => tapServer.close(() => resolvePromise()));
+            },
+          };
+        };
+
+        const assertScopedSqlBypassesHnswAndFalsifiesMutant = (
+          boundSql: string,
+          rowFilterSql = "",
+        ) => {
+          const defaultExplain = runPsql(`EXPLAIN (FORMAT TEXT) ${boundSql};`, ["-tAq"]);
+          expect(defaultExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+          // Force index-ordered vector plans to model large production tables where HNSW beats Sort.
+          const forcedExplain = runPsql(
+            `BEGIN;
+               SET LOCAL enable_sort = off;
+               EXPLAIN (FORMAT TEXT) ${boundSql};
+               COMMIT;`,
+            ["-tAq"],
+          );
+          expect(forcedExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+          const prodRows = Number(
+            runPsql(
+              `BEGIN;
+                 SET LOCAL enable_sort = off;
+                 SELECT count(*)::int FROM (${boundSql}) _prod ${rowFilterSql};
+                 COMMIT;`,
+              ["-tAq"],
+            )
+              .trim()
+              .split("\n")
+              .filter((line) => /^\d+$/.test(line.trim()))
+              .pop() ?? "-1",
+          );
+          expect(prodRows).toBe(3);
+
+          const mutantSql = boundSql.replace(/\)\s*\+\s*0\s+ASC/g, ") ASC");
+          expect(mutantSql).not.toBe(boundSql);
+          const mutantExplain = runPsql(
+            `BEGIN;
+               SET LOCAL enable_sort = off;
+               EXPLAIN (FORMAT TEXT) ${mutantSql};
+               COMMIT;`,
+            ["-tAq"],
+          );
+          expect(mutantExplain).toContain("idx_fs_chunks_embedding_hnsw");
+
+          const mutantRows = Number(
+            runPsql(
+              `BEGIN;
+                 SET LOCAL enable_sort = off;
+                 SELECT count(*)::int FROM (${mutantSql}) _mutant ${rowFilterSql};
+                 COMMIT;`,
+              ["-tAq"],
+            )
+              .trim()
+              .split("\n")
+              .filter((line) => /^\d+$/.test(line.trim()))
+              .pop() ?? "-1",
+          );
+          expect(mutantRows).toBe(0);
+        };
+
+        const unscopedAdapter = createPsqlDbAdapter();
+        const unscopedAdp = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: unscopedAdapter.query },
+          withSearch: true,
+        });
+        unscopedAdapter.log.length = 0;
+        const unscopedVecHits = await unscopedAdp.search("", {
+          embedding: BFS8_QUERY_EMB,
+          limit: 10,
+        });
+        expect(unscopedVecHits).toHaveLength(10);
+        expect(unscopedVecHits.every((h) => h.path.startsWith("projects/b/"))).toBe(true);
+        expect(unscopedAdapter.log).toHaveLength(1);
+        const vecLiteral = String(unscopedAdapter.log[0]?.params[1] ?? "");
+        const unscopedBoundSql = bindAdapterSql(
+          unscopedAdapter.log[0]?.sql ?? "",
+          unscopedAdapter.log[0]?.params,
+        );
+        const unscopedExplain = runPsql(
+          `BEGIN;
+             SET LOCAL enable_sort = off;
+             EXPLAIN (FORMAT TEXT) ${unscopedBoundSql};
+             COMMIT;`,
+          ["-tAq"],
+        );
+        expect(unscopedExplain).toContain("idx_fs_chunks_embedding_hnsw");
+
+        const wireTap = await startPgParseWireTap(databaseUrl);
+        try {
+          const scopedPg = await BrainFs.open({
+            workspaceId: ws,
+            databaseUrl: wireTap.localDatabaseUrl,
+            withSearch: true,
+            readRoots: ["/projects/a"],
+          });
+          const pgVecHits = await scopedPg.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+          expect(pgVecHits.map((h) => h.path)).toEqual([
+            "projects/a/q1.md",
+            "projects/a/q2.md",
+            "projects/a/q3.md",
+          ]);
+          expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
+          const pgVecRawSql = wireTap.findSql("unnest($4::text[])");
+          expect(pgVecRawSql).toContain("unnest($4::text[])");
+          expect(pgVecRawSql.endsWith("LIMIT $3")).toBe(true);
+          const pgVecBoundSql = pgVecRawSql
+            .replace(/\$4::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgVecBoundSql);
+
+          const pgHybridHits = await scopedPg.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(pgHybridHits).toHaveLength(3);
+          expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+          expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
+          expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
+          const pgHybridRawSql = wireTap.findSql("WITH scoped_files AS");
+          expect(pgHybridRawSql).toContain("WITH scoped_files AS");
+          expect(pgHybridRawSql.endsWith("ORDER BY src ASC, ord ASC")).toBe(true);
+          const pgHybridBoundSql = pgHybridRawSql
+            .replace(/\$5::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, "invoice", vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgHybridBoundSql, "WHERE src = 2");
+        } finally {
+          await wireTap.close();
+        }
+
+        const adapter = createPsqlDbAdapter();
+        const scopedAdp = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          readRoots: ["/projects/a"],
+        });
+        adapter.log.length = 0;
+        const adpVecHits = await scopedAdp.search("", { embedding: BFS8_QUERY_EMB, limit: 10 });
+        expect(adpVecHits.map((h) => h.path)).toEqual([
+          "projects/a/q1.md",
+          "projects/a/q2.md",
+          "projects/a/q3.md",
+        ]);
+        expect(adpVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
+        expect(adapter.log).toHaveLength(1);
+        const scopedVecBoundSql = bindAdapterSql(adapter.log[0]?.sql ?? "", adapter.log[0]?.params);
+        assertScopedSqlBypassesHnswAndFalsifiesMutant(scopedVecBoundSql);
+
+        adapter.log.length = 0;
+        const adpHybridHits = await scopedAdp.search("invoice", {
+          embedding: BFS8_QUERY_EMB,
+          limit: 10,
+        });
+        expect(adpHybridHits).toHaveLength(3);
+        expect(adpHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
+        expect(adpHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
+        expect(adpHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
+        expect(adapter.log).toHaveLength(2);
+        const scopedHybridVecBoundSql = bindAdapterSql(
+          adapter.log[1]?.sql ?? "",
+          adapter.log[1]?.params,
+        );
+        assertScopedSqlBypassesHnswAndFalsifiesMutant(scopedHybridVecBoundSql);
+      }, 180_000);
+
+      async function createSymlinkWorkspace(seedKind: "index_via_link" | "raw_link_chunk") {
+        const ws = `kernos-${randomUUID()}`;
+        const writer = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+        });
+        const turn = writer.beginTurn({ sessionId: "seed", turnId: `seed-${seedKind}` });
+        await turn.writeFile("/secret/plan.md", "invoice\n");
+        await turn.writeFile("/projects/a/link.md", "", {
+          symlinkTarget: "../../secret/plan.md",
+        });
+        await turn.commit("seed secret target and symlink");
+
+        if (seedKind === "index_via_link") {
+          await writer.indexFile("/projects/a/link.md", {
+            embedding: angleEmbedding(0.25),
+          });
+        } else {
+          const linkStat = await writer.statFile("/projects/a/link.md");
+          if (!linkStat) {
+            throw new Error("expected statFile('/projects/a/link.md') to exist");
+          }
+          const vecLit = `[${angleEmbedding(0.25).join(",")}]`;
+          runPsql(
+            `INSERT INTO fs_chunks (workspace_id, path, chunk_index, sha256, content, embedding)
+             VALUES ('${ws}', 'projects/a/link.md', 0, '${linkStat.sha256}', 'invoice', '${vecLit}'::vector);`,
+          );
+        }
+        return ws;
+      }
+
+      async function assertSymlinkSearchPaths(
+        ws: string,
+        readRoots: string[] | undefined,
+        expectedPaths: string[],
+      ) {
+        const pgFs = await BrainFs.open({
+          workspaceId: ws,
+          databaseUrl,
+          withSearch: true,
+          ...(readRoots !== undefined ? { readRoots } : {}),
+        });
+        const adapter = createPsqlDbAdapter();
+        const adpFs = await BrainFs.open({
+          workspaceId: ws,
+          dbAdapter: { query: adapter.query },
+          withSearch: true,
+          ...(readRoots !== undefined ? { readRoots } : {}),
+        });
+
+        for (const handle of [pgFs, adpFs]) {
+          const ftsHits = await handle.search("invoice", { limit: 10 });
+          expect(ftsHits.map((h) => h.path)).toEqual(expectedPaths);
+
+          const hybridHits = await handle.search("invoice", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(hybridHits.map((h) => h.path)).toEqual(expectedPaths);
+
+          const vecHits = await handle.search("", {
+            embedding: BFS8_QUERY_EMB,
+            limit: 10,
+          });
+          expect(vecHits.map((h) => h.path)).toEqual(expectedPaths);
+        }
+      }
+
+      it("BFS-8 AC9.1: A symlink inside a root does not expose a file outside it (indexed link, roots /projects/a)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, ["/projects/a"], []);
+      });
+
+      it("BFS-8 AC9.2: A symlink inside a root does not expose a file outside it (indexed link, roots /secret)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, ["/secret"], ["secret/plan.md"]);
+      });
+
+      it("BFS-8 AC9.3: A symlink inside a root does not expose a file outside it (indexed link, roots none)", async () => {
+        const ws = await createSymlinkWorkspace("index_via_link");
+        await assertSymlinkSearchPaths(ws, undefined, ["secret/plan.md"]);
+      });
+
+      it("BFS-8 AC9.4: A symlink inside a root does not expose a file outside it (baseline link chunk in fs_chunks, roots /projects/a)", async () => {
+        const ws = await createSymlinkWorkspace("raw_link_chunk");
+        await assertSymlinkSearchPaths(ws, ["/projects/a"], []);
+      });
+
+      it("BFS-8 AC9.5: A symlink inside a root does not expose a file outside it (baseline link chunk in fs_chunks, roots none)", async () => {
+        const ws = await createSymlinkWorkspace("raw_link_chunk");
+        await assertSymlinkSearchPaths(ws, undefined, []);
       });
     });
   });

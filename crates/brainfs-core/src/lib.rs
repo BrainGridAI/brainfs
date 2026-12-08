@@ -1,5 +1,6 @@
 pub mod claims;
 pub mod history;
+pub mod pins;
 pub mod projection;
 pub mod search;
 pub mod store;
@@ -14,8 +15,9 @@ use uuid::Uuid;
 
 use crate::claims::PathClaim;
 use crate::history::{FileRevision, HistoryVirtualQuery, parse_history_virtual_path};
+use crate::pins::{PinResult, PinnedBlob};
 use crate::projection::{ProjectionInvokeOutcome, ProjectionProvider, ProjectionRegistry};
-use crate::search::{ChunkInput, SearchHit, chunk_text_default};
+use crate::search::{ChunkInput, SearchHit, SearchScope, chunk_text_default};
 use crate::store::{
     BlobInfo, BrainFsStore, CommitTurnOutcome, FileEntry, GcResult, MemoryObjectStore, MemoryStore,
     ObjectStoreBackend, PostgresStore, WorkspaceStat,
@@ -79,6 +81,9 @@ pub enum BrainFsError {
 
     #[error("storage_error: {0}")]
     Storage(String),
+
+    #[error("blob_not_found: {}", pins::summarize_digests(.sha256s))]
+    BlobNotFound { sha256s: Vec<String> },
 }
 
 impl BrainFsError {
@@ -94,6 +99,7 @@ impl BrainFsError {
             Self::ProjectionReadOnly { .. } => "projection_read_only",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Storage(_) => "storage_error",
+            Self::BlobNotFound { .. } => "blob_not_found",
         }
     }
 }
@@ -349,7 +355,7 @@ impl BrainFsHandle {
                 .await?
                 .ok_or(BrainFsError::NotFound { path: abs });
         }
-        self.read_rel_follow_symlinks(&rel, 0).await
+        self.read_rel_follow_symlinks(&rel, 0).await.map(|(_, b)| b)
     }
 
     /// Batch-read multiple files in a single SQL round trip (`UNNEST` join against `fs_files` +
@@ -394,7 +400,7 @@ impl BrainFsHandle {
                     return Err(BrainFsError::NotFound { path: rel });
                 };
                 if entry.symlink_target.is_some() {
-                    results[idx] = Some(self.read_rel_follow_symlinks(&rel, 0).await?);
+                    results[idx] = Some(self.read_rel_follow_symlinks(&rel, 0).await?.1);
                 } else {
                     let bytes = bytes_opt
                         .clone()
@@ -414,7 +420,7 @@ impl BrainFsHandle {
         &self,
         rel_path: &str,
         depth: usize,
-    ) -> Result<Vec<u8>, BrainFsError> {
+    ) -> Result<(FileEntry, Vec<u8>), BrainFsError> {
         if depth > 16 {
             return Err(BrainFsError::InvalidArgument(format!(
                 "symlink recursion depth exceeded at '{rel_path}'"
@@ -437,9 +443,10 @@ impl BrainFsHandle {
             let resolved = resolve_symlink_rel(rel_path, target, PathViolationContext::Read)?;
             return Box::pin(self.read_rel_follow_symlinks(&resolved, depth + 1)).await;
         }
-        bytes_opt.ok_or_else(|| BrainFsError::NotFound {
+        let bytes = bytes_opt.ok_or_else(|| BrainFsError::NotFound {
             path: rel_path.to_string(),
-        })
+        })?;
+        Ok((entry, bytes))
     }
 
     pub async fn write_projection_or_turn(
@@ -519,6 +526,85 @@ impl BrainFsHandle {
             .await
     }
 
+    /// The pin calls act on host-wide scopes, so only a handle that sees the whole workspace
+    /// may make them: `read_roots` unset or exactly `["/"]`, and `write_rules` with an empty
+    /// `deny` and an `allow` that is empty or exactly `["/**"]`.
+    fn require_unrestricted_for_pins(&self) -> Result<(), BrainFsError> {
+        let policy = self.policy();
+        let reads_all = !policy.is_read_restricted() || policy.read_roots() == ["/"];
+        let rules = policy.write_rules();
+        let writes_all =
+            rules.deny.is_empty() && (rules.allow.is_empty() || rules.allow == ["/**"]);
+        if reads_all && writes_all {
+            Ok(())
+        } else {
+            Err(BrainFsError::InvalidArgument(
+                "pin calls need a handle with no readRoots or writeRules restriction".to_string(),
+            ))
+        }
+    }
+
+    /// Pins `sha256s` under `scope_id`. Each digest must be readable by this workspace or
+    /// already pinned by the scope.
+    pub async fn pin_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<PinResult, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .pin_blobs(self.workspace_id(), scope_id, sha256s)
+            .await
+    }
+
+    pub async fn unpin_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().unpin_blobs(scope_id, sha256s).await
+    }
+
+    pub async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().unpin_scope(scope_id).await
+    }
+
+    pub async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<PinnedBlob>, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().list_pinned_blobs(scope_id, after, limit).await
+    }
+
+    /// Stages digests that `scope_id` pins into this workspace, so a commit can name them.
+    pub async fn stage_pinned_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .stage_pinned_blobs(self.workspace_id(), scope_id, sha256s)
+            .await
+    }
+
+    /// Reads the whole blob `sha256` through the scope that pins it.
+    pub async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .read_pinned_blob(scope_id, sha256, self.object_store())
+            .await
+    }
+
     pub async fn file_history(
         &self,
         raw_path: &str,
@@ -580,17 +666,7 @@ impl BrainFsHandle {
         embedding: Option<Vec<f32>>,
     ) -> Result<(), BrainFsError> {
         let rel = self.policy().check_read(raw_path)?;
-        let Some((entry, bytes_opt)) = self
-            .store()
-            .read_file_fast(self.workspace_id(), &rel, self.object_store())
-            .await?
-        else {
-            return Err(BrainFsError::NotFound { path: rel });
-        };
-        let bytes = match bytes_opt {
-            Some(b) => b,
-            None => self.read_rel_follow_symlinks(&rel, 0).await?,
-        };
+        let (target_entry, bytes) = self.read_rel_follow_symlinks(&rel, 0).await?;
         let text = String::from_utf8_lossy(&bytes);
         let pieces = chunk_text_default(&text, 2_048);
         let chunks: Vec<ChunkInput> = pieces
@@ -603,7 +679,12 @@ impl BrainFsHandle {
             })
             .collect();
         self.store()
-            .index_file_chunks(self.workspace_id(), &rel, &entry.sha256, &chunks)
+            .index_file_chunks(
+                self.workspace_id(),
+                &target_entry.path,
+                &target_entry.sha256,
+                &chunks,
+            )
             .await
     }
 
@@ -613,9 +694,17 @@ impl BrainFsHandle {
         embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, BrainFsError> {
+        let raw_roots = self
+            .policy()
+            .is_read_restricted()
+            .then(|| self.policy().read_roots());
+        let scope = SearchScope::from_read_roots(raw_roots);
+        if matches!(&scope, SearchScope::Prefixes(roots) if roots.is_empty()) {
+            return Ok(Vec::new());
+        }
         let hits = self
             .store()
-            .search_hybrid(self.workspace_id(), query, embedding, limit)
+            .search_hybrid(self.workspace_id(), query, embedding, limit, &scope)
             .await?;
         Ok(hits
             .into_iter()
@@ -682,5 +771,686 @@ mod tests {
 
         let db_files = fs.list_files(None).await.expect("list");
         assert!(db_files.is_empty());
+    }
+
+    fn write_kit_test_report(file_name: &str, test_name: &str) {
+        if let Ok(dir) = std::env::var("KIT_TEST_REPORT_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                std::fs::create_dir_all(trimmed).expect("create KIT_TEST_REPORT_DIR");
+                let payload = serde_json::json!({
+                    "tests": [
+                        {
+                            "name": test_name,
+                            "passed": true,
+                        }
+                    ]
+                });
+                let path = std::path::Path::new(trimmed).join(file_name);
+                std::fs::write(&path, payload.to_string()).expect("write KIT_TEST_REPORT_DIR file");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac2_memory_store_fills_limit_from_readable_files() {
+        let ws = format!("kernos-{}", Uuid::new_v4());
+        let store = Arc::new(MemoryStore::new());
+        let writer = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build writer");
+
+        let turn = writer.begin_turn("s1", "seed-ac2");
+        for i in 1..=50 {
+            let path = format!("/projects/b/inv-{i:02}.md");
+            turn.write_file(
+                &path,
+                format!("invoice record b-{i:02}\n").into_bytes(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write b");
+        }
+        for i in 1..=3 {
+            let path = format!("/projects/z/q{i}.md");
+            turn.write_file(
+                &path,
+                format!("invoice record z-{i:02}\n").into_bytes(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write z");
+        }
+        turn.commit("seed ac2").await.expect("commit ac2");
+
+        for i in 1..=50 {
+            writer
+                .index_file(&format!("/projects/b/inv-{i:02}.md"), None)
+                .await
+                .expect("index b");
+        }
+        for i in 1..=3 {
+            writer
+                .index_file(&format!("/projects/z/q{i}.md"), None)
+                .await
+                .expect("index z");
+        }
+
+        let scoped = BrainFsHandle::builder(&ws)
+            .store(store)
+            .read_roots(vec!["/projects/z".to_string()])
+            .build()
+            .await
+            .expect("build scoped");
+
+        let hits = scoped.search("invoice", None, 10).await.expect("search");
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.path.starts_with("projects/z/")));
+        assert_eq!(hits[0].fts_rank, Some(1));
+        assert_eq!(hits[1].fts_rank, Some(2));
+        assert_eq!(hits[2].fts_rank, Some(3));
+
+        write_kit_test_report(
+            "bfs-8-ac2.json",
+            "BFS-8 AC2: The memory store fills the limit from readable files",
+        );
+    }
+
+    struct ScopeIgnoringStore {
+        inner: Arc<MemoryStore>,
+        search_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    macro_rules! impl_scope_ignoring_store {
+        ($(async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty;)+) => {
+            #[async_trait::async_trait]
+            impl BrainFsStore for ScopeIgnoringStore {
+                $(
+                    async fn $name(&self $(, $arg : $ty)*) -> $ret {
+                        self.inner.$name($($arg),*).await
+                    }
+                )+
+
+                async fn search_hybrid(
+                    &self,
+                    workspace_id: &str,
+                    query: &str,
+                    embedding: Option<&[f32]>,
+                    limit: usize,
+                    _ignored_scope: &SearchScope,
+                ) -> Result<Vec<SearchHit>, BrainFsError> {
+                    self.search_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.inner
+                        .search_hybrid(workspace_id, query, embedding, limit, &SearchScope::All)
+                        .await
+                }
+            }
+        };
+    }
+
+    impl_scope_ignoring_store! {
+        async fn migrate(&self, with_search: bool) -> Result<(), BrainFsError>;
+        async fn ensure_workspace(&self, workspace_id: &str, max_bytes: u64) -> Result<WorkspaceStat, BrainFsError>;
+        async fn get_workspace(&self, workspace_id: &str) -> Result<Option<WorkspaceStat>, BrainFsError>;
+        async fn stage_blob(&self, workspace_id: &str, bytes: &[u8], object_store: Option<&dyn ObjectStoreBackend>) -> Result<BlobInfo, BrainFsError>;
+        async fn inspect_blob(&self, workspace_id: &str, sha256: &str) -> Result<Option<BlobInfo>, BrainFsError>;
+        async fn max_checkpoint_seq(&self, workspace_id: &str, session_id: &str, turn_id: &str) -> Result<i32, BrainFsError>;
+        async fn read_blob_authorized(&self, workspace_id: &str, sha256: &str, range: Option<(u64, u64)>, object_store: Option<&dyn ObjectStoreBackend>) -> Result<Vec<u8>, BrainFsError>;
+        async fn get_file(&self, workspace_id: &str, rel_path: &str) -> Result<Option<FileEntry>, BrainFsError>;
+        async fn list_files(&self, workspace_id: &str, rel_prefix: Option<&str>) -> Result<Vec<FileEntry>, BrainFsError>;
+        async fn commit_turn(&self, input: crate::store::CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError>;
+        async fn pin_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<crate::pins::PinResult, BrainFsError>;
+        async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError>;
+        async fn list_pinned_blobs(&self, scope_id: &str, after: Option<&str>, limit: Option<u32>) -> Result<Vec<crate::pins::PinnedBlob>, BrainFsError>;
+        async fn stage_pinned_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn read_pinned_blob(&self, scope_id: &str, sha256: &str, object_store: Option<&dyn ObjectStoreBackend>) -> Result<Vec<u8>, BrainFsError>;
+        async fn gc_blobs(&self, workspace_id: &str, retain_commits: usize, object_store: Option<&dyn ObjectStoreBackend>) -> Result<GcResult, BrainFsError>;
+        async fn acquire_claims(&self, workspace_id: &str, session_id: &str, patterns: &[String], ttl_secs: u64) -> Result<Vec<PathClaim>, BrainFsError>;
+        async fn release_claim(&self, workspace_id: &str, claim_id: Uuid, session_id: Option<&str>) -> Result<bool, BrainFsError>;
+        async fn list_active_claims(&self, workspace_id: &str) -> Result<Vec<PathClaim>, BrainFsError>;
+        async fn list_commits(&self, workspace_id: &str, limit: usize) -> Result<Vec<crate::history::CommitSummary>, BrainFsError>;
+        async fn file_history(&self, workspace_id: &str, rel_path: &str, limit: usize) -> Result<Vec<FileRevision>, BrainFsError>;
+        async fn commit_changes(&self, workspace_id: &str, commit_id: i64) -> Result<Vec<crate::history::CommitChange>, BrainFsError>;
+        async fn commits_since(&self, workspace_id: &str, since_commit_id: i64, limit: usize) -> Result<Vec<crate::history::CommitEvent>, BrainFsError>;
+        async fn upsert_gateway_session(&self, workspace_id: &str, session_id: &str, max_expires_at: chrono::DateTime<chrono::Utc>) -> Result<crate::store::GatewaySessionRecord, BrainFsError>;
+        async fn get_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<Option<crate::store::GatewaySessionRecord>, BrainFsError>;
+        async fn revoke_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<bool, BrainFsError>;
+        async fn index_file_chunks(&self, workspace_id: &str, rel_path: &str, sha256: &str, chunks: &[ChunkInput]) -> Result<(), BrainFsError>;
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac7_store_ignoring_scope_still_leaks_nothing() {
+        let ws = format!("kernos-{}", Uuid::new_v4());
+        let mem = Arc::new(MemoryStore::new());
+        let wrapper = Arc::new(ScopeIgnoringStore {
+            inner: mem,
+            search_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let writer = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .build()
+            .await
+            .expect("build writer");
+
+        let turn = writer.begin_turn("s1", "seed-ac7");
+        turn.write_file(
+            "/projects/a/allowed.md",
+            b"invoice allowed\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write a");
+        turn.write_file(
+            "/projects/b/secret.md",
+            b"invoice invoice secret\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write b");
+        turn.commit("seed ac7").await.expect("commit ac7");
+
+        writer
+            .index_file("/projects/a/allowed.md", None)
+            .await
+            .expect("index a");
+        writer
+            .index_file("/projects/b/secret.md", None)
+            .await
+            .expect("index b");
+
+        let scoped = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("build scoped");
+
+        let hits = scoped.search("invoice", None, 10).await.expect("search");
+        assert_eq!(hits.len(), 1);
+        assert!(hits.iter().all(|h| h.path.starts_with("projects/a/")));
+        assert_eq!(
+            wrapper
+                .search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let empty_scoped = BrainFsHandle::builder(&ws)
+            .store(wrapper.clone())
+            .read_roots(vec![])
+            .build()
+            .await
+            .expect("build empty scoped");
+        let empty_hits = empty_scoped
+            .search("invoice", None, 10)
+            .await
+            .expect("empty search");
+        assert!(empty_hits.is_empty());
+        assert_eq!(
+            wrapper
+                .search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "empty readRoots must return empty without calling store"
+        );
+
+        write_kit_test_report(
+            "bfs-8-ac7.json",
+            "BFS-8 AC7: A store that ignores the scope still leaks nothing",
+        );
+    }
+
+    const AC4_SEED_PATHS: [&str; 5] = [
+        "projects/a/x.md",
+        "projects/ab/y.md",
+        "p%_a/z.md",
+        "pxxa/w.md",
+        "org/n.md",
+    ];
+
+    const AC4_BOUNDARY_PATHS: [&str; 6] = [
+        "projects/a/x.md",
+        "projects/a.md",
+        "projects/a-b/y.md",
+        "projects/a0/z.md",
+        "projects/ab/y.md",
+        "projects/ä/u.md",
+    ];
+
+    fn ac4_cases() -> Vec<(&'static str, Vec<String>, Vec<&'static str>)> {
+        vec![
+            (
+                "ac4_1",
+                vec!["/projects/a".to_string()],
+                vec!["projects/a/x.md"],
+            ),
+            (
+                "ac4_2",
+                vec!["/projects/a/x.md".to_string()],
+                vec!["projects/a/x.md"],
+            ),
+            (
+                "ac4_3",
+                vec!["/".to_string()],
+                vec![
+                    "org/n.md",
+                    "p%_a/z.md",
+                    "projects/a/x.md",
+                    "projects/ab/y.md",
+                    "pxxa/w.md",
+                ],
+            ),
+            ("ac4_4", vec![], vec![]),
+            (
+                "ac4_5",
+                vec!["/projects/a".to_string(), "/org".to_string()],
+                vec!["org/n.md", "projects/a/x.md"],
+            ),
+            ("ac4_6", vec!["/p%_a".to_string()], vec!["p%_a/z.md"]),
+            (
+                "ac4_7",
+                (1..=199)
+                    .map(|i| format!("/none-{i}"))
+                    .chain(std::iter::once("/org".to_string()))
+                    .collect(),
+                vec!["org/n.md"],
+            ),
+        ]
+    }
+
+    async fn assert_ac4_store_all_modes<S: BrainFsStore>(
+        store: &S,
+        ws: &str,
+        q_emb: &[f32],
+        label: &str,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let mut out = std::collections::BTreeMap::new();
+        for (key, roots, expected) in ac4_cases() {
+            let scope = SearchScope::from_read_roots(Some(roots.as_slice()));
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+
+            let mut fts_paths: Vec<String> = store
+                .search_hybrid(ws, "invoice", None, 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} fts failed on {key}: {e}"))
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            fts_paths.sort();
+            assert_eq!(fts_paths, expected_vec, "{label} FTS mismatch on {key}");
+
+            let mut vec_paths: Vec<String> = store
+                .search_hybrid(ws, "", Some(q_emb), 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} vec failed on {key}: {e}"))
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            vec_paths.sort();
+            assert_eq!(vec_paths, expected_vec, "{label} vector mismatch on {key}");
+
+            let mut hyb_paths: Vec<String> = store
+                .search_hybrid(ws, "invoice", Some(q_emb), 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} hybrid failed on {key}: {e}"))
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            hyb_paths.sort();
+            assert_eq!(hyb_paths, expected_vec, "{label} hybrid mismatch on {key}");
+
+            out.insert(
+                key.to_string(),
+                serde_json::json!({
+                    "fts": fts_paths,
+                    "vec": vec_paths,
+                    "hybrid": hyb_paths,
+                }),
+            );
+        }
+
+        let uncanonical = SearchScope::Prefixes(vec![
+            "projects/a".to_string(),
+            "/projects/a/".to_string(),
+            "projects/a/x.md".to_string(),
+        ]);
+        for (mode, q, emb) in [
+            ("fts", "invoice", None),
+            ("vec", "", Some(q_emb)),
+            ("hybrid", "invoice", Some(q_emb)),
+        ] {
+            let hits = store
+                .search_hybrid(ws, q, emb, 50, &uncanonical)
+                .await
+                .unwrap_or_else(|e| panic!("{label} uncanonical {mode} failed: {e}"));
+            let paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            assert_eq!(
+                paths,
+                vec!["projects/a/x.md".to_string()],
+                "{label} uncanonical SearchScope::Prefixes must deduplicate in {mode}"
+            );
+        }
+
+        out
+    }
+
+    async fn assert_ac4_boundary_bytes<S: BrainFsStore>(
+        store: &S,
+        ws: &str,
+        q_emb: &[f32],
+        label: &str,
+    ) {
+        let scope = SearchScope::from_read_roots(Some(&["/projects/a".to_string()]));
+        for (mode, q, emb) in [
+            ("fts", "invoice", None),
+            ("vec", "", Some(q_emb)),
+            ("hybrid", "invoice", Some(q_emb)),
+        ] {
+            let hits = store
+                .search_hybrid(ws, q, emb, 50, &scope)
+                .await
+                .unwrap_or_else(|e| panic!("{label} boundary {mode} failed: {e}"));
+            let paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            assert_eq!(
+                paths,
+                vec!["projects/a/x.md".to_string()],
+                "{label} boundary-byte scope must exclude . / - / 0 / UTF-8 siblings in {mode}"
+            );
+        }
+    }
+
+    async fn seed_ac4_memory_store(q_emb: &[f32]) -> (Arc<MemoryStore>, String, String) {
+        let mem_store = Arc::new(MemoryStore::new());
+        let mem_ws = format!("kernos-ac4-mem-{}", uuid::Uuid::new_v4());
+        let writer = BrainFsHandle::builder(&mem_ws)
+            .store(mem_store.clone())
+            .build()
+            .await
+            .expect("build mem writer");
+        let turn = writer.begin_turn("s1", "seed-ac4-mem");
+        for p in AC4_SEED_PATHS {
+            turn.write_file(
+                &format!("/{p}"),
+                b"invoice\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write mem file");
+        }
+        turn.commit("seed ac4 mem").await.expect("commit mem");
+        for p in AC4_SEED_PATHS {
+            writer
+                .index_file(&format!("/{p}"), Some(q_emb.to_vec()))
+                .await
+                .expect("index mem file");
+        }
+
+        let boundary_ws = format!("kernos-ac4-mem-bnd-{}", uuid::Uuid::new_v4());
+        let bnd_writer = BrainFsHandle::builder(&boundary_ws)
+            .store(mem_store.clone())
+            .build()
+            .await
+            .expect("build mem bnd writer");
+        let bnd_turn = bnd_writer.begin_turn("s1", "seed-ac4-mem-bnd");
+        for p in AC4_BOUNDARY_PATHS {
+            bnd_turn
+                .write_file(
+                    &format!("/{p}"),
+                    b"invoice\n".to_vec(),
+                    WriteFileOptions::default(),
+                )
+                .await
+                .expect("write mem bnd file");
+        }
+        bnd_turn
+            .commit("seed ac4 mem bnd")
+            .await
+            .expect("commit mem bnd");
+        for p in AC4_BOUNDARY_PATHS {
+            bnd_writer
+                .index_file(&format!("/{p}"), Some(q_emb.to_vec()))
+                .await
+                .expect("index mem bnd file");
+        }
+        (mem_store, mem_ws, boundary_ws)
+    }
+
+    #[tokio::test]
+    async fn bfs_8_ac4_memory_store_direct_all_modes() {
+        let mut q_emb = vec![0.0_f32; 1536];
+        q_emb[0] = 1.0;
+        let (mem_store, mem_ws, boundary_ws) = seed_ac4_memory_store(&q_emb).await;
+        assert_ac4_store_all_modes(mem_store.as_ref(), &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(mem_store.as_ref(), &boundary_ws, &q_emb, "MemoryStore").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "driven by vitest integration BFS-8 AC4 with BRAINFS_AC4_TEST_DB_URL"]
+    async fn bfs_8_ac4_postgres_store_direct() {
+        let db_url = std::env::var("BRAINFS_AC4_TEST_DB_URL")
+            .expect("BRAINFS_AC4_TEST_DB_URL must be set for bfs_8_ac4_postgres_store_direct");
+        let pg_ws = std::env::var("BRAINFS_AC4_WS")
+            .expect("BRAINFS_AC4_WS must be set for bfs_8_ac4_postgres_store_direct");
+        let pg_bnd_ws = std::env::var("BRAINFS_AC4_BOUNDARY_WS")
+            .expect("BRAINFS_AC4_BOUNDARY_WS must be set for bfs_8_ac4_postgres_store_direct");
+        let out_file = std::env::var("BRAINFS_AC4_OUT_FILE")
+            .expect("BRAINFS_AC4_OUT_FILE must be set for bfs_8_ac4_postgres_store_direct");
+
+        let mut q_emb = vec![0.0_f32; 1536];
+        q_emb[0] = 1.0;
+
+        let (mem_store, mem_ws, mem_bnd_ws) = seed_ac4_memory_store(&q_emb).await;
+        let mem_out =
+            assert_ac4_store_all_modes(mem_store.as_ref(), &mem_ws, &q_emb, "MemoryStore").await;
+        assert_ac4_boundary_bytes(mem_store.as_ref(), &mem_bnd_ws, &q_emb, "MemoryStore").await;
+
+        let pg_store = crate::store::PostgresStore::connect(&db_url).expect("connect pg_store");
+        let pg_out = assert_ac4_store_all_modes(&pg_store, &pg_ws, &q_emb, "PostgresStore").await;
+        assert_ac4_boundary_bytes(&pg_store, &pg_bnd_ws, &q_emb, "PostgresStore").await;
+
+        if let Some(parent) = std::path::Path::new(&out_file).parent() {
+            std::fs::create_dir_all(parent).expect("create AC4 out parent");
+        }
+        std::fs::write(
+            &out_file,
+            serde_json::json!({ "pg": pg_out, "mem": mem_out }).to_string(),
+        )
+        .expect("write BRAINFS_AC4_OUT_FILE");
+    }
+
+    #[tokio::test]
+    async fn memory_store_symlink_indexing_and_link_chunk_filtering() {
+        let store: Arc<dyn BrainFsStore> = Arc::new(MemoryStore::new());
+        let ws = format!("kernos-sym-{}", uuid::Uuid::new_v4());
+        let unscoped = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build unscoped");
+
+        let turn = unscoped.begin_turn("s1", "seed-sym");
+        turn.write_file(
+            "/secret/plan.md",
+            b"invoice secret\n".to_vec(),
+            WriteFileOptions::default(),
+        )
+        .await
+        .expect("write secret");
+        turn.write_file(
+            "/projects/a/link.md",
+            Vec::new(),
+            WriteFileOptions {
+                symlink_target: Some("../../secret/plan.md".to_string()),
+                ..WriteFileOptions::default()
+            },
+        )
+        .await
+        .expect("write link");
+        turn.commit("seed symlink").await.expect("commit");
+
+        unscoped
+            .index_file("/projects/a/link.md", Some(vec![1.0_f32; 1536]))
+            .await
+            .expect("index via symlink");
+
+        let scoped_a = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("scoped a");
+        let scoped_secret = BrainFsHandle::builder(&ws)
+            .store(store.clone())
+            .read_roots(vec!["/secret".to_string()])
+            .build()
+            .await
+            .expect("scoped secret");
+
+        assert!(
+            scoped_a
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search a")
+                .is_empty()
+        );
+        assert_eq!(
+            scoped_secret
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search secret")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+        assert_eq!(
+            unscoped
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search unscoped")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+
+        // Re-indexing via the symlink without an embedding replaces the target's chunks cleanly.
+        unscoped
+            .index_file("/projects/a/link.md", None)
+            .await
+            .expect("re-index via symlink without embedding");
+        assert!(
+            unscoped
+                .search("", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("vector-only search after clearing embedding")
+                .is_empty(),
+            "re-indexing symlink without embedding replaces target chunks with embedding = None"
+        );
+        assert_eq!(
+            unscoped
+                .search("invoice", None, 10)
+                .await
+                .expect("fts search after re-index")
+                .into_iter()
+                .map(|h| h.path)
+                .collect::<Vec<_>>(),
+            vec!["secret/plan.md".to_string()]
+        );
+
+        // Overwriting /secret/plan.md without re-indexing hides stale chunks from MemoryStore search.
+        let overwrite_turn = unscoped.begin_turn("s1", "overwrite-secret");
+        overwrite_turn
+            .write_file(
+                "/secret/plan.md",
+                b"revised content\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("overwrite secret");
+        overwrite_turn
+            .commit("overwrite secret")
+            .await
+            .expect("commit overwrite");
+        assert!(
+            unscoped
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search after overwrite")
+                .is_empty(),
+            "stale chunks for overwritten file must not appear in MemoryStore search"
+        );
+
+        let ws_raw = format!("kernos-sym-raw-{}", uuid::Uuid::new_v4());
+        let unscoped_raw = BrainFsHandle::builder(&ws_raw)
+            .store(store.clone())
+            .build()
+            .await
+            .expect("build unscoped raw");
+        let turn_raw = unscoped_raw.begin_turn("s1", "seed-sym-raw");
+        turn_raw
+            .write_file(
+                "/secret/plan.md",
+                b"invoice secret\n".to_vec(),
+                WriteFileOptions::default(),
+            )
+            .await
+            .expect("write raw secret");
+        turn_raw
+            .write_file(
+                "/projects/a/link.md",
+                Vec::new(),
+                WriteFileOptions {
+                    symlink_target: Some("../../secret/plan.md".to_string()),
+                    ..WriteFileOptions::default()
+                },
+            )
+            .await
+            .expect("write raw link");
+        turn_raw.commit("seed raw").await.expect("commit raw");
+
+        let link_entry = unscoped_raw
+            .stat_file("/projects/a/link.md")
+            .await
+            .expect("stat link")
+            .expect("link exists");
+        store
+            .index_file_chunks(
+                &ws_raw,
+                "projects/a/link.md",
+                &link_entry.sha256,
+                &[ChunkInput {
+                    chunk_index: 0,
+                    content: "invoice".to_string(),
+                    embedding: Some(vec![1.0_f32; 1536]),
+                }],
+            )
+            .await
+            .expect("seed raw link chunk");
+
+        let scoped_raw_a = BrainFsHandle::builder(&ws_raw)
+            .store(store.clone())
+            .read_roots(vec!["/projects/a".to_string()])
+            .build()
+            .await
+            .expect("scoped raw a");
+        assert!(
+            scoped_raw_a
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search raw a")
+                .is_empty()
+        );
+        assert!(
+            unscoped_raw
+                .search("invoice", Some(&[1.0_f32; 1536]), 10)
+                .await
+                .expect("search raw unscoped")
+                .is_empty()
+        );
     }
 }

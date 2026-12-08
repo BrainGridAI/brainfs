@@ -268,7 +268,7 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
   afterAll(() => {
     if (managedContainerId) {
       try {
-        execFileSync("docker", ["rm", "-f", managedContainerId], {
+        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
           stdio: "ignore",
           env: DOCKER_ENV,
         });
