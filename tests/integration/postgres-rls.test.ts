@@ -1161,6 +1161,7 @@ describe("BFS-9 Postgres row-level security", () => {
       await waitForPg(hard);
       await sql(su("postgres"), `CREATE DATABASE ${DB}`);
       await sql(su("postgres"), "CREATE DATABASE hard_off");
+      await sql(su("postgres"), "CREATE DATABASE hard_empty");
       await sql(su("postgres"), `CREATE ROLE reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
     });
 
@@ -1182,7 +1183,8 @@ describe("BFS-9 Postgres row-level security", () => {
       await sql(pgSu, "GRANT bfs_group TO sneaky WITH INHERIT TRUE");
       const inherited = migrateCli(DB);
       expect(inherited.status).not.toBe(0);
-      expect(inherited.stderr).toContain("login role sneaky inherits brainfs_admin");
+      expect(inherited.stderr).toContain("role sneaky inherits brainfs_admin");
+      expect(inherited.stderr).toContain("REVOKE bfs_group FROM sneaky;");
 
       await sql(pgSu, "REVOKE bfs_group FROM sneaky");
       const ok = migrateCli(DB);
@@ -1274,6 +1276,85 @@ describe("BFS-9 Postgres row-level security", () => {
       );
       expect(memErr?.code).toBe("invalid_argument");
       expect(memErr?.message).toContain("withRls needs a Postgres backend");
+
+      // A database that never ran this release's migrate has no guard function: still a
+      // clear invalid_argument, not an undefined-function storage error.
+      const emptyErr = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su("hard_empty"),
+        withRls: true,
+      }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(emptyErr?.code).toBe("invalid_argument");
+
+      // The dbAdapter branch runs its own check.
+      for (const [db, rlsOn] of [
+        [DB, true],
+        ["hard_off", false],
+        ["hard_empty", false],
+      ] as const) {
+        await withClient(su(db), async (client) => {
+          const opened = BrainFs.open({
+            workspaceId: "kernos",
+            dbAdapter: pgAdapter(client),
+            withRls: true,
+          });
+          if (rlsOn) {
+            const fs = await opened;
+            expect((await fs.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
+          } else {
+            await expect(opened).rejects.toMatchObject({ code: "invalid_argument" });
+          }
+        });
+      }
+    });
+
+    it("BFS-9 AC4.4: brainfs_app or brainfs_admin with SUPERUSER or LOGIN, or brainfs_app inheriting brainfs_admin, blocks migrate", async () => {
+      const pgSu = su("postgres");
+      const cases = [
+        [
+          "brainfs_app",
+          "SUPERUSER",
+          "NOSUPERUSER",
+          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
+        ],
+        [
+          "brainfs_app",
+          "LOGIN",
+          "NOLOGIN",
+          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
+        ],
+        [
+          "brainfs_admin",
+          "SUPERUSER",
+          "NOSUPERUSER",
+          "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;",
+        ],
+        ["brainfs_admin", "LOGIN", "NOLOGIN", "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;"],
+      ] as const;
+      for (const [role, bad, good, fix] of cases) {
+        await sql(pgSu, `ALTER ROLE ${role} ${bad}`);
+        try {
+          const res = migrateCli(DB);
+          expect(res.status, `${role} ${bad}`).not.toBe(0);
+          expect(res.stderr).toContain(fix);
+        } finally {
+          await sql(pgSu, `ALTER ROLE ${role} ${good}`);
+        }
+      }
+
+      await sql(pgSu, "GRANT brainfs_admin TO brainfs_app WITH INHERIT TRUE");
+      try {
+        const res = migrateCli(DB);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain("role brainfs_app inherits brainfs_admin");
+        expect(res.stderr).toContain("REVOKE brainfs_admin FROM brainfs_app;");
+      } finally {
+        await sql(pgSu, "REVOKE brainfs_admin FROM brainfs_app");
+      }
+      expect(migrateCli(DB).status).toBe(0);
     });
   });
 

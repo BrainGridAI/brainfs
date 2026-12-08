@@ -914,12 +914,23 @@ impl PostgresStore {
     }
 
     /// Whether workspace row-level security is enabled on this database. Fails closed
-    /// (SQLSTATE 42501) when the migration ledger and the tenant tables disagree.
+    /// (SQLSTATE 42501) when the migration ledger and the tenant tables disagree. A database
+    /// that never ran this release's migrations has no guard function and no RLS: `false`.
     pub async fn is_rls_enabled(&self) -> Result<bool, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
             })?;
+        let guard = client
+            .query_one(
+                "SELECT to_regprocedure('_brainfs_assert_rls_consistent()') IS NOT NULL",
+                &[],
+            )
+            .await
+            .map_err(|e| pg_err("read row-level security state failed", e))?;
+        if !guard.get::<_, bool>(0) {
+            return Ok(false);
+        }
         let row = client
             .query_one("SELECT _brainfs_assert_rls_consistent()", &[])
             .await

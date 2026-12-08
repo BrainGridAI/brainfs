@@ -86,7 +86,7 @@ The two modes:
 
 Roles under RLS:
 
-- The migration refuses a `brainfs_app` with `SUPERUSER`, `LOGIN` or `BYPASSRLS`, a `brainfs_admin` with `SUPERUSER` or `LOGIN`, and any non-superuser login that inherits `brainfs_admin`, directly or through a group role. Each refusal is SQLSTATE `42501` and names the statement that fixes it.
+- The migration refuses a `brainfs_app` with `SUPERUSER`, `LOGIN` or `BYPASSRLS`, a `brainfs_admin` with `SUPERUSER` or `LOGIN`, and any non-superuser login, or `brainfs_app` itself, that inherits `brainfs_admin`, directly or through a group role. Each refusal is SQLSTATE `42501` and names the `ALTER ROLE` or `REVOKE` statement that fixes it.
 - `brainfs_app` (`NOLOGIN NOINHERIT NOBYPASSRLS`) is the active role of every tenant call. A runtime login needs `GRANT brainfs_app TO <login> WITH INHERIT FALSE, SET TRUE`: it can assume the role inside a function, and it never inherits its privileges.
 - `brainfs_admin` (`NOLOGIN NOINHERIT`, `BYPASSRLS` when a superuser migrates) owns the tables, `fs_blobs`, and the definer helpers. `gcBlobs` needs `GRANT brainfs_admin TO <login> WITH INHERIT FALSE, SET TRUE`: it prunes the workspace's history as `brainfs_app`, then reconciles `ref_count` across all workspaces and claims and deletes zero-reference blobs as `brainfs_admin`.
 - A definer helper that takes a workspace refuses any workspace other than the active `app.workspace_id` (SQLSTATE `42501`). Content deduplicates across workspaces: the helpers return a blob only to a workspace that references or staged it.

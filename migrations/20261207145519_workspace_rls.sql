@@ -106,17 +106,27 @@ BEGIN
     END;
   END IF;
 
+  -- A login, or brainfs_app itself, that inherits brainfs_admin (directly or through any
+  -- chain of inheriting grants) would hold the owner's privileges: it could read fs_blobs and,
+  -- when the tables are NO FORCE, every workspace's rows. USAGE follows every inheriting grant.
   FOR v_rec IN
-    SELECT m.rolname
+    SELECT m.oid, m.rolname,
+           (SELECT pg_catalog.string_agg(
+                     format('REVOKE %I FROM %I;', g.rolname, m.rolname), ' ' ORDER BY g.rolname)
+              FROM pg_catalog.pg_auth_members am
+              JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+             WHERE am.member = m.oid AND am.inherit_option
+               AND pg_catalog.pg_has_role(g.oid, v_admin_oid, 'USAGE')) AS fix
     FROM pg_catalog.pg_roles m
-    WHERE m.rolcanlogin AND NOT m.rolsuper AND m.oid <> v_admin_oid
+    WHERE (m.rolcanlogin OR m.oid = v_app_oid) AND NOT m.rolsuper AND m.oid <> v_admin_oid
       AND pg_catalog.pg_has_role(m.oid, v_admin_oid, 'USAGE')
   LOOP
-    -- USAGE follows every inheriting grant, so this also finds a login that inherits
-    -- brainfs_admin through a group role.
     RAISE EXCEPTION USING
       ERRCODE = '42501',
-      MESSAGE = format('brainfs: login role %s inherits brainfs_admin, directly or through a group role, and would bypass workspace isolation. ', v_rec.rolname) || format('Grant it as GRANT brainfs_admin TO %1$I WITH INHERIT FALSE, SET TRUE; and revoke every inheriting grant on its path.', v_rec.rolname);
+      MESSAGE = format('brainfs: role %s inherits brainfs_admin, directly or through a group role, and would bypass workspace isolation. ', v_rec.rolname)
+        || format('Run: %s', v_rec.fix)
+        || CASE WHEN v_rec.oid = v_app_oid THEN ''
+                ELSE format(' GRANT brainfs_admin TO %I WITH INHERIT FALSE, SET TRUE;', v_rec.rolname) END;
   END LOOP;
 
   -- 3. Schema access.

@@ -1610,15 +1610,30 @@ impl NativeBrainFs {
                     .await
                     .map_err(to_napi_err)?;
             } else if cfg.with_rls {
-                let rows = adapter_store
-                    .query_rows("SELECT _brainfs_assert_rls_consistent() AS rls", vec![])
+                let guard = adapter_store
+                    .query_rows(
+                        "SELECT to_regprocedure('_brainfs_assert_rls_consistent()') IS NOT NULL AS present",
+                        vec![],
+                    )
                     .await
                     .map_err(to_napi_err)?;
-                let enabled = rows
+                let present = guard
                     .first()
-                    .and_then(|r| r.get("rls"))
+                    .and_then(|r| r.get("present"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let enabled = if present {
+                    let rows = adapter_store
+                        .query_rows("SELECT _brainfs_assert_rls_consistent() AS rls", vec![])
+                        .await
+                        .map_err(to_napi_err)?;
+                    rows.first()
+                        .and_then(|r| r.get("rls"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
                 if !enabled {
                     return Err(to_napi_err(rls_not_enabled_error()));
                 }
