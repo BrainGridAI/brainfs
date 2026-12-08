@@ -87,9 +87,14 @@ brainfs mount --auto --daemon /tmp/kernos-ws
 
 cat /tmp/kernos-ws/reports/total.txt   # 605000
 cd /tmp/kernos-ws && git init && git add . && git commit -m "initial snapshot"
-brainfs flush /tmp/kernos-ws
+brainfs flush /tmp/kernos-ws   # optional: closed files also save about 1 s after writes stop
 brainfs unmount /tmp/kernos-ws
 ```
+
+A kernel mount saves each closed changed file to the workspace about 1 second after writes stop, so
+your host reads sandbox edits with no extra command. Run `brainfs flush` when the next step must
+see the files now: it saves at once and returns the new head commit. Pass `--auto-sync-ms <ms>` to
+change the wait, or `--auto-sync-ms 0` to save only on `brainfs flush` and `brainfs unmount`.
 
 ---
 
@@ -208,7 +213,7 @@ Across a `25x` larger workspace (`1,000 -> 25,000` files), non-gateway workloads
 Agent workflows run file I/O in two places: on the host orchestrator (AI SDK tool turns reading files, editing code, and committing workspace changes without booting a VM) and inside a live cloud sandbox (compilers, test runners, and POSIX tools reading and writing `/workspace`). Repeated read/write cells report `p50` (`p95`) across `5` timed runs after `1` warmup (`3` timed runs on `100`-file batch calls); sandbox boot, mount attach, cold first-open read, SSE delivery, and `snapshot()` cells report single-run end-to-end wall time (including `runCommand`/`exec` control-plane round trips):
 
 - Host store (`us-west`): Apple Silicon macOS + Docker `pgvector/pgvector:pg17` over loopback TCP + `--release` `napi-rs` native addon (`SHA-256` verification, workspace quotas, path claims, and `expected_sha256` CAS checks active).
-- Co-located Mount Gateway baseline: Apple Silicon macOS `NFSv3` mount (`brainfs mount --daemon`) against a local loopback HTTP gateway (`< 0.2 ms` HTTP RTT), modeling a Mount Gateway deployed in the same region as your sandboxes.
+- Co-located Mount Gateway baseline: Apple Silicon macOS `NFSv3` mount (`brainfs mount --daemon --auto-sync-ms 0`) against a local loopback HTTP gateway (`< 0.2 ms` HTTP RTT), modeling a Mount Gateway deployed in the same region as your sandboxes.
 - Live Vercel Sandbox (`iad1`): `@vercel/sandbox@1.10.2` (`Amazon Linux 2023` Firecracker microVM; measured in-VM HTTPS `/healthz` tunnel RTT = `75.81 ms` p50).
 - Live Modal Sandbox + Modal Volume (`us-east`): `modal@0.9.0` (`python:3.12-slim` on `4.19.0-gvisor` + `modal.volumes.ephemeral()` mounted at `/mnt/vol`; measured in-sandbox HTTPS `/healthz` tunnel RTT = `146.92 ms` p50).
 
@@ -228,7 +233,7 @@ When your AI agent reads context, searches code, or writes a multi-file patch fr
 
 #### 2. Inside live Vercel Sandbox (Firecracker microVM)
 
-Inside Vercel's Firecracker microVM, `brainfs mount --daemon /workspace` attaches over kernel FUSE3 in `319.99 ms` with zero packages installed (`FOPEN_KEEP_CACHE` + local write-back staging). Native `/tmp` ext4 local writes below include `fsync`, while `brainfs` local writes return from its local write-back cache and reach Postgres durability on `brainfs flush`. Native `/vercel/sandbox` and `/tmp` files vanish when the VM exits unless you call `sandbox.snapshot()`, which stops the running VM; `brainfs flush` commits dirty inodes atomically to Postgres while keeping the VM alive:
+Inside Vercel's Firecracker microVM, `brainfs mount --daemon --auto-sync-ms 0 /workspace` attaches over kernel FUSE3 in `319.99 ms` with zero packages installed (`FOPEN_KEEP_CACHE` + local write-back staging; `--auto-sync-ms 0` isolates local write-back and explicit `flush` latency from the default `1 s` background auto-save). Native `/tmp` ext4 local writes below include `fsync`, while `brainfs` local writes return from its local write-back cache and reach Postgres durability on `brainfs flush`. Native `/vercel/sandbox` and `/tmp` files vanish when the VM exits unless you call `sandbox.snapshot()`, which stops the running VM; `brainfs flush` commits dirty inodes atomically to Postgres while keeping the VM alive:
 
 | In-VM Operation (`node:fs`) | Native Vercel `/tmp` ext4 | `brainfs` FUSE3 (`75.81 ms` WAN tunnel) | `brainfs` Co-located Gateway (`< 0.2 ms` macOS `NFSv3`) |
 | --- | ---: | ---: | ---: |

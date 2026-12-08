@@ -544,7 +544,7 @@ function startPostgresContainer(cleanup) {
   const releasePg = cleanup.register(
     "docker-postgres",
     async () => {
-      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore", env: DOCKER_ENV });
+      execFileSync("docker", ["rm", "-f", "-v", cid], { stdio: "ignore", env: DOCKER_ENV });
     },
     "containersRemoved",
   );
@@ -1113,7 +1113,9 @@ async function main() {
 
       try {
         const mt0 = performance.now();
-        execFileSync(localBin, ["mount", "--daemon", mntDir], { env: mountEnv });
+        execFileSync(localBin, ["mount", "--daemon", "--auto-sync-ms", "0", mntDir], {
+          env: mountEnv,
+        });
         results.coLocatedMount.mountAttachMs = Number((performance.now() - mt0).toFixed(2));
 
         const c0 = performance.now();
@@ -1318,7 +1320,7 @@ async function main() {
           cmd: "sh",
           args: [
             "-lc",
-            "cp /tmp/brainfs /usr/local/bin/brainfs && chmod 0755 /usr/local/bin/brainfs && mkdir -p /workspace && chmod 0777 /workspace && /usr/local/bin/brainfs mount --daemon /workspace && grep '/workspace fuse' /proc/mounts",
+            "cp /tmp/brainfs /usr/local/bin/brainfs && chmod 0755 /usr/local/bin/brainfs && mkdir -p /workspace && chmod 0777 /workspace && /usr/local/bin/brainfs mount --daemon --auto-sync-ms 0 /workspace && grep '/workspace fuse' /proc/mounts",
           ],
           sudo: true,
           env: {
