@@ -944,7 +944,11 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       await second.writeFile("other/y.txt", "v2");
       await second.commit("remote agent writes other/y.txt v2");
       m.proxy.releaseResponses("/v1/events");
-      await waitUntil(async () => (await m.read("other/y.txt")) === "v2", 8000);
+      await waitUntil(async () => (await m.read("other/y.txt")) === "v2", 8000).catch(async () => {
+        throw new Error(
+          `mount=${JSON.stringify(await m.read("other/y.txt"))} workspace=${JSON.stringify(await m.workspaceText("other/y.txt"))} status=${JSON.stringify((await m.cli("status", m.dir, "--json")).stdout)} req=${JSON.stringify(m.proxy.requests())}\n${await m.daemonLog()}`,
+        );
+      });
 
       m.proxy.releaseResponses("/v1/tree");
       await waitUntil(async () => (await m.workspaceText("a.txt")) === "a\n", 8000);

@@ -870,6 +870,38 @@ impl WorkspaceStagingDaemon {
         held
     }
 
+    /// The path that the renames in `log` moved `rel` to, or `rel` when no rename moved it.
+    fn rename_forward(log: &[(String, String)], rel: &str) -> String {
+        let mut p = rel.to_string();
+        for (from, to) in log {
+            if p == *from {
+                p = to.clone();
+            } else if let Some(rest) = p.strip_prefix(&format!("{from}/")) {
+                p = format!("{to}/{rest}");
+            }
+        }
+        p
+    }
+
+    /// Each open path that a rename moved away while a writer still held it there, with the
+    /// path the rename moved it to. A rename moves only handle counts, so a path guard (an
+    /// NFSv3 WRITE) stays on the old path. An open path that is still on disk is the file that
+    /// is open there now, so it moves nowhere.
+    fn moved_open_paths(
+        log: &[(String, String)],
+        open_paths: &[String],
+        on_disk: impl Fn(&str) -> bool,
+    ) -> Vec<(String, String)> {
+        open_paths
+            .iter()
+            .filter(|x| !on_disk(x))
+            .filter_map(|x| {
+                let to = Self::rename_forward(log, x);
+                (to != *x).then(|| (x.clone(), to))
+            })
+            .collect()
+    }
+
     /// The rename log, the open paths, the last rename sequence, and whether the log dropped a
     /// rename.
     fn rename_log_snapshot(&self) -> (Vec<(String, String)>, Vec<String>, u64, bool) {
@@ -2494,14 +2526,29 @@ impl WorkspaceStagingDaemon {
         // so its old path stays too, and the whole rename commits after the close.
         let (rename_log, open_paths, rename_seq, renames_overflowed) = self.rename_log_snapshot();
         let hold_all_tracked = renames_overflowed && !open_paths.is_empty();
+        // A writer that stays on a path a rename moved away still writes the file at the new
+        // path: the save neither reads the new path nor deletes the old path until it ends.
+        let moved_open = Self::moved_open_paths(&rename_log, &open_paths, |p| {
+            lstat_confined(&self.work_dir, p).is_ok()
+        });
+        let mut hold_open_paths = open_paths.clone();
+        hold_open_paths.extend(moved_open.iter().map(|(_, to)| to.clone()));
         let held_paths = Self::held_rename_paths(
             &rename_log,
-            &open_paths,
+            &hold_open_paths,
             |p| base.contains_key(p),
             |p| disk_files.contains(p),
         );
-        let held =
-            |rel: &str| held_paths.contains(rel) || (hold_all_tracked && base.contains_key(rel));
+        let at_or_under = |rel: &str, p: &str| {
+            rel == p || rel.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+        };
+        let held = |rel: &str| {
+            held_paths.contains(rel)
+                || (hold_all_tracked && base.contains_key(rel))
+                || moved_open
+                    .iter()
+                    .any(|(from, to)| at_or_under(rel, from) || at_or_under(rel, to))
+        };
         let mut skipped_raced_file = false;
         for (rel, b) in base.iter() {
             if held(rel) {
@@ -5304,6 +5351,42 @@ mod tests {
             held(&[("a", "b"), ("b", "a")], &["a"], &["a"], &["a"]),
             vec!["a"]
         );
+    }
+
+    #[test]
+    fn bfs_17_a_path_guard_that_a_rename_left_behind_follows_the_file() {
+        let moved = |log: &[(&str, &str)], open: &[&str], disk: &[&str]| {
+            let log: Vec<(String, String)> = log
+                .iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect();
+            let open: Vec<String> = open.iter().map(|p| p.to_string()).collect();
+            WorkspaceStagingDaemon::moved_open_paths(&log, &open, |p| disk.contains(&p))
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // G22: an NFSv3 WRITE holds dir/a.txt while dir moves to dir2.
+        assert_eq!(
+            moved(&[("dir", "dir2")], &["dir/a.txt"], &["dir2/a.txt"]),
+            vec![pair("dir/a.txt", "dir2/a.txt")]
+        );
+        // G22: the same WRITE on a file that moves a to b.
+        assert_eq!(moved(&[("a", "b")], &["a"], &["b"]), vec![pair("a", "b")]);
+        // Two renames in turn: the file is at the last name.
+        assert_eq!(
+            moved(&[("a", "b"), ("d", "e"), ("b", "e/c")], &["a"], &["e/c"]),
+            vec![pair("a", "e/c")]
+        );
+        // A rotated log: a new file is open at the old name, so nothing moves.
+        assert!(
+            moved(
+                &[("log.txt", "log.txt.1")],
+                &["log.txt"],
+                &["log.txt", "log.txt.1"]
+            )
+            .is_empty()
+        );
+        // An open path that no rename moved stays.
+        assert!(moved(&[("x", "y")], &["run.log"], &["y"]).is_empty());
     }
 
     #[test]
