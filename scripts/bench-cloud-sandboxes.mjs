@@ -13,16 +13,19 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -223,6 +226,51 @@ function resolveBinary(envVar, relPaths, hint) {
   throw new Error(`Missing binary (checked ${candidates.join(", ")}); ${hint}`);
 }
 
+function sha256File(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function ensureReleaseNativeAddon() {
+  if (process.env.BRAINFS_BENCH_ALLOW_DEBUG_NAPI === "1") {
+    return;
+  }
+  const os = platform();
+  const libName =
+    os === "darwin"
+      ? "libbrainfs_napi.dylib"
+      : os === "win32"
+        ? "brainfs_napi.dll"
+        : "libbrainfs_napi.so";
+  const rel = `target/release/${libName}`;
+  const commonRoot = resolveCommonRepoRoot();
+  let builtPath = [join(REPO_ROOT, rel), join(commonRoot, rel)].find((p) => existsSync(p)) ?? null;
+  if (!builtPath) {
+    execFileSync("cargo", ["build", "--release", "--package", "brainfs-napi", "--locked"], {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+      },
+    });
+    builtPath = join(REPO_ROOT, rel);
+  }
+  if (!existsSync(builtPath)) {
+    return;
+  }
+  const addonDest = join(REPO_ROOT, "packages/brainfs/brainfs.node");
+  if (
+    existsSync(addonDest) &&
+    statSync(addonDest).size === statSync(builtPath).size &&
+    sha256File(addonDest) === sha256File(builtPath)
+  ) {
+    return;
+  }
+  const tmpDest = `${addonDest}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+  copyFileSync(builtPath, tmpDest);
+  renameSync(tmpDest, addonDest);
+}
+
 function mountRuntimeDirFor(canonicalMountpoint) {
   const hash16 = createHash("sha256").update(canonicalMountpoint).digest("hex").slice(0, 16);
   return join(tmpdir(), `brainfs-mnt-${hash16}`);
@@ -234,7 +282,8 @@ export function createCleanupTracker() {
   const triedInDrain = new Set();
   const lateRuns = new Set();
   let nextId = 1;
-  let shuttingDown = false;
+  let signalShutdown = false;
+  let draining = false;
   let drained = false;
   let drainPromise = null;
   const stats = {
@@ -253,12 +302,21 @@ export function createCleanupTracker() {
     workspacesDeleted: 0,
   };
 
+  function markSignalShutdown() {
+    signalShutdown = true;
+  }
+
+  function isSignalShuttingDown() {
+    return signalShutdown;
+  }
+
   function isShuttingDown() {
-    return shuttingDown;
+    return signalShutdown || draining;
   }
 
   function assertAlive() {
-    if (shuttingDown) throw new Error("Benchmark interrupted by signal");
+    if (signalShutdown) throw new Error("Benchmark interrupted by signal");
+    if (draining) throw new Error("Cleanup tracker is already draining");
   }
 
   function runEntry(id) {
@@ -273,6 +331,7 @@ export function createCleanupTracker() {
           if (entry.counterKey) stats[entry.counterKey] += 1;
         } catch (err) {
           entry.promise = null;
+          entry.failedOnce = true;
           stats.failed += 1;
           stats.errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -283,7 +342,7 @@ export function createCleanupTracker() {
 
   function register(label, fn, counterKey = null) {
     const id = nextId++;
-    active.set(id, { label, fn, counterKey, promise: null });
+    active.set(id, { label, fn, counterKey, promise: null, failedOnce: false });
     stats.pending = active.size;
     if (drained) {
       const p = runEntry(id).finally(() => lateRuns.delete(p));
@@ -331,14 +390,16 @@ export function createCleanupTracker() {
       }
       return;
     }
-    shuttingDown = true;
+    draining = true;
     drainPromise = (async () => {
       while (true) {
         if (inFlight.size > 0) {
           await Promise.allSettled([...inFlight]);
           continue;
         }
-        const nextBatch = [...active.keys()].reverse().filter((id) => !triedInDrain.has(id));
+        const nextBatch = [...active.keys()]
+          .reverse()
+          .filter((id) => !triedInDrain.has(id) && !active.get(id)?.failedOnce);
         if (nextBatch.length === 0) {
           if (inFlight.size > 0) continue;
           break;
@@ -356,7 +417,17 @@ export function createCleanupTracker() {
     return drainPromise;
   }
 
-  return { register, acquire, drainAll, trackInFlight, assertAlive, isShuttingDown, stats };
+  return {
+    register,
+    acquire,
+    drainAll,
+    trackInFlight,
+    assertAlive,
+    markSignalShutdown,
+    isSignalShuttingDown,
+    isShuttingDown,
+    stats,
+  };
 }
 
 function sleep(ms) {
@@ -796,7 +867,102 @@ async function defaultProbeTcpClosed(port) {
   });
 }
 
+export function isVercelNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  const status =
+    err.response?.status ?? err.response?.statusCode ?? err.status ?? err.statusCode ?? null;
+  return status === 404;
+}
+
+export function isModalNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (typeof err.code === "number") {
+    return err.code === 5;
+  }
+  return err.constructor?.name === "NotFoundError";
+}
+
+function isPermanentAuthError(err) {
+  if (!err || typeof err !== "object") return false;
+  const httpStatus =
+    err.response?.status ?? err.response?.statusCode ?? err.status ?? err.statusCode ?? null;
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  if (typeof err.code === "number" && (err.code === 7 || err.code === 16)) return true;
+  return false;
+}
+
+export async function deleteModalVolumeById(modalClient, volumeId, opts = {}) {
+  if (!volumeId) return;
+  const maxAttempts = opts.maxAttempts ?? 3;
+  const retryDelayMs = opts.retryDelayMs ?? 250;
+  const sleepImpl = opts.sleep ?? sleep;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await modalClient.cpClient.volumeDelete({ volumeId });
+      return;
+    } catch (err) {
+      if (isModalNotFoundError(err)) return;
+      lastErr = err;
+      if (isPermanentAuthError(err) || attempt === maxAttempts) {
+        throw err;
+      }
+      await sleepImpl(retryDelayMs);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
+export function createLiveProviderCleanupProbes({
+  VercelSandbox,
+  VercelSnapshot,
+  vercelCreds,
+  modalClient,
+}) {
+  return {
+    getVercelSandboxStatus: async (sandboxId) => {
+      try {
+        const sb = await VercelSandbox.get({ ...vercelCreds, sandboxId });
+        return sb.status;
+      } catch (err) {
+        if (isVercelNotFoundError(err)) return "not_found";
+        throw err;
+      }
+    },
+    getVercelSnapshotStatus: async (snapshotId) => {
+      try {
+        const snap = await VercelSnapshot.get({ ...vercelCreds, snapshotId });
+        return snap.status;
+      } catch (err) {
+        if (isVercelNotFoundError(err)) return "not_found";
+        throw err;
+      }
+    },
+    pollModalSandbox: async (sandboxId) => {
+      try {
+        const sb = await modalClient.sandboxes.fromId(sandboxId);
+        return await sb.poll();
+      } catch (err) {
+        if (isModalNotFoundError(err)) return -1;
+        throw err;
+      }
+    },
+    getModalVolumeState: async (volumeId) => {
+      try {
+        await modalClient.cpClient.volumeGetById({ volumeId });
+        return "present";
+      } catch (err) {
+        if (isModalNotFoundError(err)) return "not_found";
+        throw err;
+      }
+    },
+  };
+}
+
 export async function verifyExternalResourceCleanup(resources, probes = {}) {
+  const pollTimeoutMs = probes.pollTimeoutMs ?? 15_000;
+  const pollIntervalMs = probes.pollIntervalMs ?? 400;
+  const sleepImpl = probes.sleep ?? sleep;
   const checkContainerAlive =
     probes.isContainerPresent ??
     (async (containerId) => {
@@ -828,6 +994,31 @@ export async function verifyExternalResourceCleanup(resources, probes = {}) {
   const getVercelSandboxStatus = probes.getVercelSandboxStatus ?? null;
   const getVercelSnapshotStatus = probes.getVercelSnapshotStatus ?? null;
   const pollModalSandbox = probes.pollModalSandbox ?? null;
+  const getModalVolumeState = probes.getModalVolumeState ?? null;
+
+  async function pollUntilTerminal(stepFn, isDone, buildIncompleteError) {
+    const deadline = Date.now() + pollTimeoutMs;
+    let lastValue;
+    let hasValue = false;
+    while (true) {
+      try {
+        lastValue = await stepFn();
+        hasValue = true;
+        if (isDone(lastValue)) {
+          return lastValue;
+        }
+      } catch (err) {
+        if (isPermanentAuthError(err) || Date.now() + pollIntervalMs >= deadline) {
+          throw err;
+        }
+      }
+      if (Date.now() + pollIntervalMs >= deadline) {
+        break;
+      }
+      await sleepImpl(pollIntervalMs);
+    }
+    throw buildIncompleteError(hasValue ? lastValue : "unknown");
+  }
 
   if (resources.containerId) {
     if (await checkContainerAlive(resources.containerId)) {
@@ -860,65 +1051,54 @@ export async function verifyExternalResourceCleanup(resources, probes = {}) {
       throw new Error("Missing getVercelSandboxStatus probe for Vercel sandbox verification");
     }
     for (const sandboxId of resources.vercelSandboxIds) {
-      const deadline = Date.now() + 15_000;
-      let status = "running";
-      while (Date.now() < deadline) {
-        status = await getVercelSandboxStatus(sandboxId);
-        if (
+      await pollUntilTerminal(
+        () => getVercelSandboxStatus(sandboxId),
+        (status) =>
           status === "stopped" ||
           status === "aborted" ||
           status === "failed" ||
-          status === "not_found"
-        ) {
-          break;
-        }
-        await sleep(400);
-      }
-      if (
-        status !== "stopped" &&
-        status !== "aborted" &&
-        status !== "failed" &&
-        status !== "not_found"
-      ) {
-        throw new Error(`Vercel sandbox ${sandboxId} remained in active status '${status}'`);
-      }
+          status === "not_found",
+        (status) => new Error(`Vercel sandbox ${sandboxId} remained in active status '${status}'`),
+      );
     }
   }
   if (resources.vercelSnapshotId) {
     if (!getVercelSnapshotStatus) {
       throw new Error("Missing getVercelSnapshotStatus probe for Vercel snapshot verification");
     }
-    const deadline = Date.now() + 15_000;
-    let snapStatus = "created";
-    while (Date.now() < deadline) {
-      snapStatus = await getVercelSnapshotStatus(resources.vercelSnapshotId);
-      if (snapStatus === "deleted" || snapStatus === "not_found") {
-        break;
-      }
-      await sleep(400);
-    }
-    if (snapStatus !== "deleted" && snapStatus !== "not_found") {
-      throw new Error(
-        `Vercel snapshot ${resources.vercelSnapshotId} remained in status '${snapStatus}'`,
-      );
-    }
+    await pollUntilTerminal(
+      () => getVercelSnapshotStatus(resources.vercelSnapshotId),
+      (snapStatus) => snapStatus === "deleted" || snapStatus === "not_found",
+      (snapStatus) =>
+        new Error(
+          `Vercel snapshot ${resources.vercelSnapshotId} remained in status '${snapStatus}'`,
+        ),
+    );
   }
   if (Array.isArray(resources.modalSandboxIds) && resources.modalSandboxIds.length > 0) {
     if (!pollModalSandbox) {
       throw new Error("Missing pollModalSandbox probe for Modal sandbox verification");
     }
     for (const sandboxId of resources.modalSandboxIds) {
-      const deadline = Date.now() + 15_000;
-      let exitCode = null;
-      while (Date.now() < deadline) {
-        exitCode = await pollModalSandbox(sandboxId);
-        if (exitCode !== null) break;
-        await sleep(400);
-      }
-      if (exitCode === null) {
-        throw new Error(`Modal sandbox ${sandboxId} is still running (poll() === null)`);
-      }
+      await pollUntilTerminal(
+        () => pollModalSandbox(sandboxId),
+        (exitCode) => exitCode !== null,
+        () => new Error(`Modal sandbox ${sandboxId} is still running (poll() === null)`),
+      );
     }
+  }
+  if (resources.modalVolumeId) {
+    if (!getModalVolumeState) {
+      throw new Error("Missing getModalVolumeState probe for Modal volume verification");
+    }
+    await pollUntilTerminal(
+      () => getModalVolumeState(resources.modalVolumeId),
+      (volState) => volState === "not_found",
+      (volState) =>
+        new Error(
+          `Modal ephemeral volume ${resources.modalVolumeId} still exists after cleanup (${volState})`,
+        ),
+    );
   }
 }
 
@@ -1213,6 +1393,7 @@ async function main() {
     return;
   }
 
+  ensureReleaseNativeAddon();
   const [{ BrainFs }, { createGatewayHandler, mintGatewayToken }] = await Promise.all([
     import("brainfs"),
     import("brainfs/gateway"),
@@ -1224,6 +1405,7 @@ async function main() {
   for (const sig of SIGNAL_HANDLERS) {
     const exitCode = sig === "SIGINT" ? 130 : 143;
     process.on(sig, () => {
+      cleanup.markSignalShutdown();
       if (signalDrainStarted) {
         console.error(
           `Signal ${sig} received while draining resources; waiting for active teardown to finish...`,
@@ -1265,6 +1447,7 @@ async function main() {
       vercelSandboxIds: [],
       vercelSnapshotId: null,
       modalSandboxIds: [],
+      modalVolumeId: null,
     },
     cleanup: cleanup.stats,
   };
@@ -1864,11 +2047,13 @@ async function main() {
           () => modal.volumes.ephemeral(),
           async (volume) => {
             volume.closeEphemeral();
+            await deleteModalVolumeById(modal, volume.volumeId);
           },
           "modalVolumesClosed",
         );
         const vol = acquiredVol.resource;
         releaseVol = acquiredVol.release;
+        results.resources.modalVolumeId = vol.volumeId;
 
         const guestPyScript = buildInGuestPythonBench(opts.iters, opts.warmup, opts.batchIters);
 
@@ -2104,15 +2289,27 @@ function isDirectCliInvocation() {
   }
 }
 
+export function handleCliError(
+  err,
+  cleanup,
+  io = {
+    error: (...args) => console.error(...args),
+    exit: (code) => process.exit(code),
+  },
+) {
+  if (cleanup?.isSignalShuttingDown()) {
+    if (!(err instanceof Error && err.message.includes("aborted due to shutdown"))) {
+      io.error(err);
+    }
+    return;
+  }
+  io.error(err);
+  if (cleanup && cleanup.stats.errors.length > 0) {
+    io.error(`Cleanup errors: ${cleanup.stats.errors.join("; ")}`);
+  }
+  io.exit(1);
+}
+
 if (isDirectCliInvocation()) {
-  main().catch((err) => {
-    if (activeCleanup?.isShuttingDown()) {
-      return;
-    }
-    console.error(err);
-    if (activeCleanup && activeCleanup.stats.errors.length > 0) {
-      console.error(`Cleanup errors: ${activeCleanup.stats.errors.join("; ")}`);
-    }
-    process.exit(1);
-  });
+  main().catch((err) => handleCliError(err, activeCleanup));
 }

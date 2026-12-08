@@ -40,6 +40,8 @@ interface CleanupTracker {
   drainAll: () => Promise<void>;
   trackInFlight: <T>(factory: () => Promise<T> | T) => Promise<T>;
   assertAlive: () => void;
+  markSignalShutdown: () => void;
+  isSignalShuttingDown: () => boolean;
   isShuttingDown: () => boolean;
   stats: CleanupStats;
 }
@@ -49,6 +51,32 @@ interface BenchCloudModule {
   parseArgs: (argv: string[]) => Record<string, unknown>;
   formatLatencyMs: (ms: number) => number;
   createCleanupTracker: () => CleanupTracker;
+  isVercelNotFoundError: (err: unknown) => boolean;
+  isModalNotFoundError: (err: unknown) => boolean;
+  deleteModalVolumeById: (
+    modalClient: { cpClient: { volumeDelete: (req: { volumeId: string }) => Promise<unknown> } },
+    volumeId: string | null | undefined,
+    opts?: { maxAttempts?: number; retryDelayMs?: number; sleep?: (ms: number) => Promise<void> },
+  ) => Promise<void>;
+  createLiveProviderCleanupProbes: (deps: {
+    VercelSandbox: { get: (opts: Record<string, unknown>) => Promise<{ status: string }> };
+    VercelSnapshot: { get: (opts: Record<string, unknown>) => Promise<{ status: string }> };
+    vercelCreds: Record<string, string>;
+    modalClient: {
+      sandboxes: { fromId: (id: string) => Promise<{ poll: () => Promise<number | null> }> };
+      cpClient: { volumeGetById: (req: { volumeId: string }) => Promise<unknown> };
+    };
+  }) => {
+    getVercelSandboxStatus: (id: string) => Promise<string>;
+    getVercelSnapshotStatus: (id: string) => Promise<string>;
+    pollModalSandbox: (id: string) => Promise<number | null>;
+    getModalVolumeState: (id: string) => Promise<string>;
+  };
+  handleCliError: (
+    err: unknown,
+    cleanup: CleanupTracker | null,
+    io?: { error: (...args: unknown[]) => void; exit: (code: number) => void },
+  ) => void;
   benchAsync: (
     iters: number,
     warmup: number,
@@ -98,8 +126,12 @@ interface BenchCloudModule {
       vercelSandboxIds?: string[];
       vercelSnapshotId?: string | null;
       modalSandboxIds?: string[];
+      modalVolumeId?: string | null;
     },
     probes?: {
+      pollTimeoutMs?: number;
+      pollIntervalMs?: number;
+      sleep?: (ms: number) => Promise<void>;
       isContainerPresent?: (id: string) => Promise<boolean>;
       assertTcpPortClosed?: (port: number) => Promise<void>;
       readMountTable?: () => Promise<string>;
@@ -108,6 +140,7 @@ interface BenchCloudModule {
       getVercelSandboxStatus?: (id: string) => Promise<string>;
       getVercelSnapshotStatus?: (id: string) => Promise<string>;
       pollModalSandbox?: (id: string) => Promise<number | null>;
+      getModalVolumeState?: (id: string) => Promise<string>;
     },
   ) => Promise<void>;
 }
@@ -279,6 +312,7 @@ appendFileSync(logFile, JSON.stringify(entries) + "\\n");
       "vercelSandboxesStopped",
     );
 
+    cleanup.markSignalShutdown();
     const drainPromise = cleanup.drainAll();
     if (resolveCreate) {
       (resolveCreate as (value: { id: string }) => void)({ id: "sbx_mid_signal" });
@@ -299,11 +333,237 @@ appendFileSync(logFile, JSON.stringify(entries) + "\\n");
     await cleanup.drainAll();
     expect(lateCleaned).toBe(true);
     expect(cleanup.stats.pending).toBe(0);
+    expect(cleanup.isShuttingDown()).toBe(true);
+    expect(cleanup.isSignalShuttingDown()).toBe(true);
 
-    // Repeated signals wait for active drain instead of calling process.exit immediately, and main().catch honors isShuttingDown()
+    // Repeated signals wait for active drain instead of calling process.exit immediately, and main().catch delegates to handleCliError
     const src = readFileSync(BENCH_SCRIPT_PATH, "utf8");
-    expect(src).toContain("activeCleanup?.isShuttingDown()");
+    expect(src).toContain("cleanup?.isSignalShuttingDown()");
     expect(src).not.toMatch(/if\s*\(\s*signalDrainStarted\s*\)\s*\{\s*process\.exit/);
+  });
+
+  it("exits non-zero with stderr output on benchmark or cleanup failure after finally drainAll() while preserving signal shutdown suppression", async () => {
+    const mod = await loadBenchModule();
+
+    // 1. Unit contract: after normal finally { await cleanup.drainAll(); }, handleCliError logs and exits 1
+    const normalCleanup = mod.createCleanupTracker();
+    let releaseCalls = 0;
+    const releaseBroken = normalCleanup.register("broken-teardown", async () => {
+      releaseCalls += 1;
+      throw new Error("simulated teardown failure");
+    });
+    await releaseBroken();
+    await normalCleanup.drainAll();
+    // Entry that already failed once during explicit release is not re-invoked during drainAll
+    expect(releaseCalls).toBe(1);
+    expect(normalCleanup.stats.failed).toBe(1);
+    expect(normalCleanup.isShuttingDown()).toBe(true);
+    expect(normalCleanup.isSignalShuttingDown()).toBe(false);
+
+    const loggedErrors: string[] = [];
+    const exitCodes: number[] = [];
+    mod.handleCliError(
+      new Error("Resource cleanup incomplete (pending=0, failed=1): broken-teardown"),
+      normalCleanup,
+      {
+        error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+        exit: (code) => exitCodes.push(code),
+      },
+    );
+    expect(exitCodes).toEqual([1]);
+    expect(loggedErrors.join("\n")).toContain("Resource cleanup incomplete");
+    expect(loggedErrors.join("\n")).toContain("Cleanup errors:");
+
+    // 2. Signal shutdown contract: when markSignalShutdown() ran, handleCliError defers process.exit to the signal handler
+    const sigCleanup = mod.createCleanupTracker();
+    sigCleanup.markSignalShutdown();
+    await sigCleanup.drainAll();
+    const sigExits: number[] = [];
+    const sigLogs: string[] = [];
+    mod.handleCliError(new Error("aborted due to shutdown"), sigCleanup, {
+      error: (...args) => sigLogs.push(args.map(String).join(" ")),
+      exit: (code) => sigExits.push(code),
+    });
+    expect(sigExits).toEqual([]);
+    expect(sigLogs).toEqual([]);
+
+    // 3. Real CLI child-process contract: failing after activeCleanup creation + finally { await cleanup.drainAll(); } exits 1 with stderr
+    const cliRun = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveRun) => {
+        const child = spawn(
+          process.execPath,
+          [
+            BENCH_SCRIPT_PATH,
+            "--only",
+            "brainfsHost",
+            "--db-url",
+            "postgresql://127.0.0.1:1/nonexistent",
+          ],
+          {
+            cwd: REPO_ROOT,
+            env: {
+              ...process.env,
+              BRAINFS_BENCH_ALLOW_DEBUG_NAPI: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => {
+          stdout += String(d);
+        });
+        child.stderr.on("data", (d) => {
+          stderr += String(d);
+        });
+        child.on("close", (code) => resolveRun({ code, stdout, stderr }));
+      },
+    );
+    expect(cliRun.code).toBe(1);
+    expect(cliRun.stderr.trim().length).toBeGreaterThan(0);
+  });
+
+  it("distinguishes provider 404/NOT_FOUND from 401/503/UNAVAILABLE and verifies ephemeral Modal volume deletion", async () => {
+    const mod = await loadBenchModule();
+
+    // Strict classifier checks: never substring-match Error.message
+    expect(mod.isVercelNotFoundError({ response: { status: 404 } })).toBe(true);
+    expect(mod.isVercelNotFoundError({ status: 404 })).toBe(true);
+    expect(mod.isVercelNotFoundError({ response: { status: 401 } })).toBe(false);
+    expect(mod.isVercelNotFoundError({ response: { status: 503 } })).toBe(false);
+    expect(mod.isVercelNotFoundError(new Error("404 not found"))).toBe(false);
+
+    expect(mod.isModalNotFoundError({ code: 5, details: "No Volume found" })).toBe(true);
+    expect(mod.isModalNotFoundError({ code: 14, details: "UNAVAILABLE" })).toBe(false);
+    expect(mod.isModalNotFoundError({ code: 16, details: "UNAUTHENTICATED" })).toBe(false);
+    expect(mod.isModalNotFoundError(new Error("No Volume with ID not found"))).toBe(false);
+
+    // deleteModalVolumeById retries transient errors while open and ignores NOT_FOUND (code 5)
+    let deleteAttempts = 0;
+    await mod.deleteModalVolumeById(
+      {
+        cpClient: {
+          volumeDelete: async () => {
+            deleteAttempts += 1;
+            if (deleteAttempts === 1) {
+              throw Object.assign(new Error("transient unavailable"), { code: 14 });
+            }
+            throw Object.assign(new Error("already gone"), { code: 5 });
+          },
+        },
+      },
+      "vol-ephemeral-1",
+      { retryDelayMs: 1, sleep: async () => {} },
+    );
+    expect(deleteAttempts).toBe(2);
+
+    // Live provider probe factory + verifyExternalResourceCleanup reject 401, 503, gRPC 14, and surviving Modal volumes
+    const authFailProbes = mod.createLiveProviderCleanupProbes({
+      VercelSandbox: {
+        get: async () => {
+          throw Object.assign(new Error("Unauthorized"), { response: { status: 401 } });
+        },
+      },
+      VercelSnapshot: {
+        get: async () => ({ status: "deleted" }),
+      },
+      vercelCreds: { token: "expired" },
+      modalClient: {
+        sandboxes: { fromId: async () => ({ poll: async () => 0 }) },
+        cpClient: { volumeGetById: async () => ({}) },
+      },
+    });
+    await expect(
+      mod.verifyExternalResourceCleanup(
+        { vercelSandboxIds: ["sbx_auth_fail"] },
+        { ...authFailProbes, pollTimeoutMs: 50, pollIntervalMs: 10, sleep: async () => {} },
+      ),
+    ).rejects.toThrow("Unauthorized");
+
+    const modalUnavailableProbes = mod.createLiveProviderCleanupProbes({
+      VercelSandbox: { get: async () => ({ status: "stopped" }) },
+      VercelSnapshot: { get: async () => ({ status: "deleted" }) },
+      vercelCreds: { token: "ok" },
+      modalClient: {
+        sandboxes: {
+          fromId: async () => {
+            throw Object.assign(new Error("Modal RPC unavailable"), { code: 14 });
+          },
+        },
+        cpClient: { volumeGetById: async () => ({}) },
+      },
+    });
+    await expect(
+      mod.verifyExternalResourceCleanup(
+        { modalSandboxIds: ["sb-unavailable"] },
+        {
+          ...modalUnavailableProbes,
+          pollTimeoutMs: 25,
+          pollIntervalMs: 10,
+          sleep: async (ms) => new Promise((r) => setTimeout(r, ms)),
+        },
+      ),
+    ).rejects.toThrow("Modal RPC unavailable");
+
+    // Surviving Modal volume ("present") fails verification
+    const leakedVolumeProbes = mod.createLiveProviderCleanupProbes({
+      VercelSandbox: { get: async () => ({ status: "stopped" }) },
+      VercelSnapshot: { get: async () => ({ status: "deleted" }) },
+      vercelCreds: { token: "ok" },
+      modalClient: {
+        sandboxes: { fromId: async () => ({ poll: async () => 0 }) },
+        cpClient: { volumeGetById: async () => ({ volumeId: "vo-leaked" }) },
+      },
+    });
+    await expect(
+      mod.verifyExternalResourceCleanup(
+        { modalVolumeId: "vo-leaked" },
+        {
+          ...leakedVolumeProbes,
+          pollTimeoutMs: 25,
+          pollIntervalMs: 10,
+          sleep: async (ms) => new Promise((r) => setTimeout(r, ms)),
+        },
+      ),
+    ).rejects.toThrow(/Modal ephemeral volume vo-leaked still exists/i);
+
+    // Confirmed 404 + Modal gRPC code 5 NOT_FOUND resolves cleanly across all 4 cloud resource types
+    const confirmedGoneProbes = mod.createLiveProviderCleanupProbes({
+      VercelSandbox: {
+        get: async () => {
+          throw Object.assign(new Error("Sandbox not found"), { response: { status: 404 } });
+        },
+      },
+      VercelSnapshot: {
+        get: async () => {
+          throw Object.assign(new Error("Snapshot not found"), { response: { status: 404 } });
+        },
+      },
+      vercelCreds: { token: "ok" },
+      modalClient: {
+        sandboxes: {
+          fromId: async () => {
+            throw Object.assign(new Error("Sandbox not found"), { code: 5 });
+          },
+        },
+        cpClient: {
+          volumeGetById: async () => {
+            throw Object.assign(new Error("No Volume with ID 'vo-gone' found"), { code: 5 });
+          },
+        },
+      },
+    });
+    await expect(
+      mod.verifyExternalResourceCleanup(
+        {
+          vercelSandboxIds: ["sbx_gone"],
+          vercelSnapshotId: "snap_gone",
+          modalSandboxIds: ["sb-gone"],
+          modalVolumeId: "vo-gone",
+        },
+        confirmedGoneProbes,
+      ),
+    ).resolves.toBeUndefined();
   });
 
   it("waits past 15s for slow in-flight cloud creations during drainAll without abandoning teardown", async () => {

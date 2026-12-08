@@ -1422,13 +1422,26 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
           vercelSandboxIds?: string[];
           vercelSnapshotId?: string | null;
           modalSandboxIds?: string[];
+          modalVolumeId?: string | null;
         },
         probes?: {
           getVercelSandboxStatus?: (id: string) => Promise<string>;
           getVercelSnapshotStatus?: (id: string) => Promise<string>;
           pollModalSandbox?: (id: string) => Promise<number | null>;
+          getModalVolumeState?: (id: string) => Promise<string>;
         },
       ) => Promise<void>;
+      createLiveProviderCleanupProbes: (deps: {
+        VercelSandbox: typeof VercelSandbox;
+        VercelSnapshot: typeof VercelSnapshot;
+        vercelCreds: Record<string, string>;
+        modalClient: ModalClient;
+      }) => {
+        getVercelSandboxStatus: (id: string) => Promise<string>;
+        getVercelSnapshotStatus: (id: string) => Promise<string>;
+        pollModalSandbox: (id: string) => Promise<number | null>;
+        getModalVolumeState: (id: string) => Promise<string>;
+      };
       resolveVercelCredentials: () => Promise<Record<string, string>>;
       resolveModalClient: (ModalCtor: typeof ModalClient) => ModalClient;
     }
@@ -1506,7 +1519,11 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       ).rejects.toThrow();
 
       // Spawn --only brainfsHost without --db-url, wait for its ephemeral Postgres container, then send SIGTERM
-      const envWithoutDb: NodeJS.ProcessEnv = { ...DOCKER_ENV, BRAINFS_BENCH_DATABASE_URL: "" };
+      const envWithoutDb: NodeJS.ProcessEnv = {
+        ...DOCKER_ENV,
+        BRAINFS_BENCH_DATABASE_URL: "",
+        BRAINFS_BENCH_ALLOW_DEBUG_NAPI: "1",
+      };
       const beforeContainers = new Set(listBenchContainers());
       let leakedAfterSignal: string[] = [];
 
@@ -1582,6 +1599,7 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
             vercelSandboxIds: string[];
             vercelSnapshotId: string | null;
             modalSandboxIds: string[];
+            modalVolumeId: string | null;
           };
           cleanup: {
             pending: number;
@@ -1650,37 +1668,21 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(report.resources.vercelSandboxIds.length).toBeGreaterThanOrEqual(2);
         expect(report.resources.vercelSnapshotId).toBeTruthy();
         expect(report.resources.modalSandboxIds.length).toBeGreaterThanOrEqual(2);
+        expect(report.resources.modalVolumeId).toBeTruthy();
 
         const vercelCreds = await helpers.resolveVercelCredentials();
         const modalClient = helpers.resolveModalClient(ModalClient);
         modalVerifyClient = modalClient;
 
-        await helpers.verifyExternalResourceCleanup(report.resources, {
-          getVercelSandboxStatus: async (sandboxId) => {
-            try {
-              const sb = await VercelSandbox.get({ ...vercelCreds, sandboxId });
-              return sb.status;
-            } catch {
-              return "not_found";
-            }
-          },
-          getVercelSnapshotStatus: async (snapshotId) => {
-            try {
-              const snap = await VercelSnapshot.get({ ...vercelCreds, snapshotId });
-              return snap.status;
-            } catch {
-              return "not_found";
-            }
-          },
-          pollModalSandbox: async (sandboxId) => {
-            try {
-              const sb = await modalClient.sandboxes.fromId(sandboxId);
-              return await sb.poll();
-            } catch {
-              return -1;
-            }
-          },
-        });
+        await helpers.verifyExternalResourceCleanup(
+          report.resources,
+          helpers.createLiveProviderCleanupProbes({
+            VercelSandbox,
+            VercelSnapshot,
+            vercelCreds,
+            modalClient,
+          }),
+        );
 
         expect(report.brainfsHost.warmOpenTurnMs.p50).toBeGreaterThan(0);
         expect(report.brainfsHost.read1_4k.p50).toBeGreaterThan(0);
