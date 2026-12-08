@@ -1479,6 +1479,145 @@ describe("BFS-9 Postgres row-level security", () => {
     });
   });
 
+  describe("R3b: blob pins stay global and admin-only under RLS", () => {
+    const DB = "rls_pins";
+    let url = "";
+    let tenantPinsUrl = "";
+    let gcPinsUrl = "";
+    let ungrantedPinsUrl = "";
+    const objects = new InMemoryObjectStore();
+
+    beforeAll(async () => {
+      await ensureMainFixture();
+      await createDatabase(main, DB, "migrator");
+      url = roleUrl(main, "migrator", DB);
+      tenantPinsUrl = roleUrl(main, "tenant_app", DB);
+      gcPinsUrl = roleUrl(main, "gc_worker", DB);
+      ungrantedPinsUrl = roleUrl(main, "ungranted", DB);
+      cliMigrate(url, ["--with-rls"]);
+    });
+
+    const open = (ws: string, conn: string) =>
+      BrainFs.open({ workspaceId: ws, databaseUrl: conn, objectStore: objects });
+
+    it("BFS-9 AC7.9: fs_blob_pins has no row-level security and no privilege outside brainfs_admin", async () => {
+      const su = superUrl(main, DB);
+      const rel = await sql(
+        su,
+        "SELECT relrowsecurity, pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'fs_blob_pins' AND relkind = 'r'",
+      );
+      expect(rel).toEqual([{ relrowsecurity: false, owner: "brainfs_admin" }]);
+      const acl = await sql(
+        su,
+        `SELECT count(*)::int AS n FROM pg_class c
+           CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) x
+          WHERE c.relname = 'fs_blob_pins' AND pg_get_userbyid(x.grantee) <> 'brainfs_admin'`,
+      );
+      expect(acl[0]?.n).toBe(0);
+      const definers = await sql(
+        su,
+        `SELECT proname, prosecdef FROM pg_proc
+          WHERE proname IN ('_brainfs_definer_pin_blobs', '_brainfs_definer_stage_pinned_blobs',
+                            '_brainfs_definer_unpin_blobs', '_brainfs_definer_unpin_scope',
+                            '_brainfs_definer_list_pinned_blobs', '_brainfs_definer_read_pinned_blob')
+          ORDER BY proname`,
+      );
+      expect(definers).toHaveLength(6);
+      expect(definers.every((r) => r.prosecdef === true)).toBe(true);
+      await withClient(url, async (c) => {
+        for (const [stmt, params] of [
+          ["SELECT * FROM fs_blob_pins", []],
+          ["INSERT INTO fs_blob_pins (scope_id, sha256) VALUES ('s', $1)", ["a".repeat(64)]],
+          ["DELETE FROM fs_blob_pins", []],
+        ] as const) {
+          await c.query("BEGIN");
+          await c.query("SET LOCAL ROLE brainfs_app");
+          await expectSqlState(c.query(stmt, [...params]), "42501");
+          await c.query("ROLLBACK");
+        }
+      });
+    });
+
+    it("BFS-9 AC7.10: a brainfs_app login pins, lists, reads, stages, and unpins through the RPCs", async () => {
+      const bytes = patternBytes(300_000, 901);
+      const sha = sha256Hex(bytes);
+      const kernos = await open("kernos-pins", tenantPinsUrl);
+      await kernos.writeFile("pinned.bin", bytes);
+      expect(await kernos.pinBlobs("kernos-scope", [sha])).toMatchObject({ pinned: 1 });
+      const list = await kernos.listPinnedBlobs("kernos-scope");
+      expect(list.map((p) => p.sha256)).toEqual([sha]);
+      expect((await kernos.readPinnedBlob("kernos-scope", sha)).equals(bytes)).toBe(true);
+
+      const outsider = await open("outsider-pins", tenantPinsUrl);
+      // A workspace that never referenced the digest cannot pin it under a scope of its own.
+      await expect(outsider.pinBlobs("outsider-scope", [sha])).rejects.toMatchObject({
+        code: "blob_not_found",
+      });
+      expect(await outsider.stagePinnedBlobs("kernos-scope", [sha])).toMatchObject({ staged: 1 });
+      expect(await kernos.unpinScope("kernos-scope")).toMatchObject({ unpinned: 1 });
+      expect(await kernos.listPinnedBlobs("kernos-scope")).toEqual([]);
+    });
+
+    it("BFS-9 AC7.11: pin helpers refuse a login without brainfs_app and a workspace that is not the active context", async () => {
+      await withClient(ungrantedPinsUrl, async (c) => {
+        const err = await expectSqlState(
+          c.query("SELECT app_list_pinned_blobs('kernos-scope', NULL, 10)"),
+          "42501",
+        );
+        expect(err.message).toContain("GRANT brainfs_app TO");
+        await expectSqlState(
+          c.query("SELECT * FROM app_read_pinned_blob('kernos-scope', $1)", ["a".repeat(64)]),
+          "42501",
+        );
+      });
+      await withClient(tenantPinsUrl, async (c) => {
+        // NOINHERIT: the login itself holds no EXECUTE on the definer helpers.
+        await expectSqlState(
+          c.query("SELECT _brainfs_definer_list_pinned_blobs('kernos-scope', NULL, 10)"),
+          "42501",
+        );
+        await c.query("BEGIN");
+        await c.query("SET LOCAL ROLE brainfs_app");
+        await c.query("SELECT set_config('app.workspace_id', 'outsider-pins', true)");
+        await expectSqlState(
+          c.query("SELECT _brainfs_definer_pin_blobs('kernos-pins', 'x-scope', ARRAY[$1])", [
+            "a".repeat(64),
+          ]),
+          "42501",
+        );
+        await c.query("ROLLBACK");
+      });
+    });
+
+    it("BFS-9 AC7.12: gcBlobs as brainfs_admin keeps a pinned blob and reclaims it once unpinned", async () => {
+      for (const [n, size] of [
+        [1, 4_096],
+        [2, 300_000],
+      ] as const) {
+        const bytes = patternBytes(size, 950 + n);
+        const sha = sha256Hex(bytes);
+        const ws = `kernos-pingc${n}`;
+        const writer = await open(ws, tenantPinsUrl);
+        await writer.writeFile("keep.bin", bytes);
+        await writer.pinBlobs(`gc-scope-${n}`, [sha]);
+        const del = writer.beginTurn({ sessionId: "pins", turnId: `del-${n}` });
+        await del.deleteFile("keep.bin");
+        await del.commit("delete pinned file");
+        const gc = await open(ws, gcPinsUrl);
+        const kept = await gc.gcBlobs({ retainCommits: 0 });
+        expect(kept.deletedBlobs).not.toContain(sha);
+        expect((await writer.readPinnedBlob(`gc-scope-${n}`, sha)).equals(bytes)).toBe(true);
+        await writer.unpinBlobs(`gc-scope-${n}`, [sha]);
+        const reclaimed = await gc.gcBlobs({ retainCommits: 0 });
+        expect(reclaimed.deletedBlobs).toContain(sha);
+        const rows = await sql(superUrl(main, DB), "SELECT 1 FROM fs_blobs WHERE sha256 = $1", [
+          sha,
+        ]);
+        expect(rows).toHaveLength(0);
+      }
+    });
+  });
+
   describe("R4: garbage collection under brainfs_admin", () => {
     const DB = "rls_gc";
     let url = "";

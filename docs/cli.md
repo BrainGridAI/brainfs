@@ -20,7 +20,7 @@ The `brainfs` binary operates in two modes:
 
 ### Database and gateway administration
 
-- `brainfs migrate [--with-search]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql`, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed).
+- `brainfs migrate [--with-search] [--with-rls]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql` and the always-applied migrations, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed) and prints `{"ok":true,"withSearch":true,"withRls":true,"rlsEnabled":true}`. `--with-rls` (Postgres 16+) creates the roles `brainfs_app` and `brainfs_admin` and the row-level security policy `brainfs_workspace_isolation` on the 8 workspace tables; `rlsEnabled` stays `true` on every later `migrate`. With RLS on, inspect tenant rows by hand with `BEGIN; SET LOCAL ROLE brainfs_admin; ... COMMIT;`.
 - `brainfs serve [--listen 127.0.0.1:7480] --secret <SECRET> [--max-workspace-bytes 10737418240]`: runs the standalone Axum HTTP + SSE Mount Gateway (`BRAINFS_LISTEN` and `BRAINFS_SECRET` also accepted).
 - `brainfs token mint --secret <SECRET> --workspace <ID> [--session <SID>] [--read-root /] [--allow-write /] [--deny-write /.locked] [--ttl-secs 900] [--max-session-secs 28800] [--json]`: registers a gateway session and prints its token bundle.
 - `brainfs token revoke --workspace <ID> --session <SID>`: revokes an active gateway session immediately.
@@ -50,6 +50,7 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 |---|---|---|
 | `--daemon` | `false` | Detaches the mount or sync supervisor in the background and waits until `<MOUNTPOINT>` and its control socket are ready. |
 | `--auto` | `false` | Probes kernel mount support first; on `ENOENT`, `EPERM`, or `ENOSYS`, falls back automatically to `brainfs sync --watch` on the same directory. |
+| `--auto-sync-ms <MS>` | `1000` | On a kernel mount (Linux FUSE3, macOS NFSv3), saves each closed changed file to the workspace in one commit after `<MS>` ms with no local change, and at least every 30 s while changes continue. `0` turns background saves off: changes then save only on `brainfs flush`, `brainfs unmount`, or the exit of `-- <SUBCOMMAND>...`. On the `sync --watch` fallback, `<MS>` is the scan interval (default `300`). Accepts `0` to `3600000`; any other value exits with code `2`. |
 | `--max-open-files <N>` | `1024` | Maximum concurrent open file descriptors before returning `EMFILE`. |
 | `--max-ram-mb <MB>` | `256` | Maximum pinned RAM snapshot bytes before returning `ENOSPC`. |
 | `--max-cache-mb <MB>` | `2048` | Local on-disk content-addressed blob cache ceiling with cold LRU eviction. |
@@ -59,9 +60,11 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 Companion lifecycle commands:
 
 - `brainfs sync <DIR> [--watch] [--daemon]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
-- `brainfs flush [MOUNTPOINT] [--json]`: forces an immediate atomic commit of all dirty local writes and prints `{ ok, headCommitId, dirtyFiles }`.
-- `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes }` over the local Unix control socket.
+- `brainfs flush [MOUNTPOINT] [--json]`: commits all dirty local writes at once, with no wait for the quiet period, and prints `{ ok, commitId, headCommitId, dirtyFiles }`. Background saves also run while the mount is up; use `flush` as a barrier when the next step must see the files now. A change that `flush` saved is not committed again by a background save.
+- `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes, autoSyncMs, lastAutoSyncError }` over the local Unix control socket. `autoSyncMs` is the quiet period in use on a kernel mount, or the scan interval on the `sync --watch` fallback (`0` when background saves are off). `lastAutoSyncError` is `null` after a successful save, else the message of the last failed background save. A failed save keeps the files dirty and tries again after 1, 2, 4, 8 and 16 s, then every 30 s.
 - `brainfs unmount <MOUNTPOINT>`: flushes pending writes, unmounts `<MOUNTPOINT>`, and stops the background daemon.
+
+When a background save meets a newer remote version of the same path, the mount shows the remote content at `<path>` and keeps your local content at `<path>.brainfs-conflict`, or at `<path>.<8 hex>.brainfs-conflict` when that name exists. The backup stays on the mount and is never uploaded. A local delete that meets a remote change keeps no backup. While a process holds `<path>` open for writing, the mount waits for the close before it replaces the file. While a backup is on the mount, a later `brainfs mount` of the same directory keeps the local files, the backup too, in a `preserved-dirty-<ms>` directory and prints its path.
 
 ## `.brainfsignore` rules
 

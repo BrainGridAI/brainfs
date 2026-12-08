@@ -88,6 +88,9 @@ Customer material is banned everywhere; the demo tenant for examples is `kernos`
 ## Review bar
 
 - RB1: every query, mutation, cache key, and gateway route enforces `workspace_id` isolation
+  - a blob pin (`fs_blob_pins`) is stored host-wide and authorized by the workspace of the
+    handle that writes it; it is staged or read only through its own scope
+    (`stagePinnedBlobs`, `readPinnedBlob`), never through the gateway or the CLI
 - RB2: `packages/brainfs/package.json` declares zero runtime `dependencies` (only optional platform binary packages and peer dependencies)
 - RB3: Rust crates use `rustls` only and pass `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - RB4: FUSE/NFS mount operations bound open handles, RAM snapshots, local disk cache, and concurrent fetches with explicit semaphores mapped to POSIX errnos

@@ -7,7 +7,7 @@
 -- Requires Postgres 16+ (`GRANT ... WITH INHERIT FALSE, SET TRUE`). Creates or verifies:
 --   brainfs_app    NOLOGIN NOINHERIT NOBYPASSRLS: the active tenant role of every store RPC
 --   brainfs_admin  NOLOGIN NOINHERIT (BYPASSRLS when a superuser migrates): owns the tenant
---                  tables, fs_blobs, and the SECURITY DEFINER blob helpers
+--                  tables, fs_blobs, fs_blob_pins, and the SECURITY DEFINER blob helpers
 
 CREATE OR REPLACE FUNCTION app_ensure_brainfs_rls(p_caller_role text DEFAULT current_user)
 RETURNS boolean
@@ -26,6 +26,7 @@ DECLARE
   v_search_path text;
   v_tbl text;
   v_rec record;
+  v_glob record;
   v_k1 text[] := ARRAY[
     'fs_workspaces', 'fs_workspace_blobs', 'fs_files', 'fs_commits',
     'fs_commit_changes', 'fs_path_claims', 'fs_gateway_sessions', 'fs_chunks'
@@ -129,7 +130,7 @@ BEGIN
     FROM pg_catalog.pg_class c
     WHERE c.relnamespace = v_ns
       AND c.relkind IN ('r', 'p')
-      AND c.relname = ANY(v_k1 || ARRAY['fs_blobs', 'fs_schema_migrations'])
+      AND c.relname = ANY(v_k1 || ARRAY['fs_blobs', 'fs_blob_pins', 'fs_schema_migrations'])
       AND c.relowner <> v_admin_oid
   LOOP
     EXECUTE format('ALTER TABLE %I.%I OWNER TO brainfs_admin', v_schema, v_rec.relname);
@@ -229,27 +230,34 @@ BEGIN
     END LOOP;
   END LOOP;
 
-  -- 8. Global blobs: no row-level security (content deduplicates across workspaces), and no
-  -- role other than brainfs_admin keeps any table or column privilege.
-  EXECUTE format('ALTER TABLE %I.fs_blobs NO FORCE ROW LEVEL SECURITY', v_schema);
-  EXECUTE format('ALTER TABLE %I.fs_blobs DISABLE ROW LEVEL SECURITY', v_schema);
-  EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.fs_blobs FROM PUBLIC', v_schema);
-  FOR v_tbl IN
-    SELECT DISTINCT r.rolname
+  -- 8. Global blobs and blob pins: no row-level security (content deduplicates across
+  -- workspaces, and a pin scope spans workspaces), and no role other than brainfs_admin keeps
+  -- any table or column privilege. Only the _brainfs_definer_* helpers reach them.
+  FOR v_glob IN
+    SELECT c.oid, c.relname
     FROM pg_catalog.pg_class c
-    CROSS JOIN LATERAL (
-      SELECT a.grantee FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
-      UNION
-      SELECT ca.grantee
-      FROM pg_catalog.pg_attribute att
-      CROSS JOIN LATERAL aclexplode(att.attacl) ca
-      WHERE att.attrelid = c.oid AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
-    ) g
-    JOIN pg_catalog.pg_roles r ON r.oid = g.grantee
-    WHERE c.relnamespace = v_ns AND c.relname = 'fs_blobs' AND r.rolname <> 'brainfs_admin'
+    WHERE c.relnamespace = v_ns AND c.relkind IN ('r', 'p') AND c.relname IN ('fs_blobs', 'fs_blob_pins')
   LOOP
-    -- A table-level REVOKE also removes every column-level grant of that role.
-    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.fs_blobs FROM %I', v_schema, v_tbl);
+    EXECUTE format('ALTER TABLE %I.%I NO FORCE ROW LEVEL SECURITY', v_schema, v_glob.relname);
+    EXECUTE format('ALTER TABLE %I.%I DISABLE ROW LEVEL SECURITY', v_schema, v_glob.relname);
+    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.%I FROM PUBLIC', v_schema, v_glob.relname);
+    FOR v_tbl IN
+      SELECT DISTINCT r.rolname
+      FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL (
+        SELECT a.grantee FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+        UNION
+        SELECT ca.grantee
+        FROM pg_catalog.pg_attribute att
+        CROSS JOIN LATERAL aclexplode(att.attacl) ca
+        WHERE att.attrelid = c.oid AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+      ) g
+      JOIN pg_catalog.pg_roles r ON r.oid = g.grantee
+      WHERE c.oid = v_glob.oid AND r.rolname <> 'brainfs_admin'
+    LOOP
+      -- A table-level REVOKE also removes every column-level grant of that role.
+      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.%I FROM %I', v_schema, v_glob.relname, v_tbl);
+    END LOOP;
   END LOOP;
 
   PERFORM pg_catalog.set_config('role', v_prev_role, true);

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::MountErrno;
 use crate::sync_watch::{
-    ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
+    AutoSync, ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
     confined_open_dir_fd, confined_openat_file, confined_readdir_entries, confined_readlinkat,
     confined_symlinkat_new, confined_unlinkat, confined_utimensat, safe_relative_symlink_target,
 };
@@ -347,11 +347,27 @@ impl LoopbackNfsFs {
 }
 
 fn map_io_err(err: std::io::Error) -> nfsstat3 {
+    // NFSv3 has its own code for these errors. With NFS3ERR_IO the client reports EIO, and a
+    // recursive delete that waits for ENOTEMPTY from rmdir of a full directory stops.
+    match err.raw_os_error() {
+        Some(libc::ENOTEMPTY) => return nfsstat3::NFS3ERR_NOTEMPTY,
+        Some(libc::ENOTDIR) => return nfsstat3::NFS3ERR_NOTDIR,
+        Some(libc::EISDIR) => return nfsstat3::NFS3ERR_ISDIR,
+        Some(libc::ENAMETOOLONG) => return nfsstat3::NFS3ERR_NAMETOOLONG,
+        Some(libc::EXDEV) => return nfsstat3::NFS3ERR_XDEV,
+        Some(libc::ENOSPC) => return nfsstat3::NFS3ERR_NOSPC,
+        Some(libc::EDQUOT) => return nfsstat3::NFS3ERR_DQUOT,
+        Some(libc::EROFS) => return nfsstat3::NFS3ERR_ROFS,
+        Some(libc::EFBIG) => return nfsstat3::NFS3ERR_FBIG,
+        Some(libc::EMLINK) => return nfsstat3::NFS3ERR_MLINK,
+        _ => {}
+    }
     match err.kind() {
         std::io::ErrorKind::NotFound => nfsstat3::NFS3ERR_NOENT,
         std::io::ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
         std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
         std::io::ErrorKind::InvalidInput => nfsstat3::NFS3ERR_INVAL,
+        std::io::ErrorKind::DirectoryNotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -478,7 +494,11 @@ impl NFSFileSystem for LoopbackNfsFs {
             self.daemon.clear_unhydrated(&rel_str);
         }
         safe_nofollow_setattr(&self.work_dir, &rel, &setattr)?;
-        self.daemon.mark_local_dirty();
+        // A size or mode change is a local change. An access or modification time change alone
+        // (`touch`, Finder metadata) changes no content, so it starts no background save.
+        if !matches!(setattr.size, set_size3::Void) || !matches!(setattr.mode, set_mode3::Void) {
+            self.daemon.note_local_activity();
+        }
         drop(_wg);
         self.stat_fattr(id, &rel)
     }
@@ -537,7 +557,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             .await
             .map_err(map_mount_errno)?;
         self.daemon.inc_open_write(&rel_str);
-        self.daemon.mark_local_dirty();
+        self.daemon.keep_dirty();
         let write_res = (|| -> Result<(), nfsstat3> {
             let mut file =
                 confined_openat_file(&self.work_dir, &rel, libc::O_RDWR, 0).map_err(map_io_err)?;
@@ -547,6 +567,8 @@ impl NFSFileSystem for LoopbackNfsFs {
             Ok(())
         })();
         self.daemon.dec_open_write(&rel_str);
+        // NFSv3 has no close: the end of each WRITE call starts the quiet period.
+        self.daemon.note_local_activity();
         write_res?;
         self.stat_fattr(id, &rel)
     }
@@ -575,7 +597,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             0o644,
         )
         .map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         let _ = safe_nofollow_setattr(&self.work_dir, &child_rel, &attr);
         drop(_wg);
 
@@ -611,7 +633,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             0o644,
         )
         .map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         drop(_wg);
 
         let id = self
@@ -661,7 +683,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             confined_unlinkat(&self.work_dir, &child_rel, true).map_err(map_io_err)?;
         } else {
             confined_unlinkat(&self.work_dir, &child_rel, false).map_err(map_io_err)?;
-            self.daemon.mark_local_dirty();
+            self.daemon.note_local_activity();
         }
         drop(_wg);
         self.inodes
@@ -795,7 +817,7 @@ impl NFSFileSystem for LoopbackNfsFs {
             .daemon
             .acquire_write_guard(&child_rel.to_string_lossy());
         confined_symlinkat_new(&self.work_dir, &child_rel, &safe_target).map_err(map_io_err)?;
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         drop(_wg);
         drop(_ns_read);
 
@@ -1172,7 +1194,10 @@ async fn spawn_authenticated_rpc_proxy(
     Ok((ext_port, handle))
 }
 
-pub async fn mount_nfs_macos(daemon: Arc<WorkspaceStagingDaemon>) -> Result<(), String> {
+pub async fn mount_nfs_macos(
+    daemon: Arc<WorkspaceStagingDaemon>,
+    auto_sync: AutoSync,
+) -> Result<(), String> {
     let mount_window_open = Arc::new(AtomicBool::new(true));
     let secret_export = format!("brainfs-{}", uuid::Uuid::new_v4().simple());
     let owner_uid = unsafe { libc::geteuid() };
@@ -1254,13 +1279,34 @@ pub async fn mount_nfs_macos(daemon: Arc<WorkspaceStagingDaemon>) -> Result<(), 
         }
     });
 
-    daemon.spawn_background_loops(false, Some(unmount_hook))?;
+    daemon.spawn_background_loops(auto_sync, Some(unmount_hook))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmdir_of_a_full_directory_answers_notempty_not_io() {
+        let code = |errno: i32| map_io_err(std::io::Error::from_raw_os_error(errno)) as u32;
+        assert_eq!(code(libc::ENOTEMPTY), nfsstat3::NFS3ERR_NOTEMPTY as u32);
+        assert_eq!(code(libc::ENOTDIR), nfsstat3::NFS3ERR_NOTDIR as u32);
+        assert_eq!(code(libc::ENOENT), nfsstat3::NFS3ERR_NOENT as u32);
+        assert_eq!(code(libc::EACCES), nfsstat3::NFS3ERR_ACCES as u32);
+        assert_eq!(code(libc::EIO), nfsstat3::NFS3ERR_IO as u32);
+    }
+
+    #[test]
+    fn rmdir_of_a_non_empty_directory_answers_notempty() {
+        // macOS asks the server only when its cached listing has expired; an NFS3ERR_IO answer
+        // there makes `rm -r` and Node's `rmSync` stop with EIO instead of removing the children.
+        let dir = std::env::temp_dir().join(format!("brainfs-notempty-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("create dir");
+        let err = std::fs::remove_dir(&dir).expect_err("a non-empty directory must not go");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(map_io_err(err), nfsstat3::NFS3ERR_NOTEMPTY));
+    }
 
     fn build_auth_unix_call(xid: u32, prog: u32, vers: u32, proc_num: u32, uid: u32) -> Vec<u8> {
         // AUTH_UNIX body: stamp=1, machinename="mac" (len 3 -> padded 4), uid, gid=20, gids_len=0

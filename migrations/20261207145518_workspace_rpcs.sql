@@ -100,13 +100,15 @@ BEGIN
       'fs_commit_changes', 'fs_path_claims', 'fs_gateway_sessions', 'fs_chunks'
     );
 
-  IF pg_catalog.has_table_privilege(%2$L, 'SELECT') THEN
-    SELECT EXISTS (
-      SELECT 1 FROM %1$I.fs_schema_migrations WHERE version = '20261207145519_workspace_rls'
-    ) INTO v_expected;
-  ELSE
-    -- Default mode: a runtime login without ledger access sees the table flags only.
-    v_expected := COALESCE(v_any, false);
+  -- Default mode: a runtime login without ledger access, or a schema applied without the
+  -- ledger, sees the table flags only.
+  v_expected := COALESCE(v_any, false);
+  IF pg_catalog.to_regclass(%2$L) IS NOT NULL THEN
+    IF pg_catalog.has_table_privilege(%2$L, 'SELECT') THEN
+      SELECT EXISTS (
+        SELECT 1 FROM %1$I.fs_schema_migrations WHERE version = '20261207145519_workspace_rls'
+      ) INTO v_expected;
+    END IF;
   END IF;
 
   IF COALESCE(v_any, false) <> v_expected OR COALESCE(v_all, false) <> v_expected THEN
@@ -257,13 +259,24 @@ BEGIN
         );
   END IF;
 
-  INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
-  SELECT p_workspace_id, s.sha, now(), now() + interval '15 minutes'
-  FROM (SELECT DISTINCT unnest(p_shas) AS sha) s
-  ORDER BY s.sha
-  ON CONFLICT (workspace_id, sha256) DO UPDATE
-  SET staged_at = now(),
-      pending_until = now() + interval '15 minutes';
+  IF p_commit_mode THEN
+    -- The commit links these digests in this transaction and then clears every staging
+    -- lease it wrote, so a new row starts with no lease, and an existing row keeps its own
+    -- lease for the commit to clear.
+    INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+    SELECT p_workspace_id, s.sha, now(), NULL
+    FROM (SELECT DISTINCT unnest(p_shas) AS sha) s
+    ORDER BY s.sha
+    ON CONFLICT (workspace_id, sha256) DO NOTHING;
+  ELSE
+    INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+    SELECT p_workspace_id, s.sha, now(), now() + interval '15 minutes'
+    FROM (SELECT DISTINCT unnest(p_shas) AS sha) s
+    ORDER BY s.sha
+    ON CONFLICT (workspace_id, sha256) DO UPDATE
+    SET staged_at = now(),
+        pending_until = now() + interval '15 minutes';
+  END IF;
 END;
 $$;
 
@@ -402,6 +415,8 @@ END;
 $$;
 
 -- Live files of a workspace joined with their blob payloads.
+-- Point lookups take a text[] of paths. Postgres cannot size that array in a generic plan,
+-- so without this setting plpgsql plans the query again on every call (about 60 us).
 CREATE OR REPLACE FUNCTION _brainfs_definer_read_files(p_workspace_id text, p_paths text[])
 RETURNS TABLE (
   workspace_id text,
@@ -417,6 +432,7 @@ RETURNS TABLE (
   has_blob boolean
 )
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 #variable_conflict use_column
 BEGIN
@@ -479,7 +495,8 @@ BEGIN
 END;
 $$;
 
--- Recounts live references across all workspaces for the touched digests and clears
+-- Recounts live references (files, changes and blob pins) across all workspaces for the
+-- touched digests and clears
 -- `pending_until` on digests a commit just wrote, so committed-then-deleted blobs are
 -- collectable at once.
 CREATE OR REPLACE FUNCTION _brainfs_definer_recompute_blob_ref_counts(
@@ -523,6 +540,7 @@ BEGIN
             WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = s
           ) u
         )
+        + (SELECT count(*) FROM fs_blob_pins p WHERE p.sha256 = s)
       ) AS new_refs,
       (s = ANY(COALESCE(p_clear_pending_shas, ARRAY[]::text[]))) AS clear_pending
     FROM unnest(v_shas) AS s
@@ -963,6 +981,8 @@ BEGIN
 END;
 $$;
 
+-- Point lookups take a text[] of paths. Postgres cannot size that array in a generic plan,
+-- so without this setting plpgsql plans the query again on every call (about 60 us).
 CREATE OR REPLACE FUNCTION app_get_files_batch(p_workspace_id text, p_paths text[])
 RETURNS TABLE (
   workspace_id text,
@@ -975,6 +995,7 @@ RETURNS TABLE (
   updated_at timestamptz
 )
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 #variable_conflict use_column
 DECLARE
@@ -990,9 +1011,12 @@ BEGIN
 END;
 $$;
 
+-- Point lookups take a text[] of paths. Postgres cannot size that array in a generic plan,
+-- so without this setting plpgsql plans the query again on every call (about 60 us).
 CREATE OR REPLACE FUNCTION app_get_file_hashes_batch(p_workspace_id text, p_paths text[])
 RETURNS TABLE (path text, sha256 text)
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 #variable_conflict use_column
 DECLARE
@@ -1008,6 +1032,8 @@ BEGIN
 END;
 $$;
 
+-- Point lookups take a text[] of paths. Postgres cannot size that array in a generic plan,
+-- so without this setting plpgsql plans the query again on every call (about 60 us).
 CREATE OR REPLACE FUNCTION app_read_files_batch(p_workspace_id text, p_paths text[])
 RETURNS TABLE (
   workspace_id text,
@@ -1023,6 +1049,7 @@ RETURNS TABLE (
   has_blob boolean
 )
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 #variable_conflict use_column
 DECLARE
@@ -1862,6 +1889,7 @@ BEGIN
     AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
     AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256)
     AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256)
+    AND NOT EXISTS (SELECT 1 FROM fs_blob_pins bp WHERE bp.sha256 = b.sha256)
   RETURNING b.storage_key;
   PERFORM _brainfs_leave_workspace(v_prev_role, v_prev_ws);
 END;
@@ -1893,7 +1921,8 @@ BEGIN
       AND b.storage_key IS NOT DISTINCT FROM p_storage_key
       AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
       AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256)
-      AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256);
+      AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256)
+      AND NOT EXISTS (SELECT 1 FROM fs_blob_pins bp WHERE bp.sha256 = b.sha256);
     v_deleted := FOUND;
   ELSE
     UPDATE fs_blobs
@@ -1959,6 +1988,7 @@ DECLARE
   v_cp_change record;
   v_upsert_paths text[];
   v_ancestors text[];
+  v_ckpt_commit_ids bigint[];
   v_written_shas text[];
   v_ref_shas text[];
   v_cp_shas text[];
@@ -2041,7 +2071,7 @@ BEGIN
       FOR v_cp_change IN
         SELECT cc.*
         FROM fs_commit_changes cc
-        JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
+        JOIN fs_commits c ON c.commit_id = cc.commit_id
         WHERE c.workspace_id = p_workspace_id
           AND c.session_id = p_session_id
           AND c.turn_id = p_turn_id
@@ -2229,6 +2259,18 @@ BEGIN
     -- Single ordered FOR NO KEY UPDATE lock across ALL blobs touched by Pass 1 or Pass 2
     -- (written digests, pre-existing digests on touched paths, and superseded checkpoint digests)
     -- so multi-workspace commits sharing digests never upgrade FOR SHARE -> FOR NO KEY UPDATE.
+    -- The open checkpoint commits of this turn are read first, so the change rows are found
+    -- by commit id and never by a scan of every change row of the workspace.
+    v_ckpt_commit_ids := ARRAY[]::bigint[];
+    IF p_checkpoint_seq = 0 THEN
+      SELECT COALESCE(array_agg(c.commit_id), ARRAY[]::bigint[]) INTO v_ckpt_commit_ids
+      FROM fs_commits c
+      WHERE c.workspace_id = p_workspace_id
+        AND c.session_id = p_session_id
+        AND c.turn_id = p_turn_id
+        AND c.checkpoint_seq >= 1
+        AND c.superseded_by IS NULL;
+    END IF;
     WITH all_touched_shas AS (
       SELECT DISTINCT s FROM (
         SELECT m.value->>'sha256' AS s
@@ -2241,24 +2283,14 @@ BEGIN
         UNION ALL
         SELECT cc.sha256 AS s
         FROM fs_commit_changes cc
-        JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
-        WHERE p_checkpoint_seq = 0
-          AND c.workspace_id = p_workspace_id
-          AND c.session_id = p_session_id
-          AND c.turn_id = p_turn_id
-          AND c.checkpoint_seq >= 1
-          AND c.superseded_by IS NULL
+        WHERE cc.commit_id = ANY(v_ckpt_commit_ids)
+          AND cc.workspace_id = p_workspace_id
           AND cc.sha256 IS NOT NULL
         UNION ALL
         SELECT cc.previous_sha256 AS s
         FROM fs_commit_changes cc
-        JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
-        WHERE p_checkpoint_seq = 0
-          AND c.workspace_id = p_workspace_id
-          AND c.session_id = p_session_id
-          AND c.turn_id = p_turn_id
-          AND c.checkpoint_seq >= 1
-          AND c.superseded_by IS NULL
+        WHERE cc.commit_id = ANY(v_ckpt_commit_ids)
+          AND cc.workspace_id = p_workspace_id
           AND cc.previous_sha256 IS NOT NULL
       ) raw_s
       WHERE s IS NOT NULL
@@ -2314,7 +2346,7 @@ BEGIN
            OR EXISTS (
              SELECT 1
              FROM fs_commit_changes cc
-             JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
+             JOIN fs_commits c ON c.commit_id = cc.commit_id
              WHERE cc.workspace_id = p_workspace_id
                AND cc.commit_id > p_base_commit_id
                AND (cc.path = v_path OR cc.previous_path = v_path)
@@ -2649,14 +2681,23 @@ BEGIN
             AND f.path = ANY(v_ancestors)
         )
       ) OR EXISTS (
+        -- The bounds are computed first: under row-level security a join condition that
+        -- calls textcat (not leakproof) cannot become an index condition.
+        WITH bounds AS MATERIALIZED (
+          SELECT p || '/' AS lo, p || '0' AS hi
+          FROM unnest(v_upsert_paths) AS p
+        )
         SELECT 1
-        FROM unnest(v_upsert_paths) AS p
+        FROM bounds bd
         WHERE EXISTS (
+          -- OFFSET 0 keeps this a per-bound sub-plan: each bound is a parameter of one
+          -- index range probe instead of a join filter over every file of the workspace.
           SELECT 1
           FROM fs_files other
           WHERE other.workspace_id = p_workspace_id
-            AND other.path ~>=~ (p || '/')
-            AND other.path ~<~ (p || '0')
+            AND other.path ~>=~ bd.lo
+            AND other.path ~<~ bd.hi
+          OFFSET 0
         )
       ) THEN
         RAISE EXCEPTION 'BRAINFS_INVALID_ARGUMENT:%', 'path conflicts with an existing file or symlink prefix in workspace';
@@ -2675,7 +2716,7 @@ BEGIN
       FOR v_cp_change IN
         SELECT cc.*
         FROM fs_commit_changes cc
-        JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
+        JOIN fs_commits c ON c.commit_id = cc.commit_id
         WHERE c.workspace_id = p_workspace_id
           AND c.session_id = p_session_id
           AND c.turn_id = p_turn_id
@@ -2911,5 +2952,389 @@ BEGIN
   );
   PERFORM _brainfs_leave_workspace(v_prev_role, v_prev_ws);
   RETURN v_out;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Blob pins (BFS-15) under the workspace RPC model. fs_blob_pins is host-wide like
+-- fs_blobs: with RLS on, only brainfs_admin keeps privileges on it, and only the
+-- _brainfs_definer_* pin helpers below read or write it.
+--   - app_pin_blobs and app_stage_pinned_blobs bind a workspace: they enter it and the
+--     helper checks that the workspace argument is the active workspace context.
+--   - The scope-only calls (unpin, unpin scope, list, read) run as brainfs_app when RLS
+--     is on, so only a login that may assume brainfs_app can call them.
+-- The bodies are the BFS-15 functions of 20261207101551_blob_pins, unchanged.
+-- ---------------------------------------------------------------------------
+
+-- Runs a scope-only pin call as brainfs_app when RLS is enabled.
+CREATE OR REPLACE FUNCTION _brainfs_enter_pin_scope()
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF _brainfs_assert_rls_consistent() THEN
+    IF NOT pg_catalog.pg_has_role(session_user, 'brainfs_app', 'SET') THEN
+      RAISE EXCEPTION 'brainfs: role % cannot assume brainfs_app; run: GRANT brainfs_app TO % WITH INHERIT FALSE, SET TRUE;',
+        session_user, quote_ident(session_user)
+        USING ERRCODE = '42501';
+    END IF;
+    PERFORM pg_catalog.set_config('role', 'brainfs_app', true);
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION _brainfs_definer_pin_blobs(p_workspace_id text, p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
+  v_sorted text[];
+  v_missing text[];
+  v_pinned bigint;
+BEGIN
+  PERFORM _brainfs_require_workspace(p_workspace_id);
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
+  END IF;
+  SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
+  FROM unnest(v_shas) AS s;
+  IF cardinality(v_sorted) = 0 THEN
+    RETURN jsonb_build_object('ok', true, 'pinned', 0, 'alreadyPinned', 0);
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
+  PERFORM 1 FROM fs_blobs WHERE sha256 = ANY(v_sorted) ORDER BY sha256 FOR NO KEY UPDATE;
+
+  SELECT COALESCE(array_agg(s ORDER BY s), ARRAY[]::text[]) INTO v_missing
+  FROM unnest(v_sorted) AS s
+  WHERE NOT EXISTS (
+      SELECT 1 FROM fs_blobs b WHERE b.sha256 = s AND b.gc_locked_until IS NULL
+    )
+    OR NOT (
+      EXISTS (SELECT 1 FROM fs_blob_pins p WHERE p.scope_id = p_scope_id AND p.sha256 = s)
+      OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = p_workspace_id AND f.sha256 = s)
+      OR EXISTS (
+        SELECT 1 FROM fs_commit_changes cc
+        WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = s
+      )
+      OR EXISTS (
+        SELECT 1 FROM fs_commit_changes cc
+        WHERE cc.workspace_id = p_workspace_id
+          AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = s
+      )
+      OR EXISTS (
+        SELECT 1 FROM fs_workspace_blobs wb
+        WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
+          AND wb.pending_until > now()
+      )
+    );
+  IF cardinality(v_missing) > 0 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'blob_not_found',
+      'message', format('%s digest(s) not found', cardinality(v_missing)),
+      'sha256s', to_jsonb(v_missing));
+  END IF;
+
+  WITH ins AS (
+    INSERT INTO fs_blob_pins (scope_id, sha256, created_at)
+    SELECT p_scope_id, s, clock_timestamp() FROM unnest(v_sorted) AS s ORDER BY s
+    ON CONFLICT (scope_id, sha256) DO NOTHING
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_pinned FROM ins;
+
+  PERFORM app_reconcile_blob_refs(v_sorted);
+  RETURN jsonb_build_object('ok', true, 'pinned', v_pinned,
+    'alreadyPinned', cardinality(v_sorted) - v_pinned);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION _brainfs_definer_stage_pinned_blobs(p_workspace_id text, p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
+  v_sorted text[];
+  v_missing text[];
+BEGIN
+  PERFORM _brainfs_require_workspace(p_workspace_id);
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
+  END IF;
+  SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
+  FROM unnest(v_shas) AS s;
+  IF cardinality(v_sorted) = 0 THEN
+    RETURN jsonb_build_object('ok', true, 'staged', 0);
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0));
+  PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
+  PERFORM 1 FROM fs_blobs WHERE sha256 = ANY(v_sorted) ORDER BY sha256 FOR NO KEY UPDATE;
+
+  SELECT COALESCE(array_agg(s ORDER BY s), ARRAY[]::text[]) INTO v_missing
+  FROM unnest(v_sorted) AS s
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM fs_blob_pins p
+    JOIN fs_blobs b ON b.sha256 = p.sha256
+    WHERE p.scope_id = p_scope_id AND p.sha256 = s AND b.gc_locked_until IS NULL
+  );
+  IF cardinality(v_missing) > 0 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'blob_not_found',
+      'message', format('%s digest(s) not found', cardinality(v_missing)),
+      'sha256s', to_jsonb(v_missing));
+  END IF;
+
+  INSERT INTO fs_workspaces (workspace_id)
+  VALUES (p_workspace_id)
+  ON CONFLICT (workspace_id) DO NOTHING;
+
+  INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+  SELECT p_workspace_id, s, now(), now() + interval '15 minutes'
+  FROM unnest(v_sorted) AS s
+  ORDER BY s
+  ON CONFLICT (workspace_id, sha256) DO UPDATE
+  SET staged_at = now(),
+      pending_until = now() + interval '15 minutes';
+
+  UPDATE fs_blobs
+  SET pending_until = GREATEST(
+    COALESCE(pending_until, '-infinity'::timestamptz),
+    now() + interval '15 minutes'
+  )
+  WHERE sha256 = ANY(v_sorted);
+
+  RETURN jsonb_build_object('ok', true, 'staged', cardinality(v_sorted));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION _brainfs_definer_unpin_blobs(p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  v_shas text[] := COALESCE(p_shas, ARRAY[]::text[]);
+  v_err jsonb;
+  v_sorted text[];
+  v_removed text[];
+BEGIN
+  v_err := COALESCE(app_pin_scope_error(p_scope_id), app_pin_batch_error(v_shas));
+  IF v_err IS NOT NULL THEN
+    RETURN v_err;
+  END IF;
+  SELECT COALESCE(array_agg(DISTINCT s ORDER BY s), ARRAY[]::text[]) INTO v_sorted
+  FROM unnest(v_shas) AS s;
+  IF cardinality(v_sorted) = 0 THEN
+    RETURN jsonb_build_object('ok', true, 'unpinned', 0);
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
+  PERFORM 1 FROM fs_blobs WHERE sha256 = ANY(v_sorted) ORDER BY sha256 FOR NO KEY UPDATE;
+
+  WITH del AS (
+    DELETE FROM fs_blob_pins
+    WHERE scope_id = p_scope_id AND sha256 = ANY(v_sorted)
+    RETURNING sha256
+  )
+  SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_removed FROM del;
+
+  PERFORM app_reconcile_blob_refs(v_removed);
+  RETURN jsonb_build_object('ok', true, 'unpinned', cardinality(v_removed));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION _brainfs_definer_unpin_scope(p_scope_id text, p_batch integer, p_before text)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  v_sorted text[];
+  v_removed text[];
+  v_before timestamptz;
+BEGIN
+  IF app_pin_scope_error(p_scope_id) IS NOT NULL THEN
+    RETURN app_pin_scope_error(p_scope_id);
+  END IF;
+  IF p_batch IS NULL OR p_batch < 1 OR p_batch > 10000 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', 'p_batch must be from 1 to 10000');
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('brainfs_pin_scope:' || p_scope_id, 0));
+  v_before := COALESCE(p_before::timestamptz, clock_timestamp());
+
+  SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_sorted
+  FROM (
+    SELECT p.sha256 FROM fs_blob_pins p
+    WHERE p.scope_id = p_scope_id AND p.created_at <= v_before
+    ORDER BY p.sha256
+    LIMIT p_batch
+  ) AS page;
+  IF cardinality(v_sorted) = 0 THEN
+    RETURN jsonb_build_object('ok', true, 'unpinned', 0,
+      'before', to_char(v_before AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+  END IF;
+
+  PERFORM 1 FROM fs_blobs WHERE sha256 = ANY(v_sorted) ORDER BY sha256 FOR NO KEY UPDATE;
+
+  WITH del AS (
+    DELETE FROM fs_blob_pins
+    WHERE scope_id = p_scope_id AND sha256 = ANY(v_sorted) AND created_at <= v_before
+    RETURNING sha256
+  )
+  SELECT COALESCE(array_agg(sha256 ORDER BY sha256), ARRAY[]::text[]) INTO v_removed FROM del;
+
+  PERFORM app_reconcile_blob_refs(v_removed);
+  RETURN jsonb_build_object('ok', true, 'unpinned', cardinality(v_removed),
+    'before', to_char(v_before AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION _brainfs_definer_list_pinned_blobs(p_scope_id text, p_after text, p_limit integer)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+BEGIN
+  IF app_pin_scope_error(p_scope_id) IS NOT NULL THEN
+    RETURN app_pin_scope_error(p_scope_id);
+  END IF;
+  IF p_limit IS NULL OR p_limit < 1 OR p_limit > 10000 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', 'limit must be an integer from 1 to 10000');
+  END IF;
+  IF p_after IS NOT NULL AND p_after !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'invalid_argument',
+      'message', 'after must be 64 lowercase hexadecimal characters');
+  END IF;
+
+  RETURN jsonb_build_object('ok', true, 'pins', COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'sha256', page.sha256,
+      'byteSize', page.byte_size,
+      'createdAt', to_char(page.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    ) ORDER BY page.sha256)
+    FROM (
+      SELECT p.sha256, b.byte_size, p.created_at
+      FROM fs_blob_pins p
+      JOIN fs_blobs b ON b.sha256 = p.sha256
+      WHERE p.scope_id = p_scope_id
+        AND (p_after IS NULL OR p.sha256 > p_after)
+      ORDER BY p.sha256
+      LIMIT p_limit
+    ) AS page
+  ), '[]'::jsonb));
+END;
+$$;
+
+-- The size and payload of a blob that p_scope_id pins and no GC run has claimed.
+CREATE OR REPLACE FUNCTION _brainfs_definer_read_pinned_blob(p_scope_id text, p_sha256 text)
+RETURNS TABLE (byte_size bigint, content bytea, storage_key text)
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT b.byte_size, b.content, b.storage_key
+  FROM fs_blobs b
+  JOIN fs_blob_pins p ON p.sha256 = b.sha256
+  WHERE p.scope_id = p_scope_id AND b.sha256 = p_sha256 AND b.gc_locked_until IS NULL;
+$$;
+
+CREATE OR REPLACE FUNCTION app_pin_blobs(p_workspace_id text, p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+  v_prev_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  v_out jsonb;
+BEGIN
+  PERFORM app_enter_workspace(p_workspace_id);
+  v_out := _brainfs_definer_pin_blobs(p_workspace_id, p_scope_id, p_shas);
+  PERFORM _brainfs_leave_workspace(v_prev_role, v_prev_ws);
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_stage_pinned_blobs(p_workspace_id text, p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+  v_prev_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  v_out jsonb;
+BEGIN
+  PERFORM app_enter_workspace(p_workspace_id);
+  v_out := _brainfs_definer_stage_pinned_blobs(p_workspace_id, p_scope_id, p_shas);
+  PERFORM _brainfs_leave_workspace(v_prev_role, v_prev_ws);
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_unpin_blobs(p_scope_id text, p_shas text[])
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+  v_out jsonb;
+BEGIN
+  PERFORM _brainfs_enter_pin_scope();
+  v_out := _brainfs_definer_unpin_blobs(p_scope_id, p_shas);
+  PERFORM pg_catalog.set_config('role', v_prev_role, true);
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_unpin_scope(p_scope_id text, p_batch integer, p_before text)
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+  v_out jsonb;
+BEGIN
+  PERFORM _brainfs_enter_pin_scope();
+  v_out := _brainfs_definer_unpin_scope(p_scope_id, p_batch, p_before);
+  PERFORM pg_catalog.set_config('role', v_prev_role, true);
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_list_pinned_blobs(p_scope_id text, p_after text, p_limit integer)
+RETURNS jsonb
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+  v_out jsonb;
+BEGIN
+  PERFORM _brainfs_enter_pin_scope();
+  v_out := _brainfs_definer_list_pinned_blobs(p_scope_id, p_after, p_limit);
+  PERFORM pg_catalog.set_config('role', v_prev_role, true);
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION app_read_pinned_blob(p_scope_id text, p_sha256 text)
+RETURNS TABLE (byte_size bigint, content bytea, storage_key text)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_prev_role text := pg_catalog.current_setting('role');
+BEGIN
+  PERFORM _brainfs_enter_pin_scope();
+  RETURN QUERY
+  SELECT r.byte_size, r.content, r.storage_key
+  FROM _brainfs_definer_read_pinned_blob(p_scope_id, p_sha256) AS r;
+  PERFORM pg_catalog.set_config('role', v_prev_role, true);
 END;
 $$;

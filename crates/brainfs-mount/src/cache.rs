@@ -163,9 +163,16 @@ pub struct RemoteMutation {
 #[derive(Clone)]
 pub struct GatewayRemoteClient {
     base_url: String,
+    /// Every request but the event stream. A read that makes no progress for
+    /// `GATEWAY_READ_TIMEOUT` ends with an error, so a stalled gateway cannot hold a save open.
     http: reqwest::Client,
+    /// The `/v1/events` stream only: it may stay silent for a long time, so it has no read timeout.
+    stream_http: reqwest::Client,
     tokens: Arc<AsyncMutex<GatewayTokenBundle>>,
 }
+
+/// The longest wait for the next bytes of a gateway response, except the event stream.
+pub const GATEWAY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl GatewayRemoteClient {
     pub fn new(base_url: impl Into<String>, tokens: GatewayTokenBundle) -> Result<Self, String> {
@@ -175,15 +182,23 @@ impl GatewayRemoteClient {
             "ngrok-skip-browser-warning",
             reqwest::header::HeaderValue::from_static("true"),
         );
-        let http = reqwest::Client::builder()
-            .user_agent("brainfs-mount/0.1.0")
-            .default_headers(default_headers)
-            .connect_timeout(std::time::Duration::from_secs(10))
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent("brainfs-mount/0.1.0")
+                .default_headers(default_headers.clone())
+                .connect_timeout(std::time::Duration::from_secs(10))
+        };
+        let http = builder()
+            .read_timeout(GATEWAY_READ_TIMEOUT)
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        let stream_http = builder()
+            .build()
+            .map_err(|e| format!("failed to build HTTP stream client: {e}"))?;
         Ok(Self {
             base_url: cleaned,
             http,
+            stream_http,
             tokens: Arc::new(AsyncMutex::new(tokens)),
         })
     }
@@ -559,7 +574,7 @@ impl GatewayRemoteClient {
                 self.force_refresh().await?
             };
             let resp = self
-                .http
+                .stream_http
                 .get(&url)
                 .bearer_auth(&tok)
                 .header("Last-Event-ID", cursor.to_string())

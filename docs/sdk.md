@@ -21,6 +21,25 @@ const fs = await BrainFs.open({
 });
 ```
 
+### Postgres row-level security and connection poolers (`withRls`)
+
+On Postgres 16+, pass `withRls: true` with `migrate: true` to have Postgres refuse every row of another workspace, also for a query that leaves out the `workspace_id` filter:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.MIGRATION_DATABASE_URL,
+  migrate: true,
+  withRls: true,
+});
+```
+
+- **Run the migration once with a login that can create roles.** The migration creates `brainfs_app` and `brainfs_admin`, makes `brainfs_admin` the owner of the brainfs tables, and grants the migrating login both roles with `WITH INHERIT FALSE, SET TRUE`. A login without `CREATEROLE` fails with SQLSTATE `42501`, and the message names the `CREATE ROLE` and `GRANT` statements for a database administrator to run first.
+- **RLS stays on.** Once enabled, a later `migrate: true` without `withRls` keeps RLS on. There is no downgrade.
+- **Use separate logins.** Give the runtime login only `GRANT brainfs_app TO app_user WITH INHERIT FALSE, SET TRUE;`. A login without it fails on `BrainFs.open` with SQLSTATE `42501`, and the message names the `GRANT`. Give `gcBlobs` its own worker login with `GRANT brainfs_admin TO gc_worker WITH INHERIT FALSE, SET TRUE;` in addition to `brainfs_app`.
+- **Poolers.** Every brainfs call sets `app.workspace_id` and the role with `SET LOCAL` semantics and restores them before it returns, so transaction-mode poolers and a shared `dbAdapter` pool are safe. Never run a session-level `SET app.workspace_id` yourself on a pooled connection.
+- **A custom `BrainFsStore`** that does not implement `migrate_with_options` rejects `withRls: true` with `invalid_argument`.
+
 ### Sharing a serverless Node connection pool (`dbAdapter`)
 
 On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
@@ -109,6 +128,89 @@ await turn.writeFile(
 );
 await turn.commit("batch stage index and math modules");
 ```
+
+## Pinning blobs for layers built on brainfs
+
+A layer that keeps its own versions on top of brainfs, such as a Git history or a snapshot store, can reuse the blobs brainfs already stores instead of copying them. The layer pins each digest it references under its own scope. `gcBlobs`, history pruning and workspace deletion keep a pinned blob until every scope releases it.
+
+| Call | Returns | Does |
+|---|---|---|
+| `fs.pinBlobs(scopeId, sha256s)` | `{ pinned, alreadyPinned }` | Pins up to 10,000 digests, all or nothing. A digest the scope already pins counts in `alreadyPinned` and keeps its `createdAt`. |
+| `fs.unpinBlobs(scopeId, sha256s)` | `{ unpinned }` | Removes the scope's pins on those digests. |
+| `fs.unpinScope(scopeId)` | `{ unpinned }` | Removes every pin of the scope, whatever their number. |
+| `fs.listPinnedBlobs(scopeId, { after?, limit? })` | `PinnedBlob[]` | One page of `{ sha256, byteSize, createdAt }`, sorted by `sha256`, after the digest `after`. `limit` is 1 to 10,000 (default 1,000). |
+| `fs.stagePinnedBlobs(scopeId, sha256s)` | `{ staged }` | Makes pinned digests ready to commit by digest in this workspace, with no upload and no download. |
+| `fs.readPinnedBlob(scopeId, sha256)` | `Buffer` | Returns the whole blob, checked against its size and `sha256`. |
+
+```ts
+const repo = "braingit:kernos:site";
+const { pinned } = await fs.pinBlobs(repo, ["9f86d081884c7d65...", "60303ae22b998861..."]);
+const page = await fs.listPinnedBlobs(repo, { limit: 500 });
+await fs.unpinScope(repo); // the next gcBlobs reclaims what nothing else uses
+```
+
+Every batch holds at most 10,000 digests, counted before duplicates are removed. A digest is 64 lowercase hexadecimal characters. A scope id holds 1 to 512 characters, at least one that is not white space, and no NUL character. A call that breaks these rules fails with `invalid_argument`.
+
+### Who may pin
+
+- A handle may pin a digest that its workspace can read: a file, a change in history, or a blob staged in the last 15 minutes that no commit has used yet. It may also pin a digest that the scope already pins.
+- Any other digest refuses the whole batch with `blob_not_found`. `err.sha256s` lists each refused digest, sorted:
+
+```ts
+try {
+  await fs.pinBlobs(repo, digests);
+} catch (err) {
+  if (err instanceof BrainFsSdkError && err.code === "blob_not_found") {
+    console.warn("not pinned:", err.sha256s);
+  }
+}
+```
+
+- A blob that `gcBlobs` is deleting also fails with `blob_not_found`. Upload it again and pin it.
+- A handle opened with `readRoots` or `writeRules` is refused every pin call with `invalid_argument`. Pin from a handle with full access.
+- A pin never lets another workspace read a blob: `inspectBlob`, a gateway read and a commit by digest in another workspace still answer `not_found`.
+
+### Blobs staged before a pin
+
+A blob uploaded through the gateway (`PUT /v1/blobs/{sha256}`) and not yet committed stays readable by its workspace for 15 minutes. Pin it inside that window. After the window, a pinned blob stays until its scope releases it, and an unpinned one goes at the next `gcBlobs`.
+
+### A scope id is a capability
+
+`stagePinnedBlobs` and `readPinnedBlob` trust whoever names the scope, and `unpinScope` and `listPinnedBlobs` act on any scope. Keep scope ids on the host, never in a workspace or a token. When one host serves many tenants, name scopes `<service>:<tenantId>:<resourceId>`, for example `braingit:<tenantId>:<repoId>`, so that two tenants never share a scope by accident.
+
+### Restoring into a new workspace
+
+After the workspace that wrote the blobs is gone, the scope still holds them. Stage them into a new workspace by scope, then commit them by digest:
+
+```ts
+const fresh = await BrainFs.open({ workspaceId: "kernos-restore", databaseUrl, objectStore });
+await fresh.stagePinnedBlobs(repo, [bigSha, smallSha]); // { staged: 2 }, no byte copy
+
+const gateway = createGatewayHandler({ fs: fresh, signingSecret });
+const { accessToken } = await gateway.mintToken({ sessionId: "restore" });
+await gateway(
+  new Request("http://gw.local/v1/commits", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      turnId: "restore-1",
+      message: "restore from repo",
+      mutations: [
+        { op: "write", path: "src/big.bin", sha256: bigSha, byteSize: 52_428_800 },
+        { op: "write", path: "src/a.txt", sha256: smallSha, byteSize: 1024 },
+      ],
+    }),
+  }),
+);
+```
+
+A staged digest stays ready for 15 minutes, even if the scope releases it in that time. It counts toward the workspace `maxBytes` only when a commit names it. To read the bytes without a commit, call `readPinnedBlob(repo, sha256)`.
+
+### Migrating a `dbAdapter` host
+
+`migrate: true` applies the pin table and functions once and records each step in `fs_schema_migrations`. A `dbAdapter` host runs `migrate` once, before it serves traffic, as a databaseUrl host does.
+
+The Mount Gateway and the `brainfs` CLI expose none of these calls: pins belong to the host.
 
 ## Search
 

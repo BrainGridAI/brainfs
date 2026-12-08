@@ -6,6 +6,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use brainfs_core::claims::{PathClaim, normalize_claim_pattern};
 use brainfs_core::history::{CommitChange, CommitEvent, CommitSummary, FileRevision};
+use brainfs_core::pins::{
+    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_before, envelope_count,
+    parse_pin_result, parse_pinned_list, validate_batch, validate_digest, validate_list_args,
+    validate_scope,
+};
 use brainfs_core::projection::{
     ExecutableToolProjection, InMemoryMapProjection, ProjectionEntry, ProjectionInvokeOutcome,
     ProjectionProvider,
@@ -17,6 +22,7 @@ use brainfs_core::store::{
     BlobInfo, BrainFsStore, CommitTurnInput, CommitTurnOutcome, FileEntry, GatewaySessionRecord,
     GcResult, LocalDirObjectStore, MemoryObjectStore, MigrateOptions, ObjectStoreBackend,
     PostgresStore, WorkspaceStat, build_migration_script, parse_commit_rpc_result,
+    read_pinned_bytes,
 };
 use brainfs_core::turn::{BrainFsTurn, WriteFileOptions};
 use brainfs_core::vfs::{WriteRules, sha256_hex};
@@ -33,10 +39,13 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 fn to_napi_err(err: BrainFsError) -> Error {
-    let payload = json!({
+    let mut payload = json!({
         "code": err.code(),
         "message": err.to_string(),
     });
+    if let BrainFsError::BlobNotFound { sha256s } = &err {
+        payload["sha256s"] = json!(sha256s);
+    }
     Error::new(Status::GenericFailure, format!("BRAINFS_ERR:{payload}"))
 }
 
@@ -321,6 +330,24 @@ impl JsDbAdapterStore {
         let rows = self.query_rows(sql, params).await?;
         Ok(rows.len() as u64)
     }
+
+    /// Runs one pin SQL function (`SELECT f(...) AS res`) and returns its envelope. A driver
+    /// may return `jsonb` parsed or as text.
+    async fn pin_rpc(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> std::result::Result<Value, BrainFsError> {
+        let rows = self.query_rows(sql, params).await?;
+        match rows.first().and_then(|r| r.get("res")) {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                .map_err(|e| BrainFsError::Storage(format!("parse pin call json: {e}"))),
+            Some(v) => Ok(v.clone()),
+            None => Err(BrainFsError::Storage(
+                "pin call returned no row".to_string(),
+            )),
+        }
+    }
 }
 
 fn row_str(row: &Value, col: &str) -> String {
@@ -351,6 +378,23 @@ fn row_i64(row: &Value, col: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// A non-negative integer column; any other value is a storage error, never a default.
+fn row_u64_checked(row: &Value, col: &str) -> std::result::Result<u64, BrainFsError> {
+    let value = row.get(col);
+    value
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse::<u64>().ok(),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            BrainFsError::Storage(format!(
+                "column '{col}' holds {} where a non-negative integer was expected",
+                value.map_or_else(|| "nothing".to_string(), Value::to_string)
+            ))
+        })
+}
+
 fn row_u64(row: &Value, col: &str) -> u64 {
     row.get(col)
         .and_then(|v| match v {
@@ -378,6 +422,11 @@ fn row_opt_dt(row: &Value, col: &str) -> Option<DateTime<Utc>> {
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc))
+}
+
+/// A digest batch as one `jsonb` text parameter (the adapter has no array type).
+fn shas_param(sorted: &[String]) -> Value {
+    json!(serde_json::to_string(sorted).unwrap_or_else(|_| "[]".to_string()))
 }
 
 fn row_opt_bytes(row: &Value, col: &str) -> std::result::Result<Option<Vec<u8>>, BrainFsError> {
@@ -772,6 +821,137 @@ impl BrainFsStore for JsDbAdapterStore {
             None => Value::Null,
         };
         parse_commit_rpc_result(res_val)
+    }
+
+    async fn pin_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> std::result::Result<PinResult, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(PinResult::default());
+        }
+        let res = self
+            .pin_rpc(
+                "SELECT app_pin_blobs($1, $2, ARRAY(SELECT jsonb_array_elements_text($3::jsonb))) AS res",
+                vec![json!(workspace_id), json!(scope_id), shas_param(&sorted)],
+            )
+            .await?;
+        parse_pin_result(&res)
+    }
+
+    async fn unpin_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> std::result::Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let res = self
+            .pin_rpc(
+                "SELECT app_unpin_blobs($1, ARRAY(SELECT jsonb_array_elements_text($2::jsonb))) AS res",
+                vec![json!(scope_id), shas_param(&sorted)],
+            )
+            .await?;
+        envelope_count(&res, "unpinned")
+    }
+
+    async fn unpin_scope(&self, scope_id: &str) -> std::result::Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        // The first call fixes the cutoff; later calls pass it back, so the loop removes only
+        // the pins the scope held when it started and ends (R5).
+        let mut total = 0u64;
+        let mut before: Option<String> = None;
+        loop {
+            let res = self
+                .pin_rpc(
+                    "SELECT app_unpin_scope($1, $2::int4, $3::text) AS res",
+                    vec![
+                        json!(scope_id),
+                        json!(UNPIN_SCOPE_BATCH.to_string()),
+                        json!(before),
+                    ],
+                )
+                .await?;
+            let removed = envelope_count(&res, "unpinned")?;
+            total += removed;
+            // A call removes every pin of its page under the scope lock, so a short page means
+            // no pin at or before the cutoff is left.
+            if removed < UNPIN_SCOPE_BATCH as u64 {
+                return Ok(total);
+            }
+            before = Some(envelope_before(&res)?);
+        }
+    }
+
+    async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> std::result::Result<Vec<PinnedBlob>, BrainFsError> {
+        validate_scope(scope_id)?;
+        let limit = validate_list_args(after, limit)?;
+        let res = self
+            .pin_rpc(
+                "SELECT app_list_pinned_blobs($1, $2, $3::int4) AS res",
+                vec![json!(scope_id), json!(after), json!(limit.to_string())],
+            )
+            .await?;
+        parse_pinned_list(&res)
+    }
+
+    async fn stage_pinned_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> std::result::Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let res = self
+            .pin_rpc(
+                "SELECT app_stage_pinned_blobs($1, $2, ARRAY(SELECT jsonb_array_elements_text($3::jsonb))) AS res",
+                vec![json!(workspace_id), json!(scope_id), shas_param(&sorted)],
+            )
+            .await?;
+        envelope_count(&res, "staged")
+    }
+
+    async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> std::result::Result<Vec<u8>, BrainFsError> {
+        validate_scope(scope_id)?;
+        validate_digest(sha256)?;
+        let rows = self
+            .query_rows(
+                "SELECT byte_size, content, storage_key FROM app_read_pinned_blob($1, $2)",
+                vec![json!(scope_id), json!(sha256)],
+            )
+            .await?;
+        let Some(r) = rows.first() else {
+            return Err(blob_not_found(vec![sha256.to_string()]));
+        };
+        read_pinned_bytes(
+            sha256,
+            row_u64_checked(r, "byte_size")?,
+            row_opt_bytes(r, "content")?,
+            row_opt_str(r, "storage_key"),
+            object_store,
+        )
+        .await
     }
 
     async fn gc_blobs(
@@ -1638,6 +1818,87 @@ impl NativeBrainFs {
             .await
             .map_err(to_napi_err)?;
         serde_json::to_string(&res).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
+    pub async fn pin_blobs(&self, scope_id: String, sha256s: Vec<String>) -> Result<String> {
+        let res = self
+            .handle
+            .pin_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&res).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
+    pub async fn unpin_blobs(&self, scope_id: String, sha256s: Vec<String>) -> Result<String> {
+        let unpinned = self
+            .handle
+            .unpin_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "unpinned": unpinned }).to_string())
+    }
+
+    #[napi]
+    pub async fn unpin_scope(&self, scope_id: String) -> Result<String> {
+        let unpinned = self
+            .handle
+            .unpin_scope(&scope_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "unpinned": unpinned }).to_string())
+    }
+
+    /// `limit` arrives already checked by the TypeScript wrapper; a non-integer here is
+    /// refused rather than truncated.
+    #[napi]
+    pub async fn list_pinned_blobs(
+        &self,
+        scope_id: String,
+        after: Option<String>,
+        limit: Option<f64>,
+    ) -> Result<String> {
+        let limit = match limit {
+            None => None,
+            Some(l) if l.fract() == 0.0 && (1.0..=10_000.0).contains(&l) => Some(l as u32),
+            Some(_) => {
+                return Err(to_napi_err(BrainFsError::InvalidArgument(
+                    "limit must be an integer from 1 to 10000".to_string(),
+                )));
+            }
+        };
+        let pins = self
+            .handle
+            .list_pinned_blobs(&scope_id, after.as_deref(), limit)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&pins).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
+    #[napi]
+    pub async fn stage_pinned_blobs(
+        &self,
+        scope_id: String,
+        sha256s: Vec<String>,
+    ) -> Result<String> {
+        let staged = self
+            .handle
+            .stage_pinned_blobs(&scope_id, &sha256s)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(json!({ "staged": staged }).to_string())
+    }
+
+    /// Returns the whole blob in one `Buffer`, verified against its size and sha256.
+    #[napi]
+    pub async fn read_pinned_blob(&self, scope_id: String, sha256: String) -> Result<Buffer> {
+        let bytes = self
+            .handle
+            .read_pinned_blob(&scope_id, &sha256)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(Buffer::from(bytes))
     }
 
     #[napi]

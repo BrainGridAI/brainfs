@@ -2,6 +2,18 @@
 
 All notable changes to `brainfs` are documented in this file and in [docs/changelog.md](docs/changelog.md).
 
+## 0.2.0 (unreleased)
+
+### Improvement
+
+**Opt-in database-enforced workspace isolation.** Pass `withRls: true` to `BrainFs.open({ migrate: true, withRls: true })` or `--with-rls` to `brainfs migrate` on Postgres 16+ to lock every workspace table to the active `workspaceId` inside each database transaction, so a custom query that leaves out a workspace filter returns zero rows instead of another tenant's files. Default `migrate` keeps direct table access unchanged for single-role and managed Postgres setups without role-creation privileges.
+
+**Mounts save your work automatically.** `brainfs mount` on Linux and macOS now saves each
+closed file to your workspace 1 second after writes stop, so your host app reads sandbox edits
+without `brainfs flush`, and a killed sandbox keeps the files it already saved. Pass
+`--auto-sync-ms <ms>` to change the wait, or `--auto-sync-ms 0` to save only on
+`brainfs flush`.
+
 ## 0.1.0 (2026-12-06)
 
 ### Feature

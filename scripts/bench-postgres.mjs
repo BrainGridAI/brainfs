@@ -51,6 +51,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
+/** Largest W1 (100-file commit) median of this tree, as a share of the A/B baseline median. */
+const W1_MAX_RATIO = 1.05;
 
 function parseArgs(argv) {
   const opts = {
@@ -292,7 +294,7 @@ async function startEphemeralPostgres() {
 function registerEphemeralCleanup(cid) {
   const clean = () => {
     try {
-      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore" });
+      execFileSync("docker", ["rm", "-f", "-v", cid], { stdio: "ignore" });
     } catch {
       // ignore
     }
@@ -414,6 +416,40 @@ async function startPgWireCounterProxy(targetHost, targetPort) {
 
 function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
+}
+
+/**
+ * BFS-15 AC20: when the tree under test has `fs_blob_pins`, seed 10,000 inline blobs pinned in
+ * 10 scopes after migrate, so commit timing runs against a database that holds pins. A baseline
+ * tree without the table runs unchanged. Connects on the raw URL so the seed is not counted in
+ * the round-trip metrics.
+ */
+async function seedBenchPins(rawDbUrl, runId) {
+  const { default: pg } = await import("pg");
+  const client = new pg.Client({ connectionString: rawDbUrl });
+  await client.connect();
+  try {
+    const exists = await client.query("SELECT to_regclass('fs_blob_pins') IS NOT NULL AS present");
+    if (!exists.rows[0]?.present) return 0;
+    const tag = `bench-pin:${runId}:`;
+    await client.query(
+      `INSERT INTO fs_blobs (sha256, byte_size, content, ref_count)
+       SELECT encode(sha256(c), 'hex'), length(c), c, 1
+       FROM (SELECT convert_to($1 || g::text, 'UTF8') AS c FROM generate_series(1, 10000) AS g) s
+       ON CONFLICT (sha256) DO NOTHING`,
+      [tag],
+    );
+    const pinned = await client.query(
+      `INSERT INTO fs_blob_pins (scope_id, sha256)
+       SELECT 'bench:pins-' || (g % 10)::text, encode(sha256(convert_to($1 || g::text, 'UTF8')), 'hex')
+       FROM generate_series(1, 10000) AS g
+       ON CONFLICT DO NOTHING`,
+      [tag],
+    );
+    return pinned.rowCount ?? 0;
+  } finally {
+    await client.end();
+  }
 }
 
 function makeEmbedding1536(seed) {
@@ -949,6 +985,8 @@ async function runAlternatingAb(opts) {
       timestamp: new Date().toISOString(),
       seedBaseMs,
       seedOptMs,
+      // BFS-15 AC20: the pins each run of this tree held while it timed commits.
+      optimizedPinsSeeded: optRuns.map((x) => x.pinsSeeded ?? 0),
       baseline: baseAgg,
       optimized: optAgg,
     };
@@ -959,6 +997,19 @@ async function runAlternatingAb(opts) {
     if (opts.mdOut) {
       mkdirSync(path.dirname(opts.mdOut), { recursive: true });
       writeFileSync(opts.mdOut, summaryMd, "utf8");
+    }
+
+    // BFS-15 AC20: the median 100-file commit (W1) of this tree is at most 105% of the
+    // baseline median. A slower tree fails the run.
+    const w1Base = baseMap.get("W1");
+    const w1Opt = optAgg.find((r) => r.id === "W1");
+    if (w1Base && w1Opt) {
+      const ratio = w1Opt.p50Ms / w1Base.p50Ms;
+      const verdict = ratio <= W1_MAX_RATIO ? "PASS" : "FAIL";
+      process.stdout.write(
+        `W1 commit median: ${w1Base.p50Ms.toFixed(2)} ms baseline -> ${w1Opt.p50Ms.toFixed(2)} ms (${(ratio * 100).toFixed(1)}% of baseline, limit ${(W1_MAX_RATIO * 100).toFixed(0)}%): ${verdict}\n`,
+      );
+      if (verdict === "FAIL") process.exitCode = 1;
     }
     if (gateError) {
       throw gateError;
@@ -1402,6 +1453,7 @@ async function main() {
       withSearch: true,
       withRls: opts.withRls,
     });
+    const pinsSeeded = await seedBenchPins(rawDbUrl, runId);
 
     const moduleCount = opts.treeFiles - 1;
     const seededShas = new Array(moduleCount);
@@ -2012,6 +2064,7 @@ async function main() {
       repoRoot: opts.repoRoot,
       treeFiles: opts.treeFiles,
       seedTreeMs,
+      pinsSeeded,
       timestamp: new Date().toISOString(),
       results,
       batchResults,
