@@ -307,7 +307,7 @@ Scenario Outline: Benchmark aggregation and regression gate validate workload ID
 
 ## Decisions
 
-none
+- **D14** (made): Spec approved as `af6a62517ade`, prototype attachment `1da0a288-8f18-400c-99f5-8187f73e6c9c`. Decided: the user (`"/kit-materialize"`).
 
 ## Technical design
 
@@ -437,3 +437,35 @@ create:
 - Inputs checked: raw `SELECT *` on all 8 tables with `app.workspace_id` set (AC1.1 to AC1.8) · `app.workspace_id` unset, empty `''`, post-`COMMIT`, post-`ROLLBACK`, and unused workspace id (AC2.1 to AC2.5) · uncontextualized, cross-workspace, empty `''`, new-workspace `INSERT`, `UPDATE`, `DELETE`, and cross-workspace `commit_id` FK (AC3.1 to AC3.8) · `NOSUPERUSER CREATEROLE` repeated/deferred search/adapter migrations, `NOCREATEROLE` with/without roles, CLI subcommands, and ungranted runtime login (AC4.1 to AC4.7) · all 32 K4 tenant methods across superuser URL, `NOSUPERUSER` tenant-only URL, explicit caller tx `dbAdapter`, and Mount Gateway (AC5.1 to AC5.3, AC12) · 84 interleaved ops, conflict rollback, caller tx pre-state, and idle `current_user`/`app.workspace_id` checks on `max = 1` pool (AC6) · `fs_blobs` dedup, unreferenced read denial, and blocked direct `SELECT`/`INSERT`/`UPDATE`/`DELETE` as `brainfs_app` (AC7.1 to AC7.5) · immediate `pending_until` clear + shared digest survival across delete + `gcBlobs(0)` and `objectStore.delete` retry (AC8.1 to AC8.5) · `brainfs_admin` vs tenant-only `brainfs_app` privileges (AC9.1 to AC9.5) · wire round-trip caps (AC10), `EXPLAIN` B-tree/GIN/HNSW plans (AC11), and `--assert-max-regression-pct` unit + 3-round A/B gates (AC13, Proof needs).
 - Children: none yet. Materialize adds one `## Tree` section.
 - Approval: pending.
+
+## Tree
+
+| Child | Title | Blocked by | Proves | Tags |
+| :--- | :--- | :--- | :--- | :--- |
+| BFS-29 | Queries, turns, mounts, and garbage collection stay within their workspace or admin role | none | AC1, AC2, AC3, AC4, AC5, AC6, AC7, AC8, AC9, AC10, AC11, AC12 | `[auth, db]` |
+| BFS-30 | Latency checks enforce regression budgets and operators find the isolation setup documented | BFS-29 | AC13 | `[db]` |
+
+### Coverage matrix
+
+| Scenario | Child |
+| :--- | :--- |
+| AC1 | BFS-29 |
+| AC2 | BFS-29 |
+| AC3 | BFS-29 |
+| AC4 | BFS-29 |
+| AC5 | BFS-29 |
+| AC6 | BFS-29 |
+| AC7 | BFS-29 |
+| AC8 | BFS-29 |
+| AC9 | BFS-29 |
+| AC10 | BFS-29 |
+| AC11 | BFS-29 |
+| AC12 | BFS-29 |
+| AC13 | BFS-30 |
+
+- **Surfaces:** J1 `@sdk` -> BFS-29 · J1 `@gateway` -> BFS-29 · J1 `@cli` -> BFS-29 · J2 `@sdk` -> BFS-29.
+- **Docs and changelog:** `README.md`, `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md`, `docs/changelog.md` -> BFS-30.
+- **UI library / components:** no UI surface.
+- **Events:** none.
+- **Proof needs:** local Postgres 17 + `pgvector` integration checks (`NOSUPERUSER CREATEROLE`, isolated `NOCREATEROLE`, `NOINHERIT` zero-direct-grant `brainfs_app`, `brainfs_admin` GC, `max = 1` pooler, wire RTTs, `EXPLAIN` + `auto_explain`) and `#5: BFS-15` (`fs_blob_pins`) rebase contingency -> BFS-29 · 3-round alternating A/B `scripts/bench-postgres.mjs` gates (`--assert-max-regression-pct 5` on `W1`..`W9` and `--search-bench --assert-max-regression-pct 10` on `S1`..`S3`) against `origin/dev` -> BFS-30.
+- **Files:** `crates/brainfs-core/src/store.rs`, `packages/brainfs/src/lib.rs`, `tests/integration/vfs-and-gateway.test.ts`, `migrations/20261207145518_workspace_rls.sql`, `tests/integration/postgres-rls.test.ts` -> BFS-29 · `scripts/bench-postgres.mjs`, `README.md`, `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md`, `docs/changelog.md`, `tests/unit/bench-regression-gate.test.ts` -> BFS-30.
