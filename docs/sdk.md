@@ -21,6 +21,27 @@ const fs = await BrainFs.open({
 });
 ```
 
+### Postgres row-level security and connection poolers (`withRls`)
+
+On Postgres 16+, pass `withRls: true` with `migrate: true` to have Postgres refuse every row of another workspace, also for a query that leaves out the `workspace_id` filter:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.MIGRATION_DATABASE_URL,
+  migrate: true,
+  withRls: true,
+});
+```
+
+- Run the migration once with a login that can create roles. The migration creates `brainfs_app` and `brainfs_admin`, makes `brainfs_admin` the owner of the brainfs tables, and grants the migrating login both roles with `WITH INHERIT FALSE, SET TRUE`. A login without `CREATEROLE` fails with SQLSTATE `42501`, and the message names the `CREATE ROLE` and `GRANT` statements for a database administrator to run first.
+- Once enabled, RLS stays on: a later `migrate: true` without `withRls` keeps it on. There is no downgrade.
+- `withRls: true` without `migrate: true` checks that RLS is already on, and fails with `invalid_argument` when it is not, or when there is no `databaseUrl` or `dbAdapter`.
+- Give the runtime login only `GRANT brainfs_app TO app_user WITH INHERIT FALSE, SET TRUE;`. A login without it fails on `BrainFs.open` with a `storage_error` whose message names SQLSTATE `42501` and the `GRANT`. Give `gcBlobs` its own worker login with `GRANT brainfs_admin TO gc_worker WITH INHERIT FALSE, SET TRUE;` in addition to `brainfs_app`.
+- Every brainfs call sets `app.workspace_id` and the role with `SET LOCAL` semantics and restores them before it returns, so transaction-mode poolers and a shared `dbAdapter` pool are safe. Never run a session-level `SET app.workspace_id` yourself on a pooled connection.
+- A custom `BrainFsStore` that does not implement `migrate_with_options` rejects `withRls: true` with `invalid_argument`.
+- Row-level security protects against a query that leaves out the workspace filter. It does not protect against code that holds the database login, because that code can set `app.workspace_id` itself. Keep the login on the host.
+
 ### Sharing a serverless Node connection pool (`dbAdapter`)
 
 On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:

@@ -11,7 +11,7 @@ flowchart LR
   end
 
   subgraph DB["Postgres + optional Object Store"]
-    PG[("fs_workspaces\nfs_files · fs_blobs\nfs_commits · fs_file_history\nfs_path_claims · fs_chunks")]
+    PG[("fs_workspaces\nfs_files · fs_blobs\nfs_commits · fs_commit_changes\nfs_path_claims · fs_chunks")]
     OBJ[("S3 / R2 / GCS\nblobs > 256 KiB")]
   end
 
@@ -42,10 +42,13 @@ Every network client in the workspace compiles against `rustls`. `Cargo.lock` co
 
 ## Postgres schema and atomic turn commit
 
-Two timestamped SQL migrations define the storage engine:
+Timestamped SQL migrations define the storage engine. `migrate` records each one in `fs_schema_migrations` and applies it once:
 
 1. `migrations/20261206060000_brainfs_core.sql` creates `fs_workspaces`, `fs_blobs`, `fs_workspace_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_path_claims`, `fs_gateway_sessions`, and the `app_commit_fs_turn` PL/pgSQL function.
-2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) and creates `fs_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index when `withSearch: true` (or `brainfs migrate`) is run.
+2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) and creates `fs_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index when `withSearch: true` (or `brainfs migrate --with-search`) is run.
+3. `migrations/20261206221023_perf_bulk_ops.sql` and `migrations/20261207101551_blob_pins.sql` add the bulk read and write functions and the `fs_blob_pins` table.
+4. `migrations/20261207145518_workspace_rpcs.sql` (always applied) routes every store call through one `app_*` SQL function per operation and adds composite `(workspace_id, commit_id)` foreign keys.
+5. `migrations/20261207145519_workspace_rls.sql` (only with `withRls: true` or `--with-rls`) enables row-level security.
 
 ### How `app_commit_fs_turn` serializes mutations
 
@@ -56,7 +59,7 @@ Every turn buffers writes, ranged edits, deletes, and renames in memory, then co
 3. For every touched path, the function verifies active `fs_path_claims` (`exclusive` lease blocks other sessions) and checks `expected_sha256` against the current `fs_files.sha256` (`conflict` error on mismatch).
 4. Net workspace byte delta is checked against `fs_workspaces.max_bytes` across writes, overwrites, and renames (`quota_exceeded` on overflow).
 5. Reference counts on `fs_blobs` increment for newly referenced digests and decrement for replaced or deleted digests inside the same transaction.
-6. A row in `fs_commits`, per-file rows in `fs_commit_changes`, and lineage rows in `fs_file_history` (preserving `file_lineage_id` across `rename_file`) land together, followed by `pg_notify('brainfs_commits', ...)` for live gateway subscribers.
+6. A row in `fs_commits` and per-file rows in `fs_commit_changes` (a rename records `previous_path`) land together, followed by `pg_notify('brainfs_commits', ...)` for live gateway subscribers.
 
 ### Inline vs object-storage blob tiering
 
@@ -67,6 +70,37 @@ Blobs at or below `262,144` bytes (`256 KiB`, constraint `K1`) live inline in `f
 `fs_blob_pins (scope_id, sha256)` holds host-wide references from layers built on brainfs (migration `*_blob_pins.sql`). Pins are the fourth reference source: `ref_count` of a blob equals its `fs_files` rows, its distinct `fs_commit_changes` rows and its `fs_blob_pins` rows at every recompute (commit, checkpoint collapse, `gcBlobs` reconcile, pin and unpin). The `gcBlobs` claim and its final delete also refuse any blob with a pin row, so a pin and a GC run never lose bytes between them.
 
 Every pin function takes its locks in one order: the workspace advisory lock (stage only), the scope advisory lock (`hashtextextended('brainfs_pin_scope:' || scope_id, 0)`), the `fs_blobs` rows in ascending `sha256` order `FOR NO KEY UPDATE`, then `fs_workspace_blobs`. A blob that a GC run has claimed (`gc_locked_until` set) is refused with `blob_not_found`. A pin is authorized by the workspace of the handle that writes it; `stagePinnedBlobs` and `readPinnedBlob` are authorized by the scope alone.
+
+### Database-level tenant isolation and roles (opt-in `--with-rls`)
+
+Every tenant store method of `PostgresStore` and of the `dbAdapter` store calls one public `app_*` SQL function. The function calls `app_enter_workspace(workspace_id)`, which sets `app.workspace_id` with `set_config(..., true)` (`SET LOCAL` semantics), runs its query with explicit `workspace_id` predicates, and restores the caller's role and `app.workspace_id` before it returns. No tenant state stays on a pooled connection, so the model is safe behind transaction-mode poolers (PgBouncer, Supavisor, RDS Proxy).
+
+The two modes:
+
+| | Default (`migrate: true`) | Opt-in (`withRls: true`, Postgres 16+) |
+|---|---|---|
+| `app_*` functions | `SECURITY INVOKER`, run with the caller's own privileges | `SECURITY INVOKER`, and each one runs `SET LOCAL ROLE brainfs_app` |
+| 8 workspace tables (`fs_workspaces`, `fs_workspace_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_path_claims`, `fs_gateway_sessions`, `fs_chunks`) | No row-level security | Policies `brainfs_workspace_isolation` (permissive) and `brainfs_workspace_isolation_strict` (restrictive): `workspace_id = current_setting('app.workspace_id')` for reads and writes. The restrictive policy keeps another permissive policy on the table from widening access. |
+| Global `fs_blobs` and `fs_blob_pins` | Caller's table privileges | No row-level security; every privilege outside `brainfs_admin` is revoked |
+| `_brainfs_definer_*` helpers (the only code that reads or writes `fs_blobs` and `fs_blob_pins`) | `SECURITY INVOKER` | `SECURITY DEFINER` owned by `brainfs_admin`, `EXECUTE` only for `brainfs_app` and `brainfs_admin`, pinned `search_path` |
+
+Roles under RLS:
+
+- The migration refuses a `brainfs_app` with `SUPERUSER`, `LOGIN` or `BYPASSRLS`, a `brainfs_admin` with `SUPERUSER` or `LOGIN`, and any non-superuser login, or `brainfs_app` itself, that inherits `brainfs_admin`, directly or through a group role. Each refusal is SQLSTATE `42501` and names the `ALTER ROLE` or `REVOKE` statement that fixes it.
+- `brainfs_app` (`NOLOGIN NOINHERIT NOBYPASSRLS`) is the active role of every tenant call. A runtime login needs `GRANT brainfs_app TO <login> WITH INHERIT FALSE, SET TRUE`: it can assume the role inside a function, and it never inherits its privileges.
+- `brainfs_admin` (`NOLOGIN NOINHERIT`, `BYPASSRLS` when a superuser migrates) owns the tables, `fs_blobs`, and the definer helpers. `gcBlobs` needs `GRANT brainfs_admin TO <login> WITH INHERIT FALSE, SET TRUE`: it prunes the workspace's history as `brainfs_app`, then reconciles `ref_count` across all workspaces and claims and deletes zero-reference blobs as `brainfs_admin`.
+- A definer helper that takes a workspace refuses any workspace other than the active `app.workspace_id` (SQLSTATE `42501`). Content deduplicates across workspaces: the helpers return a blob only to a workspace that references or staged it.
+- Pin calls follow the same model: `app_pin_blobs` and `app_stage_pinned_blobs` enter the workspace, and the scope-only calls (`app_unpin_blobs`, `app_unpin_scope`, `app_list_pinned_blobs`, `app_read_pinned_blob`) run as `brainfs_app`.
+
+RLS fails closed. `_brainfs_assert_rls_consistent()` compares the ledger row `20261207145519_workspace_rls` with `relrowsecurity` on the 8 tables, and every `app_*` call raises SQLSTATE `42501` ("re-run brainfs migrate --with-rls") when they disagree. Under RLS every role can read the ledger, and only a login that ran `migrate` can add to it. In default mode a login that cannot read the ledger is checked against the table flags only. A plain `migrate` after RLS is on applies the RLS step again, so RLS never turns off. The repeated step changes only what differs, so it takes no `ACCESS EXCLUSIVE` table lock on a database that is already in the right state.
+
+The first `migrate` after an upgrade to this version adds a `(workspace_id, commit_id)` unique key on `fs_commits` and validates the composite foreign keys of `fs_files` and `fs_commit_changes`. That step waits at most 5 seconds for each table lock: when a live transaction holds one of the three tables, `migrate` fails, changes nothing, and asks you to run it again. Building the key still locks the tables for the length of the build, so on a large database run that first `migrate` in a maintenance window.
+
+Threat model. Row-level security stops a query that leaves out the `workspace_id` filter, for example a bug in a custom query or report, from reading or writing another workspace's rows. It does not isolate tenants that hold the database login: a login with `brainfs_app` can set `app.workspace_id` to any workspace, and a login with `brainfs_admin` reads every row. Keep the database login on the host, as the Mount Gateway does, and never give it to sandboxed code.
+
+The migration owns every function in the brainfs schema whose name starts with `app_` or `_brainfs_`: under RLS it moves them to `brainfs_admin`. Keep host functions out of these prefixes, or in another schema.
+
+A superuser session bypasses row-level security as in any Postgres database. To read tenant rows by hand, run `BEGIN; SET LOCAL ROLE brainfs_admin; ... COMMIT;`.
 
 ## Mount VFS cache, snapshot, and budget model
 

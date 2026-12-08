@@ -277,7 +277,9 @@ let databaseUrl = "";
 let pgContainerId: string | null = null;
 
 beforeAll(() => {
-  const pg = startTestPostgresContainer("brainfs-bfs17");
+  // Both platform suites open about 100 never-closed handles, one idle connection each, which
+  // fills the default 100 connections when the Linux FUSE3 suite runs too.
+  const pg = startTestPostgresContainer("brainfs-bfs17", { maxConnections: 400 });
   pgContainerId = pg.containerId;
   databaseUrl = pg.url;
   return new Promise<void>((resolveMigrate, rejectMigrate) => {

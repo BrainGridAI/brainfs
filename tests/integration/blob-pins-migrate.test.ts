@@ -178,8 +178,9 @@ describe("BFS-15 blob pins migration on the Postgres stores", () => {
             "SELECT indexdef FROM pg_indexes WHERE tablename = 'fs_blob_pins' AND indexdef LIKE '%(sha256)%'",
           );
           expect(idx.rows.length).toBeGreaterThanOrEqual(1);
+          // BFS-9: the commit delegates every ref_count recount to this helper.
           const def = await db.query(
-            "SELECT pg_get_functiondef('app_commit_fs_turn_impl'::regproc) AS def",
+            "SELECT pg_get_functiondef('_brainfs_definer_recompute_blob_ref_counts'::regproc) AS def",
           );
           expect(String(def.rows[0]?.def)).toContain("fs_blob_pins");
           const versions = (

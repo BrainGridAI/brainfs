@@ -20,7 +20,7 @@ The `brainfs` binary operates in two modes:
 
 ### Database and gateway administration
 
-- `brainfs migrate [--with-search]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql`, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed).
+- `brainfs migrate [--with-search] [--with-rls]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql` and the always-applied migrations, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed) and prints `{"ok":true,"withSearch":true,"withRls":true,"rlsEnabled":true}`. `--with-rls` (Postgres 16+) creates the roles `brainfs_app` and `brainfs_admin` and the row-level security policy `brainfs_workspace_isolation` on the 8 workspace tables; `rlsEnabled` stays `true` on every later `migrate`. With RLS on, inspect tenant rows by hand with `BEGIN; SET LOCAL ROLE brainfs_admin; ... COMMIT;`.
 - `brainfs serve [--listen 127.0.0.1:7480] --secret <SECRET> [--max-workspace-bytes 10737418240]`: runs the standalone Axum HTTP + SSE Mount Gateway (`BRAINFS_LISTEN` and `BRAINFS_SECRET` also accepted).
 - `brainfs token mint --secret <SECRET> --workspace <ID> [--session <SID>] [--read-root /] [--allow-write /] [--deny-write /.locked] [--ttl-secs 900] [--max-session-secs 28800] [--json]`: registers a gateway session and prints its token bundle.
 - `brainfs token revoke --workspace <ID> --session <SID>`: revokes an active gateway session immediately.
