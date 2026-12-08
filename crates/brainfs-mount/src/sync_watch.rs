@@ -647,11 +647,29 @@ impl WorkspaceStagingDaemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
-        let mut list = std::fs::read_to_string(&path).unwrap_or_default();
-        list.push_str(backup_rel);
-        list.push('\n');
-        let _ = write_private_runtime_file(&path, list.as_bytes());
+        let mut list = std::fs::read_to_string(&path)
+            .map(|text| Self::backup_list_entries(&text))
+            .unwrap_or_default();
+        list.push(backup_rel.to_string());
+        let _ = write_private_runtime_file(&path, Self::backup_list_text(&list).as_bytes());
         self.keep_dirty();
+    }
+
+    /// The paths of the `conflict_backups` runtime file. The file is a JSON array of strings, so a
+    /// path that holds a newline stays one record. A file of an earlier build has one path on
+    /// each line; this reads it too.
+    fn backup_list_entries(text: &str) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(text).unwrap_or_else(|_| {
+            text.lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    /// The text of the `conflict_backups` runtime file for `list`: a JSON array of strings.
+    fn backup_list_text(list: &[String]) -> String {
+        serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// After a local rename of `from` to `to`, moves each recorded conflict backup at `from` or
@@ -660,30 +678,30 @@ impl WorkspaceStagingDaemon {
     /// rename, so no check reads the list between the rename and this update.
     fn rename_conflict_backups_locked(&self, from: &str, to: &str) {
         let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
-        let Ok(list) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
+        let list = Self::backup_list_entries(&text);
         let moved = Self::renamed_backup_list(&list, from, to);
         if moved != list {
-            let _ = write_private_runtime_file(&path, moved.as_bytes());
+            let _ = write_private_runtime_file(&path, Self::backup_list_text(&moved).as_bytes());
         }
     }
 
     /// The backup list with each path at `from` or under it moved to `to`.
-    fn renamed_backup_list(list: &str, from: &str, to: &str) -> String {
+    fn renamed_backup_list(list: &[String], from: &str, to: &str) -> Vec<String> {
         let from_prefix = format!("{from}/");
-        let mut out = String::with_capacity(list.len());
-        for rel in list.lines().filter(|l| !l.is_empty()) {
-            if rel == from {
-                out.push_str(to);
-            } else if let Some(rest) = rel.strip_prefix(&from_prefix) {
-                out.push_str(&format!("{to}/{rest}"));
-            } else {
-                out.push_str(rel);
-            }
-            out.push('\n');
-        }
-        out
+        list.iter()
+            .map(|rel| {
+                if rel == from {
+                    to.to_string()
+                } else if let Some(rest) = rel.strip_prefix(&from_prefix) {
+                    format!("{to}/{rest}")
+                } else {
+                    rel.clone()
+                }
+            })
+            .collect()
     }
 
     /// True while a recorded conflict backup is on the mount. It forgets the backups that the
@@ -694,21 +712,21 @@ impl WorkspaceStagingDaemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
-        let Ok(list) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(&path) else {
             return false;
         };
-        let recorded: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
-        let live: Vec<&str> = recorded
+        let recorded = Self::backup_list_entries(&text);
+        let live: Vec<String> = recorded
             .iter()
-            .copied()
             .filter(|rel| lstat_confined(&self.work_dir, rel).is_ok())
+            .cloned()
             .collect();
         if live.is_empty() {
             let _ = std::fs::remove_file(&path);
             return false;
         }
         if live.len() != recorded.len() {
-            let _ = write_private_runtime_file(&path, format!("{}\n", live.join("\n")).as_bytes());
+            let _ = write_private_runtime_file(&path, Self::backup_list_text(&live).as_bytes());
         }
         true
     }
@@ -5415,22 +5433,57 @@ mod tests {
 
     #[test]
     fn bfs_17_a_rename_moves_the_conflict_backups_under_it() {
-        let list = "other/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nz.brainfs-conflict\n";
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rename = WorkspaceStagingDaemon::renamed_backup_list;
+        let list = owned(&[
+            "other/x.txt.brainfs-conflict",
+            "other2/y.brainfs-conflict",
+            "z.brainfs-conflict",
+        ]);
         // mv other docs: only the backup under other moves.
         assert_eq!(
-            WorkspaceStagingDaemon::renamed_backup_list(list, "other", "docs"),
-            "docs/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nz.brainfs-conflict\n"
+            rename(&list, "other", "docs"),
+            owned(&[
+                "docs/x.txt.brainfs-conflict",
+                "other2/y.brainfs-conflict",
+                "z.brainfs-conflict",
+            ])
         );
         // A rename of the backup itself moves its record.
         assert_eq!(
-            WorkspaceStagingDaemon::renamed_backup_list(list, "z.brainfs-conflict", "keep/z"),
-            "other/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nkeep/z\n"
+            rename(&list, "z.brainfs-conflict", "keep/z"),
+            owned(&[
+                "other/x.txt.brainfs-conflict",
+                "other2/y.brainfs-conflict",
+                "keep/z",
+            ])
         );
         // A rename of an unrelated path changes nothing.
+        assert_eq!(rename(&list, "oth", "x"), list);
+    }
+
+    #[test]
+    fn bfs_17_a_backup_path_with_a_newline_stays_one_record() {
+        let entries = WorkspaceStagingDaemon::backup_list_entries;
+        let text = WorkspaceStagingDaemon::backup_list_text;
+        // 233db38: mv other $'a\nb' must keep one record at the new path, never two paths that
+        // do not exist.
+        let list = vec!["other/x.txt.brainfs-conflict".to_string()];
+        let moved = WorkspaceStagingDaemon::renamed_backup_list(&list, "other", "a\nb");
+        assert_eq!(moved, vec!["a\nb/x.txt.brainfs-conflict".to_string()]);
+        assert_eq!(entries(&text(&moved)), moved);
+        // A backup recorded at a path with a newline reads back as the same one path.
+        let odd = vec!["dir\nname/f.brainfs-conflict".to_string(), "g".to_string()];
+        assert_eq!(entries(&text(&odd)), odd);
+        // The file of an earlier build (one path on each line) still reads.
         assert_eq!(
-            WorkspaceStagingDaemon::renamed_backup_list(list, "oth", "x"),
-            list
+            entries("a.brainfs-conflict\n\nb/c.brainfs-conflict\n"),
+            vec![
+                "a.brainfs-conflict".to_string(),
+                "b/c.brainfs-conflict".to_string()
+            ]
         );
+        assert!(entries("").is_empty());
     }
 
     #[test]
