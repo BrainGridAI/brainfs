@@ -764,80 +764,80 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     const expectedHostMetrics = [
       {
         op: "Workspace attach + `beginTurn`",
-        brainfsMs: 4.64,
-        brainfsP95: "p95 6.23 ms",
-        vercelMs: 361.06,
+        brainfsMs: 8.89,
+        brainfsP95: "p95 17.29 ms",
+        vercelMs: 465.98,
         vercelP95: null,
-        modalMs: 647.88,
+        modalMs: 493.24,
         modalP95: null,
-        vsVercel: "77.8x",
-        vsModal: "139.6x",
+        vsVercel: "52.4x",
+        vsModal: "55.5x",
       },
       {
         op: "Read 1 file (`4 KiB`)",
-        brainfsMs: 0.44,
-        brainfsP95: "p95 0.50 ms",
-        vercelMs: 143.12,
-        vercelP95: "p95 183.45 ms",
-        modalMs: 112.0,
-        modalP95: "p95 113.81 ms",
-        vsVercel: "325.3x",
-        vsModal: "254.5x",
+        brainfsMs: 0.75,
+        brainfsP95: "p95 1.80 ms",
+        vercelMs: 129.11,
+        vercelP95: "p95 149.63 ms",
+        modalMs: 155.25,
+        modalP95: "p95 158.54 ms",
+        vsVercel: "172.1x",
+        vsModal: "207.0x",
       },
       {
         op: "Read 1 file (`256 KiB`)",
-        brainfsMs: 2.4,
-        brainfsP95: "p95 2.48 ms",
-        vercelMs: 157.34,
-        vercelP95: "p95 173.44 ms",
-        modalMs: 118.4,
-        modalP95: "p95 119.92 ms",
-        vsVercel: "65.6x",
-        vsModal: "49.3x",
+        brainfsMs: 6.19,
+        brainfsP95: "p95 8.62 ms",
+        vercelMs: 147.99,
+        vercelP95: "p95 160.05 ms",
+        modalMs: 157.71,
+        modalP95: "p95 158.83 ms",
+        vsVercel: "23.9x",
+        vsModal: "25.5x",
       },
       {
         op: "Read 100 files (`100 x 4 KiB`)",
-        brainfsMs: 3.86,
-        brainfsP95: "p95 6.27 ms",
-        vercelMs: 966.75,
-        vercelP95: "p95 944.18 ms",
-        modalMs: 913.33,
-        modalP95: "p95 949.95 ms",
-        vsVercel: "250.5x",
-        vsModal: "236.6x",
+        brainfsMs: 5.93,
+        brainfsP95: "p95 10.08 ms",
+        vercelMs: 954.62,
+        vercelP95: "p95 1,097.40 ms",
+        modalMs: 1317.35,
+        modalP95: "p95 1,338.58 ms",
+        vsVercel: "161.0x",
+        vsModal: "222.2x",
       },
       {
         op: "Write 1 file (`4 KiB`)",
-        brainfsMs: 2.8,
-        brainfsP95: "p95 3.49 ms",
-        vercelMs: 150.95,
-        vercelP95: "p95 174.85 ms",
-        modalMs: 217.22,
-        modalP95: "p95 218.38 ms",
-        vsVercel: "53.9x",
-        vsModal: "77.6x",
+        brainfsMs: 5.28,
+        brainfsP95: "p95 7.02 ms",
+        vercelMs: 138.02,
+        vercelP95: "p95 151.26 ms",
+        modalMs: 308.2,
+        modalP95: "p95 314.36 ms",
+        vsVercel: "26.1x",
+        vsModal: "58.4x",
       },
       {
         op: "Write 1 file (`256 KiB`)",
-        brainfsMs: 6.28,
-        brainfsP95: "p95 9.14 ms",
-        vercelMs: 176.23,
-        vercelP95: "p95 279.70 ms",
-        modalMs: 226.96,
-        modalP95: "p95 377.19 ms",
-        vsVercel: "28.1x",
-        vsModal: "36.1x",
+        brainfsMs: 9.25,
+        brainfsP95: "p95 10.68 ms",
+        vercelMs: 138.2,
+        vercelP95: "p95 557.02 ms",
+        modalMs: 319.22,
+        modalP95: "p95 389.88 ms",
+        vsVercel: "14.9x",
+        vsModal: "34.5x",
       },
       {
         op: "Write 100 files (`100 x 4 KiB`)",
-        brainfsMs: 16.33,
-        brainfsP95: "p95 84.52 ms",
-        vercelMs: 163.59,
-        vercelP95: "p95 265.93 ms",
-        modalMs: 1577.65,
-        modalP95: "p95 1,582.14 ms",
-        vsVercel: "10.0x",
-        vsModal: "96.6x",
+        brainfsMs: 24.97,
+        brainfsP95: "p95 29.17 ms",
+        vercelMs: 199.38,
+        vercelP95: "p95 313.54 ms",
+        modalMs: 2321.02,
+        modalP95: "p95 2,329.97 ms",
+        vsVercel: "8.0x",
+        vsModal: "93.0x",
       },
     ];
 
@@ -846,6 +846,10 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     for (const [i, exp] of expectedHostMetrics.entries()) {
       const row = hostRows[i + 1] ?? [];
       expect(row[0]).toBe(exp.op);
+      // Every repeated cell comes from one unified run without semicolon split-run disclaimers
+      for (const cell of row.slice(1, 4)) {
+        expect(cell).not.toContain(";");
+      }
       expectExactMetricToken(row[1] ?? "", `${exp.brainfsMs.toFixed(2)} ms`);
       expectExactMetricToken(row[1] ?? "", exp.brainfsP95);
       expectExactMetricToken(
@@ -895,45 +899,130 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       4,
       "2. Inside live Vercel Sandbox (Firecracker microVM)",
     );
-    expect(vercelSub).toContain("319.99 ms");
+    expect(vercelSub).toContain("463.54 ms");
     expect(vercelSub).toContain("write-back cache");
     const vercelRows = parseMarkdownTableRows(vercelSub);
     expect(vercelRows[0]).toEqual([
       "In-VM Operation (`node:fs`)",
       "Native Vercel `/tmp` ext4",
-      "`brainfs` FUSE3 (`75.81 ms` WAN tunnel)",
+      "`brainfs` FUSE3 (`80.40 ms` WAN tunnel)",
       "`brainfs` Co-located Gateway (`< 0.2 ms` macOS `NFSv3`)",
     ]);
-    const expectedVercelRows: ReadonlyArray<readonly [string, string, string, string]> = [
-      ["Warm read 1 file (`4 KiB`)", "0.02 ms", "0.12 ms", "0.65 ms"],
-      ["Warm read 1 file (`256 KiB`)", "0.25 ms", "0.27 ms", "cached locally"],
-      ["Warm read 100 files (`100 x 4 KiB`)", "1.03 ms", "11.87 ms", "88.11 ms"],
-      ["Cold first-open read (`4 KiB`)", "requires pre-upload", "158.99 ms", "45.64 ms"],
-      ["Local write 1 file (`4 KiB`)", "0.25 ms", "0.21 ms", "local write-back cache"],
-      ["Local write 1 file (`256 KiB`)", "0.33 ms", "0.41 ms", "local write-back cache"],
-      ["Local write 100 files (`100 x 4 KiB`)", "22.00 ms", "20.07 ms", "local write-back cache"],
-      ["Durable commit 1 file (`4 KiB`)", "2,273.25 ms", "160.04 ms", "22.42 ms"],
-      ["Durable commit 1 file (`256 KiB`)", "2,273.25 ms", "187.94 ms", "29.57 ms"],
-      ["Durable commit 100 files (`100 x 4 KiB`)", "2,273.25 ms", "239.82 ms", "336.11 ms"],
-      ["Sandbox A -> Sandbox B handoff", "2,820.86 ms", "639.02 ms", "22.42 ms"],
+    const expectedVercelRows: ReadonlyArray<
+      readonly [string, string, string | null, string, string | null, string, string | null]
+    > = [
+      [
+        "Warm read 1 file (`4 KiB`)",
+        "0.01 ms",
+        "p95 0.01 ms",
+        "0.15 ms",
+        "p95 0.16 ms",
+        "1.43 ms",
+        "p95 2.37 ms",
+      ],
+      [
+        "Warm read 1 file (`256 KiB`)",
+        "0.14 ms",
+        "p95 0.50 ms",
+        "0.36 ms",
+        "p95 0.64 ms",
+        "1.53 ms",
+        "p95 2.68 ms",
+      ],
+      [
+        "Warm read 100 files (`100 x 4 KiB`)",
+        "0.66 ms",
+        "p95 0.93 ms",
+        "12.17 ms",
+        "p95 12.71 ms",
+        "157.30 ms",
+        "p95 184.66 ms",
+      ],
+      [
+        "Cold first-open read (`4 KiB`)",
+        "requires pre-upload",
+        null,
+        "78.69 ms",
+        null,
+        "9.69 ms",
+        null,
+      ],
+      [
+        "Local write 1 file (`4 KiB`)",
+        "0.15 ms",
+        "p95 0.21 ms",
+        "0.21 ms",
+        "p95 0.33 ms",
+        "local write-back cache",
+        null,
+      ],
+      [
+        "Local write 1 file (`256 KiB`)",
+        "0.21 ms",
+        "p95 0.29 ms",
+        "0.28 ms",
+        "p95 0.36 ms",
+        "local write-back cache",
+        null,
+      ],
+      [
+        "Local write 100 files (`100 x 4 KiB`)",
+        "15.74 ms",
+        "p95 19.17 ms",
+        "18.94 ms",
+        "p95 20.21 ms",
+        "local write-back cache",
+        null,
+      ],
+      [
+        "Durable commit 1 file (`4 KiB`)",
+        "3,258.19 ms",
+        null,
+        "172.07 ms",
+        "p95 188.35 ms",
+        "35.34 ms",
+        "p95 38.43 ms",
+      ],
+      [
+        "Durable commit 1 file (`256 KiB`)",
+        "3,258.19 ms",
+        null,
+        "213.07 ms",
+        "p95 224.30 ms",
+        "44.75 ms",
+        "p95 47.36 ms",
+      ],
+      [
+        "Durable commit 100 files (`100 x 4 KiB`)",
+        "3,258.19 ms",
+        null,
+        "254.68 ms",
+        "p95 263.83 ms",
+        "606.56 ms",
+        "p95 722.98 ms",
+      ],
+      ["Sandbox A -> Sandbox B handoff", "3,731.98 ms", null, "714.30 ms", null, "35.34 ms", null],
     ];
-    expect(Number((160.04 + 319.99 + 158.99).toFixed(2))).toBe(639.02);
+    expect(Number((172.07 + 463.54 + 78.69).toFixed(2))).toBe(714.3);
     expect(vercelRows.slice(1)).toHaveLength(expectedVercelRows.length);
-    for (const [i, [op, ext4Cell, fuseCell, colocCell]] of expectedVercelRows.entries()) {
+    for (const [
+      i,
+      [op, ext4Cell, ext4P95, fuseCell, fuseP95, colocCell, colocP95],
+    ] of expectedVercelRows.entries()) {
       const row = vercelRows[i + 1] ?? [];
       expect(row).toHaveLength(4);
       expect(row[0]).toBe(op);
       assertCellMetric(row[1] ?? "", ext4Cell);
+      if (ext4P95) expectExactMetricToken(row[1] ?? "", ext4P95);
       assertCellMetric(row[2] ?? "", fuseCell);
+      if (fuseP95) {
+        expectExactMetricToken(row[2] ?? "", fuseP95);
+        expect(row[2] ?? "").not.toContain(";");
+      }
       assertCellMetric(row[3] ?? "", colocCell);
+      if (colocP95) expectExactMetricToken(row[3] ?? "", colocP95);
     }
-    expectExactMetricToken(vercelRows[8]?.[2] ?? "", "p95 164.39 ms");
-    expectExactMetricToken(vercelRows[9]?.[2] ?? "", "p95 289.01 ms");
-    expectExactMetricToken(vercelRows[10]?.[2] ?? "", "p95 473.65 ms");
-    expectExactMetricToken(vercelRows[8]?.[3] ?? "", "p95 24.31 ms");
-    expectExactMetricToken(vercelRows[9]?.[3] ?? "", "p95 31.17 ms");
-    expectExactMetricToken(vercelRows[10]?.[3] ?? "", "p95 384.97 ms");
-    expectExactMetricToken(vercelRows[11]?.[2] ?? "", "561.06 ms");
+    expectExactMetricToken(vercelRows[11]?.[2] ?? "", "503.49 ms");
 
     const modalSub = extractHeadingSection(
       cloudSub,
@@ -955,47 +1044,113 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "Modal `Volume` (`/mnt/vol`, persistent)",
       "`brainfs mount --auto` (`sync --watch`)",
     ]);
-    const expectedModalRows: ReadonlyArray<readonly [string, string, string, string]> = [
-      ["Initial attach / hydration", "0 ms", "647.88 ms", "1,333.98 ms"],
-      ["Warm read 1 file (`4 KiB`)", "0.02 ms", "0.11 ms", "0.03 ms"],
-      ["Warm read 1 file (`256 KiB`)", "0.03 ms", "0.13 ms", "0.02 ms"],
-      ["Warm read 100 files (`100 x 4 KiB`)", "1.93 ms", "11.57 ms", "1.80 ms"],
-      ["Local write 1 file (`4 KiB`)", "0.02 ms", "0.33 ms", "0.02 ms"],
-      ["Local write 1 file (`256 KiB`)", "0.09 ms", "0.55 ms", "0.15 ms"],
-      ["Local write 100 files (`100 x 4 KiB`)", "3.13 ms", "25.84 ms", "4.39 ms"],
-      ["Durable commit 1 file (`4 KiB`)", "lost when sandbox exits", "> 6,000 ms", "179.84 ms"],
-      ["Durable commit 1 file (`256 KiB`)", "lost when sandbox exits", "> 6,000 ms", "216.50 ms"],
+    const expectedModalRows: ReadonlyArray<
+      readonly [string, string, string | null, string, string | null, string, string | null]
+    > = [
+      ["Initial attach / hydration", "0 ms", null, "493.24 ms", null, "1,021.10 ms", null],
+      [
+        "Warm read 1 file (`4 KiB`)",
+        "0.02 ms",
+        "p95 0.02 ms",
+        "0.12 ms",
+        "p95 0.18 ms",
+        "0.04 ms",
+        "p95 0.05 ms",
+      ],
+      [
+        "Warm read 1 file (`256 KiB`)",
+        "0.03 ms",
+        "p95 0.22 ms",
+        "0.14 ms",
+        "p95 0.16 ms",
+        "0.02 ms",
+        "p95 0.26 ms",
+      ],
+      [
+        "Warm read 100 files (`100 x 4 KiB`)",
+        "1.74 ms",
+        "p95 1.76 ms",
+        "12.39 ms",
+        "p95 12.74 ms",
+        "1.58 ms",
+        "p95 1.60 ms",
+      ],
+      [
+        "Local write 1 file (`4 KiB`)",
+        "0.06 ms",
+        "p95 4.69 ms",
+        "0.39 ms",
+        "p95 0.48 ms",
+        "0.02 ms",
+        "p95 0.07 ms",
+      ],
+      [
+        "Local write 1 file (`256 KiB`)",
+        "0.11 ms",
+        "p95 0.14 ms",
+        "0.60 ms",
+        "p95 0.75 ms",
+        "0.09 ms",
+        "p95 0.10 ms",
+      ],
+      [
+        "Local write 100 files (`100 x 4 KiB`)",
+        "6.03 ms",
+        "p95 7.43 ms",
+        "36.50 ms",
+        "p95 41.65 ms",
+        "5.62 ms",
+        "p95 39.94 ms",
+      ],
+      [
+        "Durable commit 1 file (`4 KiB`)",
+        "lost when sandbox exits",
+        null,
+        "> 6,000 ms",
+        null,
+        "235.42 ms",
+        "p95 245.96 ms",
+      ],
+      [
+        "Durable commit 1 file (`256 KiB`)",
+        "lost when sandbox exits",
+        null,
+        "> 6,000 ms",
+        null,
+        "248.62 ms",
+        "p95 259.58 ms",
+      ],
       [
         "Durable commit 100 files (`100 x 4 KiB`)",
         "lost when sandbox exits",
+        null,
         "> 6,000 ms",
-        "262.31 ms",
+        null,
+        "311.66 ms",
+        "p95 325.45 ms",
       ],
     ];
     expect(modalRows.slice(1)).toHaveLength(expectedModalRows.length);
-    for (const [i, [op, overlayCell, volCell, autoCell]] of expectedModalRows.entries()) {
+    for (const [
+      i,
+      [op, overlayCell, overlayP95, volCell, volP95, autoCell, autoP95],
+    ] of expectedModalRows.entries()) {
       const row = modalRows[i + 1] ?? [];
       expect(row).toHaveLength(4);
       expect(row[0]).toBe(op);
       assertCellMetric(row[1] ?? "", overlayCell);
+      if (overlayP95) expectExactMetricToken(row[1] ?? "", overlayP95);
       assertCellMetric(row[2] ?? "", volCell);
+      if (volP95) expectExactMetricToken(row[2] ?? "", volP95);
       assertCellMetric(row[3] ?? "", autoCell);
+      if (autoP95) expectExactMetricToken(row[3] ?? "", autoP95);
     }
-    expectExactMetricToken(modalRows[2]?.[3] ?? "", "p95 0.04 ms");
-    expectExactMetricToken(modalRows[3]?.[3] ?? "", "p95 0.21 ms");
-    expectExactMetricToken(modalRows[4]?.[3] ?? "", "p95 1.86 ms");
-    expectExactMetricToken(modalRows[5]?.[3] ?? "", "p95 0.05 ms");
-    expectExactMetricToken(modalRows[6]?.[3] ?? "", "p95 0.62 ms");
-    expectExactMetricToken(modalRows[7]?.[3] ?? "", "p95 4.66 ms");
-    expectExactMetricToken(modalRows[8]?.[3] ?? "", "p95 223.42 ms");
-    expectExactMetricToken(modalRows[9]?.[3] ?? "", "p95 244.84 ms");
-    expectExactMetricToken(modalRows[10]?.[3] ?? "", "p95 278.77 ms");
-    expect(`${(0.11 / 0.03).toFixed(1)}x`).toBe("3.7x");
-    expect(`${(0.13 / 0.02).toFixed(1)}x`).toBe("6.5x");
-    expect(`${(11.57 / 1.8).toFixed(1)}x`).toBe("6.4x");
-    expect(modalRows[2]?.[3]).toContain("3.7x");
-    expect(modalRows[3]?.[3]).toContain("6.5x");
-    expect(modalRows[4]?.[3]).toContain("6.4x");
+    expect(`${(0.12 / 0.04).toFixed(1)}x`).toBe("3.0x");
+    expect(`${(0.14 / 0.02).toFixed(1)}x`).toBe("7.0x");
+    expect(`${(12.39 / 1.58).toFixed(1)}x`).toBe("7.8x");
+    expect(modalRows[2]?.[3]).toContain("3.0x");
+    expect(modalRows[3]?.[3]).toContain("7.0x");
+    expect(modalRows[4]?.[3]).toContain("7.8x");
     expect(modalRows[5]?.[3]).toContain("staged write");
     expect(modalRows[6]?.[3]).toContain("staged write");
     expect(modalRows[7]?.[3]).toContain("staged write");
@@ -1016,14 +1171,14 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
     for (const disclosure of [
       "@vercel/sandbox@1.10.2",
       "modal@0.9.0",
-      "75.81 ms",
-      "146.92 ms",
+      "80.40 ms",
+      "198.50 ms",
       "< 0.2 ms",
       "NFSv3",
-      "45.64 ms",
-      "22.42 ms",
-      "29.57 ms",
-      "336.11 ms",
+      "9.69 ms",
+      "35.34 ms",
+      "44.75 ms",
+      "606.56 ms",
       ".brainfsignore",
       "node_modules",
       ".next",
