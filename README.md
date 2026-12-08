@@ -226,10 +226,10 @@ When your AI agent reads context, searches code, or writes a multi-file patch fr
 | Workspace attach + `beginTurn` | **4.64 ms** (`p95 6.23 ms`, `BrainFs.open` + `beginTurn`, `0 ms` VM boot) | `361.06 ms` (`Sandbox.create`) | `647.88 ms` (`sandboxes.create` + Volume) | **77.8x** vs Vercel · **139.6x** vs Modal |
 | Read 1 file (`4 KiB`) | **0.44 ms** (`p95 0.50 ms`) | `143.12 ms` (`p95 183.45 ms`) | `112.00 ms` (`p95 113.81 ms`) | **325.3x** vs Vercel · **254.5x** vs Modal |
 | Read 1 file (`256 KiB`) | **2.40 ms** (`p95 2.48 ms`) | `157.34 ms` (`p95 173.44 ms`) | `118.40 ms` (`p95 119.92 ms`) | **65.6x** vs Vercel · **49.3x** vs Modal |
-| Read 100 files (`100 x 4 KiB`) | **3.86 ms** (`25,907 files/s`, `p95 6.27 ms`) | `966.75 ms` (`103.4 files/s`, 16-way conc.) | `913.33 ms` (`109.5 files/s`, 16-way conc.) | **250.5x** vs Vercel · **236.6x** vs Modal |
+| Read 100 files (`100 x 4 KiB`) | **3.86 ms** (`25,907 files/s`, `p95 6.27 ms`) | `966.75 ms` (`103.4 files/s`, 16-way conc.; `915.95 ms` / `p95 944.18 ms` at `76.23 ms` RTT) | `913.33 ms` (`p95 949.95 ms`, `109.5 files/s`, 16-way conc.) | **250.5x** vs Vercel · **236.6x** vs Modal |
 | Write 1 file (`4 KiB`) | **2.80 ms** (`p95 3.49 ms`, durable CAS) | `150.95 ms` (`p95 174.85 ms`, ephemeral VM) | `217.22 ms` (`p95 218.38 ms`, `/mnt/vol`) | **53.9x** vs Vercel · **77.6x** vs Modal |
 | Write 1 file (`256 KiB`) | **6.28 ms** (`p95 9.14 ms`, durable CAS) | `176.23 ms` (`p95 279.70 ms`, ephemeral VM) | `226.96 ms` (`p95 377.19 ms`, `/mnt/vol`) | **28.1x** vs Vercel · **36.1x** vs Modal |
-| Write 100 files (`100 x 4 KiB`) | **16.33 ms** (`6,124 files/s`, durable CAS) | `163.59 ms` (`611.3 files/s`, `writeFiles`) | `1,577.65 ms` (`63.4 files/s`, 16-way conc.) | **10.0x** vs Vercel · **96.6x** vs Modal |
+| Write 100 files (`100 x 4 KiB`) | **16.33 ms** (`6,124 files/s`, durable CAS; `79.57 ms` / `p95 84.52 ms` Docker NAT) | `163.59 ms` (`611.3 files/s`, `writeFiles`; `167.78 ms` / `p95 265.93 ms` at `76.23 ms` RTT) | `1,577.65 ms` (`p95 1,582.14 ms`, `63.4 files/s`, 16-way conc.) | **10.0x** vs Vercel · **96.6x** vs Modal |
 
 #### 2. Inside live Vercel Sandbox (Firecracker microVM)
 
@@ -244,27 +244,27 @@ Inside Vercel's Firecracker microVM, `brainfs mount --daemon --auto-sync-ms 0 /w
 | Local write 1 file (`4 KiB`) | `0.25 ms` (`p95 0.36 ms`, `fsync`) | `0.21 ms` (`p95 0.34 ms`, write-back cache) | local write-back cache |
 | Local write 1 file (`256 KiB`) | `0.33 ms` (`p95 0.50 ms`, `fsync`) | `0.41 ms` (`p95 0.48 ms`, write-back cache) | local write-back cache |
 | Local write 100 files (`100 x 4 KiB`) | `22.00 ms` (`p95 25.19 ms`, `fsync`) | `20.07 ms` (`p95 22.27 ms`, write-back cache) | local write-back cache |
-| Durable commit 1 file (`4 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | `160.04 ms` (`flush` over `75.81 ms` WAN) | **22.42 ms** (`p95 24.31 ms`) |
-| Durable commit 1 file (`256 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | `187.94 ms` (`flush` over `75.81 ms` WAN) | **29.57 ms** (`p95 31.17 ms`) |
-| Durable commit 100 files (`100 x 4 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | **239.82 ms** (`flush` over `75.81 ms` WAN) | `336.11 ms` (`p95 384.97 ms`) |
+| Durable commit 1 file (`4 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | `160.04 ms` (`flush` over `75.81 ms` WAN; `163.68 ms` / `p95 164.39 ms` at `76.23 ms` RTT) | **22.42 ms** (`p95 24.31 ms`) |
+| Durable commit 1 file (`256 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | `187.94 ms` (`flush` over `75.81 ms` WAN; `216.74 ms` / `p95 289.01 ms` at `76.23 ms` RTT) | **29.57 ms** (`p95 31.17 ms`) |
+| Durable commit 100 files (`100 x 4 KiB`) | `2,273.25 ms` (`snapshot()`, stops VM) | **239.82 ms** (`flush` over `75.81 ms` WAN; `330.74 ms` / `p95 473.65 ms` at `76.23 ms` RTT) | `336.11 ms` (`p95 384.97 ms`) |
 | Sandbox A -> Sandbox B handoff | `2,820.86 ms` (`2,273.25 ms` snap + `547.61 ms` boot/read; stops VM A) | `639.02 ms` (`160.04 ms` flush + `319.99 ms` mount + `158.99 ms` cold read; `561.06 ms` via SSE into mounted VM; VM A stays alive) | **22.42 ms** flush (`45.64 ms` cold read on mounted VM B) |
 
 #### 3. Inside live Modal Sandbox (gVisor + Modal Volume)
 
-In Modal (`4.19.0-gvisor`), `brainfs mount /workspace -- <cmd>` attempts an unprivileged `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 mount when `geteuid() != 0` and falls back automatically to `sync --watch` when gVisor's sentry denies FUSE `mount(2)` (`EPERM`, see [docs/cli.md](docs/cli.md)); both single-command and multi-exec `brainfs mount --auto --daemon /workspace` batch-hydrate the workspace onto Modal's in-RAM container overlayfs (`1,333.98 ms` over the `146.92 ms` WAN tunnel). Once hydrated, warm reads hit native overlayfs directly (`3.7x` to `6.5x` faster than Modal Volume FUSE), while local `--auto` writes stage onto overlayfs before `brainfs flush` commits them to Postgres:
+In Modal (`4.19.0-gvisor`), `brainfs mount /workspace -- <cmd>` attempts an unprivileged `CLONE_NEWUSER | CLONE_NEWNS` FUSE3 mount when `geteuid() != 0` and falls back automatically to `sync --watch` when gVisor's sentry denies FUSE `mount(2)` (`EPERM`, see [docs/cli.md](docs/cli.md)); both single-command and multi-exec `brainfs mount --auto --daemon --auto-sync-ms 0 /workspace` batch-hydrate the workspace onto Modal's in-RAM container overlayfs (`1,333.98 ms` over the `146.92 ms` WAN tunnel; `--auto-sync-ms 0` isolates staged local writes and explicit `flush` latency from the default `1 s` background auto-save). Once hydrated, warm reads hit native overlayfs directly (`3.7x` to `6.5x` faster than Modal Volume FUSE), while local `--auto` writes stage onto overlayfs before `brainfs flush` commits them to Postgres:
 
 | In-Sandbox Operation (`python3`) | Modal `/tmp` OverlayFS (ephemeral) | Modal `Volume` (`/mnt/vol`, persistent) | `brainfs mount --auto` (`sync --watch`) |
 | --- | ---: | ---: | ---: |
 | Initial attach / hydration | **0 ms** (empty scratch) | included in `647.88 ms` sandbox create | `1,333.98 ms` (`sync --watch` over `146.92 ms` WAN) |
-| Warm read 1 file (`4 KiB`) | **0.02 ms** (`p95 0.02 ms`) | `0.11 ms` (`p95 0.12 ms`) | `0.03 ms` (`p95 0.03 ms`, `3.7x` vs Volume) |
-| Warm read 1 file (`256 KiB`) | `0.03 ms` (`p95 0.16 ms`) | `0.13 ms` (`p95 0.14 ms`) | **0.02 ms** (`p95 0.03 ms`, `6.5x` vs Volume) |
-| Warm read 100 files (`100 x 4 KiB`) | `1.93 ms` (`p95 2.01 ms`) | `11.57 ms` (`p95 12.01 ms`) | **1.80 ms** (`p95 1.88 ms`, `6.4x` vs Volume) |
-| Local write 1 file (`4 KiB`) | `0.02 ms` (`p95 0.05 ms`, `fsync`) | `0.33 ms` (`p95 0.34 ms`, `fsync`) | `0.02 ms` (`p95 0.02 ms`, staged write) |
-| Local write 1 file (`256 KiB`) | `0.09 ms` (`p95 0.10 ms`, `fsync`) | `0.55 ms` (`p95 0.71 ms`, `fsync`) | `0.15 ms` (`p95 0.16 ms`, staged write) |
-| Local write 100 files (`100 x 4 KiB`) | `3.13 ms` (`p95 7.32 ms`, `fsync`) | `25.84 ms` (`p95 27.08 ms`, `sync -f`) | `4.39 ms` (`p95 4.46 ms`, staged write) |
-| Durable commit 1 file (`4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **179.84 ms** (`flush` over `146.92 ms` WAN · `22.42 ms` co-located) |
-| Durable commit 1 file (`256 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **216.50 ms** (`flush` over `146.92 ms` WAN · `29.57 ms` co-located) |
-| Durable commit 100 files (`100 x 4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **262.31 ms** (`flush` over `146.92 ms` WAN · `336.11 ms` co-located) |
+| Warm read 1 file (`4 KiB`) | **0.02 ms** (`p95 0.02 ms`) | `0.11 ms` (`p95 0.12 ms`) | `0.03 ms` (`p95 0.04 ms`, `3.7x` vs Volume) |
+| Warm read 1 file (`256 KiB`) | `0.03 ms` (`p95 0.16 ms`) | `0.13 ms` (`p95 0.14 ms`) | **0.02 ms** (`p95 0.21 ms`, `6.5x` vs Volume) |
+| Warm read 100 files (`100 x 4 KiB`) | `1.93 ms` (`p95 2.01 ms`) | `11.57 ms` (`p95 12.01 ms`) | **1.80 ms** (`p95 1.86 ms`, `6.4x` vs Volume) |
+| Local write 1 file (`4 KiB`) | `0.02 ms` (`p95 0.05 ms`, `fsync`) | `0.33 ms` (`p95 0.34 ms`, `fsync`) | `0.02 ms` (`p95 0.05 ms`, staged write) |
+| Local write 1 file (`256 KiB`) | `0.09 ms` (`p95 0.10 ms`, `fsync`) | `0.55 ms` (`p95 0.71 ms`, `fsync`) | `0.15 ms` (`p95 0.62 ms`, staged write) |
+| Local write 100 files (`100 x 4 KiB`) | `3.13 ms` (`p95 7.32 ms`, `fsync`) | `25.84 ms` (`p95 27.08 ms`, `sync -f`) | `4.39 ms` (`p95 4.66 ms`, staged write) |
+| Durable commit 1 file (`4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **179.84 ms** (`p95 223.42 ms`, `flush` over `146.92 ms` WAN · `22.42 ms`, `p95 24.31 ms` co-located) |
+| Durable commit 1 file (`256 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **216.50 ms** (`p95 244.84 ms`, `flush` over `146.92 ms` WAN · `29.57 ms`, `p95 31.17 ms` co-located) |
+| Durable commit 100 files (`100 x 4 KiB`) | lost when sandbox exits | async bg commit; no JS `commit()`/`reload()` (`> 6,000 ms` unpropagated to live SB B) | **262.31 ms** (`p95 278.77 ms`, `flush` over `146.92 ms` WAN · `336.11 ms`, `p95 384.97 ms` co-located) |
 
 Vercel `sandbox.snapshot()` takes `2,273.25 ms` (`2,820.86 ms` end-to-end with restore) and stops the source VM. In `modal@0.9.0`, `ModalClient` mounts volumes with `allowBackgroundCommits: true` and exposes zero JavaScript `commit()` or `reload()` RPCs, so a file written and `fsync`ed in Sandbox A remained unpropagated to an already-running Sandbox B after `6,044.67 ms`. `brainfs flush` commits atomically to Postgres in `22.42 ms` (`4 KiB` co-located) or `160.04 ms` to `179.84 ms` (cross-country WAN) with immediate `expected_sha256` CAS visibility across every host turn and mounted sandbox.
 
@@ -274,7 +274,7 @@ Built-in ignore defaults (`node_modules`, `.next`, `target`, `.git/objects/pack/
 
 ### Reproduce these numbers locally
 
-When `BRAINFS_BENCH_DATABASE_URL` is unset, the benchmark runner starts and cleans up an ephemeral `pgvector/pgvector:pg17` Docker container automatically:
+Local Postgres benchmarks need only Docker (when `BRAINFS_BENCH_DATABASE_URL` is unset, the runner starts and cleans up an ephemeral `pgvector/pgvector:pg17` container automatically):
 
 ```sh
 # 1. Run the standard 5,000-file suite (W1..W9 and B1..B3)
@@ -289,9 +289,15 @@ node scripts/bench-postgres.mjs --ab --ab-ref 7317cd4 --tree-files 25000 --scale
 
 # 4. Compare a feature branch against origin/dev (reports ~1.0x on an unchanged dev checkout)
 pnpm bench:ab
+```
 
-# 5. Inspect or run the live Modal + Vercel Sandbox read/write benchmark (requires Docker, ngrok, Vercel, and Modal auth)
+Cloud sandbox comparison benchmarks support a free local `--dry-run` check; running live suites provisions billable Vercel and Modal sandboxes and requires Docker, `ngrok`, Vercel CLI auth, and Modal credentials:
+
+```sh
+# Inspect suites, timeouts, and signal handlers locally without cloud spend
 pnpm bench:sandboxes -- --dry-run
+
+# Run the live Modal + Vercel Sandbox read/write benchmark
 pnpm bench:sandboxes
 ```
 

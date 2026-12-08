@@ -765,56 +765,77 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       {
         op: "Workspace attach + `beginTurn`",
         brainfsMs: 4.64,
+        brainfsP95: "p95 6.23 ms",
         vercelMs: 361.06,
+        vercelP95: null,
         modalMs: 647.88,
+        modalP95: null,
         vsVercel: "77.8x",
         vsModal: "139.6x",
       },
       {
         op: "Read 1 file (`4 KiB`)",
         brainfsMs: 0.44,
+        brainfsP95: "p95 0.50 ms",
         vercelMs: 143.12,
+        vercelP95: "p95 183.45 ms",
         modalMs: 112.0,
+        modalP95: "p95 113.81 ms",
         vsVercel: "325.3x",
         vsModal: "254.5x",
       },
       {
         op: "Read 1 file (`256 KiB`)",
         brainfsMs: 2.4,
+        brainfsP95: "p95 2.48 ms",
         vercelMs: 157.34,
+        vercelP95: "p95 173.44 ms",
         modalMs: 118.4,
+        modalP95: "p95 119.92 ms",
         vsVercel: "65.6x",
         vsModal: "49.3x",
       },
       {
         op: "Read 100 files (`100 x 4 KiB`)",
         brainfsMs: 3.86,
+        brainfsP95: "p95 6.27 ms",
         vercelMs: 966.75,
+        vercelP95: "p95 944.18 ms",
         modalMs: 913.33,
+        modalP95: "p95 949.95 ms",
         vsVercel: "250.5x",
         vsModal: "236.6x",
       },
       {
         op: "Write 1 file (`4 KiB`)",
         brainfsMs: 2.8,
+        brainfsP95: "p95 3.49 ms",
         vercelMs: 150.95,
+        vercelP95: "p95 174.85 ms",
         modalMs: 217.22,
+        modalP95: "p95 218.38 ms",
         vsVercel: "53.9x",
         vsModal: "77.6x",
       },
       {
         op: "Write 1 file (`256 KiB`)",
         brainfsMs: 6.28,
+        brainfsP95: "p95 9.14 ms",
         vercelMs: 176.23,
+        vercelP95: "p95 279.70 ms",
         modalMs: 226.96,
+        modalP95: "p95 377.19 ms",
         vsVercel: "28.1x",
         vsModal: "36.1x",
       },
       {
         op: "Write 100 files (`100 x 4 KiB`)",
         brainfsMs: 16.33,
+        brainfsP95: "p95 84.52 ms",
         vercelMs: 163.59,
+        vercelP95: "p95 265.93 ms",
         modalMs: 1577.65,
+        modalP95: "p95 1,582.14 ms",
         vsVercel: "10.0x",
         vsModal: "96.6x",
       },
@@ -826,18 +847,25 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       const row = hostRows[i + 1] ?? [];
       expect(row[0]).toBe(exp.op);
       expectExactMetricToken(row[1] ?? "", `${exp.brainfsMs.toFixed(2)} ms`);
+      expectExactMetricToken(row[1] ?? "", exp.brainfsP95);
       expectExactMetricToken(
         row[2] ?? "",
         exp.vercelMs >= 1000
           ? `${exp.vercelMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
           : `${exp.vercelMs.toFixed(2)} ms`,
       );
+      if (exp.vercelP95) {
+        expectExactMetricToken(row[2] ?? "", exp.vercelP95);
+      }
       expectExactMetricToken(
         row[3] ?? "",
         exp.modalMs >= 1000
           ? `${exp.modalMs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
           : `${exp.modalMs.toFixed(2)} ms`,
       );
+      if (exp.modalP95) {
+        expectExactMetricToken(row[3] ?? "", exp.modalP95);
+      }
       expect(`${(exp.vercelMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsVercel);
       expect(`${(exp.modalMs / exp.brainfsMs).toFixed(1)}x`).toBe(exp.vsModal);
       expectExactMetricToken(row[4] ?? "", exp.vsVercel);
@@ -853,6 +881,14 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       3,
       "Cloud sandbox filesystems: brainfs vs Modal and Vercel Sandbox",
     );
+
+    const assertCellMetric = (cell: string, expected: string) => {
+      if (/\d\s+ms$/.test(expected)) {
+        expectExactMetricToken(cell, expected);
+      } else {
+        expect(cell).toContain(expected);
+      }
+    };
 
     const vercelSub = extractHeadingSection(
       cloudSub,
@@ -887,11 +923,17 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       const row = vercelRows[i + 1] ?? [];
       expect(row).toHaveLength(4);
       expect(row[0]).toBe(op);
-      expect(row[1]).toContain(ext4Cell);
-      expect(row[2]).toContain(fuseCell);
-      expect(row[3]).toContain(colocCell);
+      assertCellMetric(row[1] ?? "", ext4Cell);
+      assertCellMetric(row[2] ?? "", fuseCell);
+      assertCellMetric(row[3] ?? "", colocCell);
     }
-    expect(vercelRows[11]?.[2]).toContain("561.06 ms");
+    expectExactMetricToken(vercelRows[8]?.[2] ?? "", "p95 164.39 ms");
+    expectExactMetricToken(vercelRows[9]?.[2] ?? "", "p95 289.01 ms");
+    expectExactMetricToken(vercelRows[10]?.[2] ?? "", "p95 473.65 ms");
+    expectExactMetricToken(vercelRows[8]?.[3] ?? "", "p95 24.31 ms");
+    expectExactMetricToken(vercelRows[9]?.[3] ?? "", "p95 31.17 ms");
+    expectExactMetricToken(vercelRows[10]?.[3] ?? "", "p95 384.97 ms");
+    expectExactMetricToken(vercelRows[11]?.[2] ?? "", "561.06 ms");
 
     const modalSub = extractHeadingSection(
       cloudSub,
@@ -899,6 +941,7 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "3. Inside live Modal Sandbox (gVisor + Modal Volume)",
     );
     expect(modalSub).toContain("sync --watch");
+    expect(modalSub).toContain("brainfs mount --auto --daemon --auto-sync-ms 0 /workspace");
     expect(modalSub).toContain("CLONE_NEWUSER");
     expect(modalSub).toContain("geteuid() != 0");
     expect(modalSub).not.toMatch(/--auto[^\n]*kernel FUSE3/i);
@@ -934,10 +977,19 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       const row = modalRows[i + 1] ?? [];
       expect(row).toHaveLength(4);
       expect(row[0]).toBe(op);
-      expect(row[1]).toContain(overlayCell);
-      expect(row[2]).toContain(volCell);
-      expect(row[3]).toContain(autoCell);
+      assertCellMetric(row[1] ?? "", overlayCell);
+      assertCellMetric(row[2] ?? "", volCell);
+      assertCellMetric(row[3] ?? "", autoCell);
     }
+    expectExactMetricToken(modalRows[2]?.[3] ?? "", "p95 0.04 ms");
+    expectExactMetricToken(modalRows[3]?.[3] ?? "", "p95 0.21 ms");
+    expectExactMetricToken(modalRows[4]?.[3] ?? "", "p95 1.86 ms");
+    expectExactMetricToken(modalRows[5]?.[3] ?? "", "p95 0.05 ms");
+    expectExactMetricToken(modalRows[6]?.[3] ?? "", "p95 0.62 ms");
+    expectExactMetricToken(modalRows[7]?.[3] ?? "", "p95 4.66 ms");
+    expectExactMetricToken(modalRows[8]?.[3] ?? "", "p95 223.42 ms");
+    expectExactMetricToken(modalRows[9]?.[3] ?? "", "p95 244.84 ms");
+    expectExactMetricToken(modalRows[10]?.[3] ?? "", "p95 278.77 ms");
     expect(`${(0.11 / 0.03).toFixed(1)}x`).toBe("3.7x");
     expect(`${(0.13 / 0.02).toFixed(1)}x`).toBe("6.5x");
     expect(`${(11.57 / 1.8).toFixed(1)}x`).toBe("6.4x");
@@ -1011,6 +1063,9 @@ describe("BFS-14 R2: README.md cloud sandbox benchmarks vs Modal and Vercel Sand
       "utf8",
     );
     expect(cloudBenchSrc).not.toMatch(/\b(team_[A-Za-z0-9]+|prj_[A-Za-z0-9]+)\b/);
+    expect(cloudBenchSrc).toMatch(
+      /"mount",\s*"--auto",\s*"--daemon",\s*"--auto-sync-ms",\s*"0",\s*"\/workspace"/,
+    );
     expect(cloudTestSrc).not.toMatch(/\b(team_[A-Za-z0-9]+|prj_[A-Za-z0-9]+)\b/);
 
     expect(reproSub).toContain("pnpm bench:sandboxes");

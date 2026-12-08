@@ -19,9 +19,10 @@ import {
 } from "node:fs/promises";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { Sandbox as VercelSandbox } from "@vercel/sandbox";
+import { Sandbox as VercelSandbox, Snapshot as VercelSnapshot } from "@vercel/sandbox";
 import { BrainFs } from "brainfs";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
 import { ModalClient } from "modal";
@@ -1402,21 +1403,75 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
   describe("BFS-14 R3: bench-cloud-sandboxes.mjs dry-run and live cloud benchmark cleanup", () => {
     const benchScriptPath = resolve(REPO_ROOT, "scripts/bench-cloud-sandboxes.mjs");
 
+    interface BenchCloudHelpers {
+      runChildWithSignalTeardown: (opts: {
+        spawnChild: () => ChildProcess;
+        waitForReady: (child: ChildProcess) => Promise<void>;
+        signal?: NodeJS.Signals;
+        killTimeoutMs?: number;
+        cleanupExternal?: () => Promise<void>;
+      }) => Promise<number | null>;
+      verifyExternalResourceCleanup: (
+        resources: {
+          containerId?: string | null;
+          containerName?: string | null;
+          gatewayPort?: number | null;
+          localMountpoint?: string | null;
+          canonicalLocalMountpoint?: string | null;
+          ngrokPid?: number | null;
+          vercelSandboxIds?: string[];
+          vercelSnapshotId?: string | null;
+          modalSandboxIds?: string[];
+        },
+        probes?: {
+          getVercelSandboxStatus?: (id: string) => Promise<string>;
+          getVercelSnapshotStatus?: (id: string) => Promise<string>;
+          pollModalSandbox?: (id: string) => Promise<number | null>;
+        },
+      ) => Promise<void>;
+      resolveVercelCredentials: () => Promise<Record<string, string>>;
+      resolveModalClient: (ModalCtor: typeof ModalClient) => ModalClient;
+    }
+
+    const loadBenchHelpers = async (): Promise<BenchCloudHelpers> =>
+      (await import(pathToFileURL(benchScriptPath).href)) as BenchCloudHelpers;
+
+    const listBenchContainers = (): string[] =>
+      execFileSync("docker", ["ps", "-a", "--format", "{{.Names}}"], {
+        encoding: "utf8",
+        env: DOCKER_ENV,
+      })
+        .split(/\r?\n/)
+        .filter((n) => n.startsWith("brainfs-cloud-bench-"));
+
     it("BFS-14 AC3.1: --dry-run, CLI validation, and SIGTERM teardown leave zero leaked containers", async () => {
+      const helpers = await loadBenchHelpers();
+      const dryRunEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: dirname(process.execPath),
+        BRAINFS_BENCH_DATABASE_URL: "",
+        VERCEL_TOKEN: "",
+        VERCEL_OIDC_TOKEN: "",
+        MODAL_TOKEN_ID: "",
+        MODAL_TOKEN_SECRET: "",
+      };
       const { stdout } = await execFileAsync(process.execPath, [benchScriptPath, "--dry-run"], {
         cwd: REPO_ROOT,
         encoding: "utf8",
         timeout: 15_000,
+        env: dryRunEnv,
       });
       const parsed = JSON.parse(stdout.trim()) as {
         dryRun: boolean;
         sandboxTimeoutMs: number;
+        snapshotExpirationMs: number;
         modalPollMs: number;
         signalHandlers: string[];
         suites: Record<string, string[]>;
       };
       expect(parsed.dryRun).toBe(true);
       expect(parsed.sandboxTimeoutMs).toBe(180_000);
+      expect(parsed.snapshotExpirationMs).toBe(86_400_000);
       expect(parsed.modalPollMs).toBe(6_000);
       expect(parsed.signalHandlers).toEqual(["SIGINT", "SIGTERM"]);
       expect(Object.keys(parsed.suites)).toEqual([
@@ -1452,50 +1507,47 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
 
       // Spawn --only brainfsHost without --db-url, wait for its ephemeral Postgres container, then send SIGTERM
       const envWithoutDb: NodeJS.ProcessEnv = { ...DOCKER_ENV, BRAINFS_BENCH_DATABASE_URL: "" };
-      const beforeContainers = new Set(
-        execFileSync("docker", ["ps", "--format", "{{.Names}}"], {
-          encoding: "utf8",
-          env: DOCKER_ENV,
-        })
-          .split(/\r?\n/)
-          .filter((n) => n.startsWith("brainfs-cloud-bench-")),
-      );
-      const child = spawn(
-        process.execPath,
-        [benchScriptPath, "--only", "brainfsHost", "--iters", "400", "--warmup", "10"],
-        { cwd: REPO_ROOT, env: envWithoutDb, stdio: "ignore" },
-      );
-      await waitUntil(
-        () => {
-          const cur = execFileSync("docker", ["ps", "--format", "{{.Names}}"], {
-            encoding: "utf8",
-            env: DOCKER_ENV,
-          })
-            .split(/\r?\n/)
-            .filter((n) => n.startsWith("brainfs-cloud-bench-") && !beforeContainers.has(n));
-          return cur.length > 0;
+      const beforeContainers = new Set(listBenchContainers());
+      let leakedAfterSignal: string[] = [];
+
+      const exitCode = await helpers.runChildWithSignalTeardown({
+        spawnChild: () =>
+          spawn(
+            process.execPath,
+            [benchScriptPath, "--only", "brainfsHost", "--iters", "400", "--warmup", "10"],
+            { cwd: REPO_ROOT, env: envWithoutDb, stdio: "ignore" },
+          ),
+        waitForReady: async (child) => {
+          await waitUntil(
+            () => {
+              if (child.exitCode !== null) {
+                throw new Error(`bench-cloud-sandboxes exited early with code ${child.exitCode}`);
+              }
+              const cur = listBenchContainers().filter((n) => !beforeContainers.has(n));
+              return cur.length > 0;
+            },
+            20_000,
+            150,
+          );
         },
-        20_000,
-        150,
-      );
-      const exitCode = await new Promise<number | null>((resolveExit) => {
-        child.once("exit", (code) => resolveExit(code));
-        child.kill("SIGTERM");
+        signal: "SIGTERM",
+        cleanupExternal: async () => {
+          leakedAfterSignal = listBenchContainers().filter((n) => !beforeContainers.has(n));
+          for (const containerName of leakedAfterSignal) {
+            removeContainer(containerName);
+          }
+        },
       });
       expect(exitCode).toBe(143);
-      const leaked = execFileSync("docker", ["ps", "--format", "{{.Names}}"], {
-        encoding: "utf8",
-        env: DOCKER_ENV,
-      })
-        .split(/\r?\n/)
-        .filter((n) => n.startsWith("brainfs-cloud-bench-") && !beforeContainers.has(n));
-      expect(leaked).toEqual([]);
+      expect(leakedAfterSignal).toEqual([]);
     }, 45_000);
 
     it("BFS-14 AC3.2: live run reports measured p50 read, write, and Vercel snapshot handoff latencies across all four suites with 0 leaked resources", async () => {
+      const helpers = await loadBenchHelpers();
       const scratch = mkdtempSync(join(tmpdir(), "brainfs-ac3-live-"));
       const jsonOut = join(scratch, "cloud-bench-out.json");
       const envWithoutDb: NodeJS.ProcessEnv = { ...DOCKER_ENV, BRAINFS_BENCH_DATABASE_URL: "" };
+      let modalVerifyClient: ModalClient | null = null;
       try {
         await execFileAsync(
           process.execPath,
@@ -1520,6 +1572,17 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
           },
         );
         const report = JSON.parse(readFileSync(jsonOut, "utf8")) as {
+          resources: {
+            containerId: string | null;
+            containerName: string | null;
+            gatewayPort: number | null;
+            localMountpoint: string | null;
+            canonicalLocalMountpoint: string | null;
+            ngrokPid: number | null;
+            vercelSandboxIds: string[];
+            vercelSnapshotId: string | null;
+            modalSandboxIds: string[];
+          };
           cleanup: {
             pending: number;
             failed: number;
@@ -1543,7 +1606,10 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
           };
           coLocatedMount: {
             read1_4k_cold_ms: number;
+            read1_4k_warm: { p50: number };
+            read100_4k_warm: { p50: number };
             write1_4k_durable_flush: { p50: number };
+            write100_4k_durable_flush: { p50: number };
           };
           vercel: {
             hostSdk_read1_4k: { p50: number };
@@ -1577,6 +1643,45 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(report.cleanup.modalVolumesClosed).toBe(1);
         expect(report.cleanup.modalClientsClosed).toBe(1);
 
+        expect(report.resources.containerId).toBeTruthy();
+        expect(report.resources.gatewayPort).toBeGreaterThan(0);
+        expect(report.resources.localMountpoint).toBeTruthy();
+        expect(report.resources.ngrokPid).toBeGreaterThan(0);
+        expect(report.resources.vercelSandboxIds.length).toBeGreaterThanOrEqual(2);
+        expect(report.resources.vercelSnapshotId).toBeTruthy();
+        expect(report.resources.modalSandboxIds.length).toBeGreaterThanOrEqual(2);
+
+        const vercelCreds = await helpers.resolveVercelCredentials();
+        const modalClient = helpers.resolveModalClient(ModalClient);
+        modalVerifyClient = modalClient;
+
+        await helpers.verifyExternalResourceCleanup(report.resources, {
+          getVercelSandboxStatus: async (sandboxId) => {
+            try {
+              const sb = await VercelSandbox.get({ ...vercelCreds, sandboxId });
+              return sb.status;
+            } catch {
+              return "not_found";
+            }
+          },
+          getVercelSnapshotStatus: async (snapshotId) => {
+            try {
+              const snap = await VercelSnapshot.get({ ...vercelCreds, snapshotId });
+              return snap.status;
+            } catch {
+              return "not_found";
+            }
+          },
+          pollModalSandbox: async (sandboxId) => {
+            try {
+              const sb = await modalClient.sandboxes.fromId(sandboxId);
+              return await sb.poll();
+            } catch {
+              return -1;
+            }
+          },
+        });
+
         expect(report.brainfsHost.warmOpenTurnMs.p50).toBeGreaterThan(0);
         expect(report.brainfsHost.read1_4k.p50).toBeGreaterThan(0);
         expect(report.brainfsHost.write1_4k.p50).toBeGreaterThan(0);
@@ -1584,21 +1689,25 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(report.brainfsHost.write100_4k.p50).toBeGreaterThan(0);
 
         expect(report.coLocatedMount.read1_4k_cold_ms).toBeGreaterThan(0);
+        expect(report.coLocatedMount.read1_4k_warm.p50).toBeGreaterThan(0);
+        expect(report.coLocatedMount.read100_4k_warm.p50).toBeGreaterThan(0);
         expect(report.coLocatedMount.write1_4k_durable_flush.p50).toBeGreaterThan(0);
+        expect(report.coLocatedMount.write100_4k_durable_flush.p50).toBeGreaterThan(0);
 
         expect(report.vercel.hostSdk_read1_4k.p50).toBeGreaterThan(0);
         expect(report.vercel.hostSdk_write1_4k.p50).toBeGreaterThan(0);
-        expect(report.vercel.inVmBrainfsFuse.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
+        expect(report.vercel.inVmBrainfsFuse.read1_4k_warm.p50).toBeGreaterThan(0);
         expect(report.vercel.inVmBrainfsFuse.write1_4k_durable_flush.p50).toBeGreaterThan(0);
         expect(report.vercel.nativeCrossSandboxTotalMs).toBeGreaterThan(0);
 
         expect(report.modal.hostSdk_read1_4k.p50).toBeGreaterThan(0);
         expect(report.modal.hostSdk_write1_4k.p50).toBeGreaterThan(0);
-        expect(report.modal.inSandboxBrainfsAutoSync.read1_4k_warm.p50).toBeGreaterThanOrEqual(0);
+        expect(report.modal.inSandboxBrainfsAutoSync.read1_4k_warm.p50).toBeGreaterThan(0);
         expect(report.modal.inSandboxBrainfsAutoSync.write1_4k_durable_flush.p50).toBeGreaterThan(
           0,
         );
       } finally {
+        modalVerifyClient?.close();
         rmSync(scratch, { recursive: true, force: true });
       }
     }, 280_000);
