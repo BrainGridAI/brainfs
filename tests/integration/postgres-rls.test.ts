@@ -1250,6 +1250,56 @@ describe("BFS-9 Postgres row-level security", () => {
       });
     });
 
+    it("BFS-9 AC14.4: an upgrade migrate that meets a live transaction fails in seconds, changes nothing, and succeeds on retry", async () => {
+      await sql(su("postgres"), "CREATE DATABASE hard_upgrade");
+      const url = su("hard_upgrade");
+      const plainMigrate = () =>
+        spawnSync(CLI_BIN, ["--database-url", url, "migrate"], {
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+      expect(plainMigrate().status).toBe(0);
+      const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url });
+      await fs.writeFile("doc.txt", "kernos doc\n");
+      // Back to the schema before the RPC migration: no composite keys, no ledger row.
+      await sql(url, "ALTER TABLE fs_files DROP CONSTRAINT fs_files_workspace_commit_fkey");
+      await sql(
+        url,
+        "ALTER TABLE fs_commit_changes DROP CONSTRAINT fs_commit_changes_workspace_commit_fkey",
+      );
+      await sql(url, "ALTER TABLE fs_commits DROP CONSTRAINT fs_commits_workspace_commit_key");
+      await sql(
+        url,
+        "DELETE FROM fs_schema_migrations WHERE version = '20261207145518_workspace_rpcs'",
+      );
+
+      await withClient(url, async (holder) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT count(*) FROM fs_files");
+        const started = Date.now();
+        const blocked = plainMigrate();
+        expect(blocked.error, "migrate queued behind the open transaction").toBeUndefined();
+        expect(blocked.status).not.toBe(0);
+        expect(blocked.stderr).toContain(
+          "could not lock fs_commits, fs_files and fs_commit_changes",
+        );
+        expect(Date.now() - started).toBeLessThan(20_000);
+        await holder.query("COMMIT");
+      });
+      const keyCount = async () =>
+        (
+          await sql(
+            url,
+            "SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'fs_commits_workspace_commit_key'",
+          )
+        )[0]?.n;
+      expect(await keyCount()).toBe(0);
+
+      expect(plainMigrate().status).toBe(0);
+      expect(await keyCount()).toBe(1);
+      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos doc\n");
+    });
+
     it("BFS-9 AC14.6: withRls without migrate needs a Postgres backend and a database that already has RLS", async () => {
       const onDb = await BrainFs.open({
         workspaceId: "kernos",

@@ -17,9 +17,18 @@
 -- ---------------------------------------------------------------------------
 -- Composite (workspace_id, commit_id) foreign keys: a row can only point at a
 -- commit of its own workspace.
+--
+-- These ALTERs lock fs_commits, fs_files and fs_commit_changes. A lock request that
+-- waits also blocks every later query on the table, so the wait is bounded: when a live
+-- transaction holds a table for 5 s, the whole migrate fails (nothing is applied) and
+-- names the retry. Later migrates skip this step through its ledger row.
 -- ---------------------------------------------------------------------------
 DO $bfs_fk$
+DECLARE
+  v_prev_lock_timeout text := pg_catalog.current_setting('lock_timeout');
 BEGIN
+  PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+  BEGIN
   IF EXISTS (
     SELECT 1 FROM fs_files f JOIN fs_commits c ON c.commit_id = f.commit_id
     WHERE c.workspace_id <> f.workspace_id
@@ -59,6 +68,14 @@ BEGIN
       FOREIGN KEY (workspace_id, commit_id) REFERENCES fs_commits (workspace_id, commit_id)
       ON DELETE CASCADE;
   END IF;
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '55P03',
+      MESSAGE = 'brainfs: migrate could not lock fs_commits, fs_files and fs_commit_changes '
+        'within 5 s because a live transaction holds them. Nothing was changed. '
+        'Run brainfs migrate again when no long transaction is open.';
+  END;
+  PERFORM pg_catalog.set_config('lock_timeout', v_prev_lock_timeout, true);
 END
 $bfs_fk$;
 
