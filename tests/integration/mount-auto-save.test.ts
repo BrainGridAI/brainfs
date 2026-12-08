@@ -790,6 +790,36 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
         });
       },
     );
+
+    it.runIf(h.linux)(
+      "BFS-17 AC17.4: rename notes to docs, then open docs/a.txt before the save",
+      async () => {
+        await withMount(
+          h,
+          "ac17-4",
+          { seed: { "notes/a.txt": "hello\n" }, mountFlags: ["--auto-sync-ms", "3000"] },
+          async (m) => {
+            const mv = await m.h.sh('mv "$1/notes" "$1/docs"', m.env, [m.dir]);
+            expect(mv.code, mv.stderr).toBe(0);
+            // The file opens at its new path inside the quiet period, with no handle at the rename.
+            const writer = await holdOpen(m, "docs/a.txt", "", "more\n");
+            await sleep(4500);
+            expect(await m.workspaceText("notes/a.txt"), await m.daemonLog()).toBe("hello\n");
+            expect(await m.workspaceText("docs/a.txt")).toBeNull();
+            await writer.release();
+            await waitUntil(
+              async () => (await m.workspaceText("docs/a.txt")) === "hello\nmore\n",
+              5000,
+            ).catch(async () => {
+              throw new Error(
+                `docs/a.txt=${JSON.stringify(await m.workspaceText("docs/a.txt"))} notes/a.txt=${JSON.stringify(await m.workspaceText("notes/a.txt"))} mount=${JSON.stringify(await m.read("docs/a.txt"))} pid=${await m.daemonPid()} ls=${JSON.stringify((await m.h.sh('ls -laR "$1"', m.env, [m.dir])).stdout)} status=${JSON.stringify((await m.cli("status", m.dir, "--json")).stdout)} req=${JSON.stringify(m.proxy.requests())}\n${await m.daemonLog()}`,
+              );
+            });
+            expect(await m.workspaceText("notes/a.txt")).toBeNull();
+          },
+        );
+      },
+    );
   });
 
   describe("BFS-17 AC7: A conflicting remote commit keeps the local edit", () => {

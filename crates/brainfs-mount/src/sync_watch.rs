@@ -76,6 +76,8 @@ const AUTO_SYNC_BUSY_RETRY_MIN: Duration = Duration::from_millis(50);
 const AUTO_SYNC_RETRY_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 /// The runtime file that lists the conflict backups on the mount, one path per line.
 const CONFLICT_BACKUPS_FILE: &str = "conflict_backups";
+/// The most local renames a mount keeps for its next saves; past that, the oldest is dropped.
+const LOCAL_RENAMES_MAX: usize = 4096;
 /// The first and the longest wait before a deferred remote path that failed to apply tries again.
 const DEFERRED_RECONCILE_RETRY_MIN: Duration = Duration::from_millis(100);
 const DEFERRED_RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
@@ -247,10 +249,11 @@ struct PathIoState {
     writer_handles: BTreeMap<u64, String>,
     applying_remote: BTreeSet<String>,
     deferred_remote_sync: BTreeSet<String>,
-    /// For each path that an open FUSE3 handle reached by a rename: the path the file had
-    /// before. A save keeps the delete of that old path until the handle closes, so the rename
-    /// never commits as a delete alone.
-    open_rename_sources: BTreeMap<String, String>,
+    /// The local renames since the last save that skipped nothing, in order, as (sequence, from,
+    /// to). A save maps each open path back through them and keeps the delete of the path the
+    /// file had before, so a rename never commits as a delete alone.
+    local_renames: std::collections::VecDeque<(u64, String, String)>,
+    next_rename_seq: u64,
     /// The paths with a reconcile task, and whether a later request asks it to apply again.
     reconcile_running: BTreeMap<String, bool>,
     /// Paths that a save skipped because a process holds them open for writing. The close of
@@ -801,7 +804,6 @@ impl WorkspaceStagingDaemon {
         };
         let mut reconcile = Vec::new();
         if dropped_to_zero {
-            st.open_rename_sources.remove(cleaned);
             if st.deferred_remote_sync.remove(cleaned) {
                 reconcile.push(cleaned.to_string());
             }
@@ -825,14 +827,44 @@ impl WorkspaceStagingDaemon {
         }
     }
 
-    /// The old paths of the files that an open FUSE3 handle holds under a new name.
-    fn held_rename_sources(&self) -> BTreeSet<String> {
-        let st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.open_rename_sources
+    /// The path `rel` had before the local renames since the last clean save.
+    fn rename_source_locked(st: &PathIoState, rel: &str) -> String {
+        let mut p = rel.to_string();
+        for (_, from, to) in st.local_renames.iter().rev() {
+            if p == *to {
+                p = from.clone();
+            } else if let Some(rest) = p.strip_prefix(&format!("{to}/")) {
+                p = format!("{from}/{rest}");
+            }
+        }
+        p
+    }
+
+    /// The paths that open files had before a local rename, and the last rename sequence.
+    fn held_rename_sources_locked(st: &PathIoState) -> (BTreeSet<String>, u64) {
+        let held = st
+            .open_writers
             .iter()
-            .filter(|(new, _)| st.open_writers.get(new.as_str()).is_some_and(|&c| c > 0))
-            .map(|(_, old)| old.clone())
-            .collect()
+            .filter(|&(_, &c)| c > 0)
+            .filter_map(|(k, _)| {
+                let src = Self::rename_source_locked(st, k);
+                (src != *k).then_some(src)
+            })
+            .collect();
+        (held, st.next_rename_seq)
+    }
+
+    fn held_rename_sources(&self) -> (BTreeSet<String>, u64) {
+        let st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::held_rename_sources_locked(&st)
+    }
+
+    /// A save that skipped nothing committed every rename up to `seq`.
+    fn forget_local_renames_through(&self, seq: u64) {
+        let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.local_renames.front().is_some_and(|(s, _, _)| *s <= seq) {
+            st.local_renames.pop_front();
+        }
     }
 
     /// True when a remote apply holds `rel` or a path under it. A rename of a directory waits
@@ -954,15 +986,12 @@ impl WorkspaceStagingDaemon {
                     .map(|rest| format!("{to}/{rest}"))
             }
         };
-        let sources: Vec<(String, String)> = st
-            .open_rename_sources
-            .keys()
-            .filter_map(|k| remap(k).map(|nk| (k.clone(), nk)))
-            .collect();
-        for (old, new) in sources {
-            if let Some(src) = st.open_rename_sources.remove(&old) {
-                st.open_rename_sources.insert(new, src);
-            }
+        st.next_rename_seq += 1;
+        let seq = st.next_rename_seq;
+        st.local_renames
+            .push_back((seq, from.to_string(), to.to_string()));
+        if st.local_renames.len() > LOCAL_RENAMES_MAX {
+            st.local_renames.pop_front();
         }
         let mut moved: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for rel in st.writer_handles.values_mut() {
@@ -981,13 +1010,7 @@ impl WorkspaceStagingDaemon {
                 st.open_writers.remove(&old);
             }
             if take > 0 {
-                *st.open_writers.entry(new.clone()).or_insert(0) += take;
-                if !st.open_rename_sources.contains_key(&new) {
-                    st.open_rename_sources.insert(new.clone(), old.clone());
-                }
-                if st.open_rename_sources.get(&new) == Some(&new) {
-                    st.open_rename_sources.remove(&new);
-                }
+                *st.open_writers.entry(new).or_insert(0) += take;
             }
         }
         let held = |st: &PathIoState, p: &str| st.open_writers.get(p).is_some_and(|&c| c > 0);
@@ -1321,6 +1344,15 @@ impl WorkspaceStagingDaemon {
             let (ms, mn) =
                 write_confined_file_with_mode(&self.work_dir, &cleaned, &bytes, info.mode as u32)
                     .map_err(|_| MountErrno::Eio)?;
+            // A file renamed before its first read is not at this path in the workspace: its
+            // baseline stays at the old path, so the next save sends the rename. A baseline at
+            // the new path would expect a version the workspace does not have there.
+            if !base
+                .get(&cleaned)
+                .is_some_and(|b| b.sha256 == info.sha256 && b.symlink_target.is_none())
+            {
+                return Ok(());
+            }
             base.insert(
                 cleaned,
                 BaselineEntry {
@@ -2421,7 +2453,7 @@ impl WorkspaceStagingDaemon {
         let mut unmatched_deletes: BTreeMap<String, String> = BTreeMap::new();
         // A tracked file renamed while a handle holds it open: the new path is skipped below,
         // so its old path stays too, and the whole rename commits after the close.
-        let held_rename_sources = self.held_rename_sources();
+        let (held_rename_sources, rename_seq) = self.held_rename_sources();
         for (rel, b) in base.iter() {
             if held_rename_sources.contains(rel) {
                 continue;
@@ -2717,6 +2749,7 @@ impl WorkspaceStagingDaemon {
             }
             self.save_persisted_sync_baseline(&base);
             if !skipped_raced_file {
+                self.forget_local_renames_through(rename_seq);
                 self.clear_local_dirty_marker_if_unchanged(flush_start_gen);
             }
             return Ok(None);
@@ -2770,6 +2803,7 @@ impl WorkspaceStagingDaemon {
             let _ = self.catch_up_remote_tree().await;
         }
         if !skipped_raced_file {
+            self.forget_local_renames_through(rename_seq);
             self.clear_local_dirty_marker_if_unchanged(flush_start_gen);
         }
         Ok(Some(outcome.commit_id))
@@ -5104,23 +5138,27 @@ mod tests {
     #[test]
     fn bfs_17_a_file_renamed_while_open_keeps_its_old_path_until_the_close() {
         let mut st = PathIoState::default();
-        st.open_writers.insert("notes/a.txt".to_string(), 1);
-        st.writer_handles.insert(9, "notes/a.txt".to_string());
+        // mv notes/a.txt notes/b.txt with no handle open, then mv notes docs.
         WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes/a.txt", "notes/b.txt");
-        assert_eq!(
-            st.open_rename_sources.get("notes/b.txt").map(String::as_str),
-            Some("notes/a.txt")
-        );
-        // A second rename, of the directory, keeps the first old path.
         WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes", "docs");
+        let (held, seq) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
+        assert!(held.is_empty());
+        assert_eq!(seq, 2);
+        // A process opens the file at its new path before the save.
+        st.open_writers.insert("docs/b.txt".to_string(), 1);
+        st.open_writers.insert("docs/new.txt".to_string(), 1);
+        st.open_writers.insert("logs/run.log".to_string(), 1);
+        let (held, _) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
         assert_eq!(
-            st.open_rename_sources.get("docs/b.txt").map(String::as_str),
-            Some("notes/a.txt")
+            held.into_iter().collect::<Vec<_>>(),
+            vec!["notes/a.txt".to_string(), "notes/new.txt".to_string()]
         );
-        assert!(!st.open_rename_sources.contains_key("notes/b.txt"));
-        // The close ends the hold.
-        st.writer_handles.remove(&9);
-        let _ = WorkspaceStagingDaemon::release_writer_locked(&mut st, "docs/b.txt");
-        assert!(st.open_rename_sources.is_empty());
+        // A rename back to the first name holds nothing.
+        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "docs", "notes");
+        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes/b.txt", "notes/a.txt");
+        st.open_writers.clear();
+        st.open_writers.insert("notes/a.txt".to_string(), 1);
+        let (held, _) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
+        assert!(held.is_empty());
     }
 }
