@@ -254,6 +254,9 @@ struct PathIoState {
     /// file had before, so a rename never commits as a delete alone.
     local_renames: std::collections::VecDeque<(u64, String, String)>,
     next_rename_seq: u64,
+    /// The log dropped a rename since the last clean save: a save with an open file then keeps
+    /// every tracked path.
+    local_renames_overflowed: bool,
     /// The paths with a reconcile task, and whether a later request asks it to apply again.
     reconcile_running: BTreeMap<String, bool>,
     /// Paths that a save skipped because a process holds them open for writing. The close of
@@ -380,7 +383,8 @@ impl Drop for RemoteApplyGuard<'_> {
             reconcile
         };
         if reconcile {
-            self.daemon.spawn_deferred_reconcile(std::mem::take(&mut self.rel));
+            self.daemon
+                .spawn_deferred_reconcile(std::mem::take(&mut self.rel));
         }
     }
 }
@@ -827,36 +831,61 @@ impl WorkspaceStagingDaemon {
         }
     }
 
-    /// The path `rel` had before the local renames since the last clean save.
-    fn rename_source_locked(st: &PathIoState, rel: &str) -> String {
+    /// The paths `rel` had before, newest first, through the local renames since the last
+    /// clean save.
+    fn rename_chain(log: &[(String, String)], rel: &str) -> Vec<String> {
+        let mut out = Vec::new();
         let mut p = rel.to_string();
-        for (_, from, to) in st.local_renames.iter().rev() {
+        for (from, to) in log.iter().rev() {
             if p == *to {
                 p = from.clone();
             } else if let Some(rest) = p.strip_prefix(&format!("{to}/")) {
                 p = format!("{from}/{rest}");
+            } else {
+                continue;
             }
+            out.push(p.clone());
         }
-        p
+        out
     }
 
-    /// The paths that open files had before a local rename, and the last rename sequence.
-    fn held_rename_sources_locked(st: &PathIoState) -> (BTreeSet<String>, u64) {
-        let held = st
+    /// The tracked paths a save must keep as they are while files stay open under new names:
+    /// each tracked path an open file had before, and, when another file took such a path, the
+    /// tracked paths that file had before too. A save neither deletes nor writes them.
+    fn held_rename_paths(
+        log: &[(String, String)],
+        open_paths: &[String],
+        tracked: impl Fn(&str) -> bool,
+        on_disk: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
+        let mut held = BTreeSet::new();
+        let mut work: Vec<String> = open_paths.to_vec();
+        while let Some(x) = work.pop() {
+            for q in Self::rename_chain(log, &x) {
+                if tracked(&q) && held.insert(q.clone()) && on_disk(&q) {
+                    work.push(q);
+                }
+            }
+        }
+        held
+    }
+
+    /// The rename log, the open paths, the last rename sequence, and whether the log dropped a
+    /// rename.
+    fn rename_log_snapshot(&self) -> (Vec<(String, String)>, Vec<String>, u64, bool) {
+        let st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+        let log = st
+            .local_renames
+            .iter()
+            .map(|(_, f, t)| (f.clone(), t.clone()))
+            .collect();
+        let open = st
             .open_writers
             .iter()
             .filter(|&(_, &c)| c > 0)
-            .filter_map(|(k, _)| {
-                let src = Self::rename_source_locked(st, k);
-                (src != *k).then_some(src)
-            })
+            .map(|(k, _)| k.clone())
             .collect();
-        (held, st.next_rename_seq)
-    }
-
-    fn held_rename_sources(&self) -> (BTreeSet<String>, u64) {
-        let st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::held_rename_sources_locked(&st)
+        (log, open, st.next_rename_seq, st.local_renames_overflowed)
     }
 
     /// A save that skipped nothing committed every rename up to `seq`.
@@ -864,6 +893,9 @@ impl WorkspaceStagingDaemon {
         let mut st = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.local_renames.front().is_some_and(|(s, _, _)| *s <= seq) {
             st.local_renames.pop_front();
+        }
+        if st.local_renames.is_empty() {
+            st.local_renames_overflowed = false;
         }
     }
 
@@ -955,8 +987,11 @@ impl WorkspaceStagingDaemon {
                     .is_ok()
                 {
                     let again = {
-                        let mut st =
-                            daemon.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = daemon
+                            .path_io
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         Self::finish_reconcile_locked(&mut st, &path_owned)
                     };
                     if !again {
@@ -992,11 +1027,15 @@ impl WorkspaceStagingDaemon {
             .push_back((seq, from.to_string(), to.to_string()));
         if st.local_renames.len() > LOCAL_RENAMES_MAX {
             st.local_renames.pop_front();
+            st.local_renames_overflowed = true;
         }
         let mut moved: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for rel in st.writer_handles.values_mut() {
             if let Some(new) = remap(rel) {
-                moved.entry(rel.clone()).or_insert_with(|| (new.clone(), 0)).1 += 1;
+                moved
+                    .entry(rel.clone())
+                    .or_insert_with(|| (new.clone(), 0))
+                    .1 += 1;
                 *rel = new;
             }
         }
@@ -2453,9 +2492,20 @@ impl WorkspaceStagingDaemon {
         let mut unmatched_deletes: BTreeMap<String, String> = BTreeMap::new();
         // A tracked file renamed while a handle holds it open: the new path is skipped below,
         // so its old path stays too, and the whole rename commits after the close.
-        let (held_rename_sources, rename_seq) = self.held_rename_sources();
+        let (rename_log, open_paths, rename_seq, renames_overflowed) = self.rename_log_snapshot();
+        let hold_all_tracked = renames_overflowed && !open_paths.is_empty();
+        let held_paths = Self::held_rename_paths(
+            &rename_log,
+            &open_paths,
+            |p| base.contains_key(p),
+            |p| disk_files.contains(p),
+        );
+        let held =
+            |rel: &str| held_paths.contains(rel) || (hold_all_tracked && base.contains_key(rel));
+        let mut skipped_raced_file = false;
         for (rel, b) in base.iter() {
-            if held_rename_sources.contains(rel) {
+            if held(rel) {
+                skipped_raced_file = true;
                 continue;
             }
             if !ignore.is_ignored(rel)
@@ -2474,9 +2524,12 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        let mut skipped_raced_file = false;
-
         for rel in &disk_files {
+            if held(rel) {
+                skipped_raced_file = true;
+                self.keep_dirty();
+                continue;
+            }
             let lstat = match lstat_confined(&self.work_dir, rel) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -4920,12 +4973,19 @@ mod tests {
     fn bfs_17_a_save_that_saved_nothing_of_a_change_stays_due() {
         let clock = SimClock::new();
         let quiet = Duration::from_millis(1000);
-        for outcome in [AutoSyncOutcome::Busy, AutoSyncOutcome::Failed("x".to_string())] {
+        for outcome in [
+            AutoSyncOutcome::Busy,
+            AutoSyncOutcome::Failed("x".to_string()),
+        ] {
             let mut st = LocalChanges::default();
             st.note_activity(clock.at(0));
             let started = st.sched.begin_save(clock.at(1000), quiet);
-            st.sched.finish_save(started, &outcome, clock.at(1000), quiet);
-            assert!(st.sched.due_at(quiet).is_some(), "{outcome:?} must keep a save due");
+            st.sched
+                .finish_save(started, &outcome, clock.at(1000), quiet);
+            assert!(
+                st.sched.due_at(quiet).is_some(),
+                "{outcome:?} must keep a save due"
+            );
         }
     }
 
@@ -4993,8 +5053,11 @@ mod tests {
             Some(LocalStamp::Missing)
         );
 
-        std::fs::set_permissions(work_dir.join("locked"), std::fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
+        std::fs::set_permissions(
+            work_dir.join("locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .expect("chmod 000");
         // A root process reads through mode 000, so the check means nothing there.
         let blocked = std::fs::read_dir(work_dir.join("locked")).is_err();
         let version = read_local_version(&work_dir, "locked/x.txt");
@@ -5006,7 +5069,10 @@ mod tests {
         .expect("chmod 700");
         let _ = std::fs::remove_dir_all(&work_dir);
         if blocked {
-            assert!(version.is_err(), "an unreadable file is not missing: {version:?}");
+            assert!(
+                version.is_err(),
+                "an unreadable file is not missing: {version:?}"
+            );
             assert_eq!(stamp, None);
         }
     }
@@ -5049,7 +5115,10 @@ mod tests {
         st.applying_remote.insert("other/x.txt".to_string());
         // A second apply met the first and marked the path; no writer holds it.
         st.deferred_remote_sync.insert("other/x.txt".to_string());
-        assert!(WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/x.txt"));
+        assert!(WorkspaceStagingDaemon::end_remote_apply_locked(
+            &mut st,
+            "other/x.txt"
+        ));
         assert!(!st.deferred_remote_sync.contains("other/x.txt"));
         assert!(!st.applying_remote.contains("other/x.txt"));
 
@@ -5057,25 +5126,49 @@ mod tests {
         st.applying_remote.insert("other/x.txt".to_string());
         st.deferred_remote_sync.insert("other/x.txt".to_string());
         st.open_writers.insert("other/x.txt".to_string(), 1);
-        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/x.txt"));
+        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(
+            &mut st,
+            "other/x.txt"
+        ));
         assert!(st.deferred_remote_sync.contains("other/x.txt"));
 
         // An apply that nothing met starts nothing.
         st.applying_remote.insert("other/y.txt".to_string());
-        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(&mut st, "other/y.txt"));
+        assert!(!WorkspaceStagingDaemon::end_remote_apply_locked(
+            &mut st,
+            "other/y.txt"
+        ));
     }
 
     #[test]
     fn bfs_17_one_path_has_one_reconcile_task() {
         let mut st = PathIoState::default();
-        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
         // Two more closes while the task runs start no task; they ask it to apply again.
-        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
-        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
-        assert!(WorkspaceStagingDaemon::finish_reconcile_locked(&mut st, "other/z.txt"));
-        assert!(!WorkspaceStagingDaemon::finish_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
+        assert!(!WorkspaceStagingDaemon::claim_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
+        assert!(WorkspaceStagingDaemon::finish_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
+        assert!(!WorkspaceStagingDaemon::finish_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
         assert!(st.reconcile_running.is_empty());
-        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(&mut st, "other/z.txt"));
+        assert!(WorkspaceStagingDaemon::claim_reconcile_locked(
+            &mut st,
+            "other/z.txt"
+        ));
     }
 
     #[test]
@@ -5084,18 +5177,31 @@ mod tests {
         // An apply of a file under notes holds notes: a rename of notes waits.
         st.applying_remote.insert("notes/a.txt".to_string());
         assert!(WorkspaceStagingDaemon::applying_at_or_under(&st, "notes"));
-        assert!(WorkspaceStagingDaemon::applying_at_or_under(&st, "notes/a.txt"));
+        assert!(WorkspaceStagingDaemon::applying_at_or_under(
+            &st,
+            "notes/a.txt"
+        ));
         assert!(!WorkspaceStagingDaemon::applying_at_or_under(&st, "notes2"));
         assert!(!WorkspaceStagingDaemon::applying_at_or_under(&st, "note"));
         st.applying_remote.clear();
 
         // A rename holds notes2: an apply under it defers, and the release reconciles it.
         st.open_writers.insert("notes2".to_string(), 1);
-        assert!(WorkspaceStagingDaemon::written_at_or_above(&st, "notes2/a.txt"));
-        assert!(WorkspaceStagingDaemon::written_at_or_above(&st, "notes2/sub/b.txt"));
-        assert!(!WorkspaceStagingDaemon::written_at_or_above(&st, "notes2x/a.txt"));
+        assert!(WorkspaceStagingDaemon::written_at_or_above(
+            &st,
+            "notes2/a.txt"
+        ));
+        assert!(WorkspaceStagingDaemon::written_at_or_above(
+            &st,
+            "notes2/sub/b.txt"
+        ));
+        assert!(!WorkspaceStagingDaemon::written_at_or_above(
+            &st,
+            "notes2x/a.txt"
+        ));
         st.deferred_remote_sync.insert("notes2/a.txt".to_string());
-        st.deferred_remote_sync.insert("notes2/open.txt".to_string());
+        st.deferred_remote_sync
+            .insert("notes2/open.txt".to_string());
         st.open_writers.insert("notes2/open.txt".to_string(), 1);
         st.deferred_remote_sync.insert("notes2x/c.txt".to_string());
         let rel = WorkspaceStagingDaemon::release_writer_locked(&mut st, "notes2");
@@ -5123,7 +5229,10 @@ mod tests {
         assert_eq!(st.open_writers.get("docs/a.txt"), None);
         assert_eq!(st.open_writers.get("docs/b.txt"), Some(&1));
         assert_eq!(st.open_writers.get("notes/b.txt"), None);
-        assert_eq!(st.writer_handles.get(&7).map(String::as_str), Some("docs/b.txt"));
+        assert_eq!(
+            st.writer_handles.get(&7).map(String::as_str),
+            Some("docs/b.txt")
+        );
         assert_eq!(st.open_writers.get("notes"), Some(&1));
         assert!(st.waiting_on_close.contains("notes/a.txt"));
         assert!(st.waiting_on_close.contains("docs/b.txt"));
@@ -5137,28 +5246,77 @@ mod tests {
 
     #[test]
     fn bfs_17_a_file_renamed_while_open_keeps_its_old_path_until_the_close() {
-        let mut st = PathIoState::default();
-        // mv notes/a.txt notes/b.txt with no handle open, then mv notes docs.
-        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes/a.txt", "notes/b.txt");
-        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes", "docs");
-        let (held, seq) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
-        assert!(held.is_empty());
-        assert_eq!(seq, 2);
-        // A process opens the file at its new path before the save.
-        st.open_writers.insert("docs/b.txt".to_string(), 1);
-        st.open_writers.insert("docs/new.txt".to_string(), 1);
-        st.open_writers.insert("logs/run.log".to_string(), 1);
-        let (held, _) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
+        let held = |log: &[(&str, &str)], open: &[&str], tracked: &[&str], disk: &[&str]| {
+            let log: Vec<(String, String)> = log
+                .iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect();
+            let open: Vec<String> = open.iter().map(|p| p.to_string()).collect();
+            WorkspaceStagingDaemon::held_rename_paths(
+                &log,
+                &open,
+                |p| tracked.contains(&p),
+                |p| disk.contains(&p),
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        // AC17.4: mv notes docs, then open docs/a.txt.
         assert_eq!(
-            held.into_iter().collect::<Vec<_>>(),
-            vec!["notes/a.txt".to_string(), "notes/new.txt".to_string()]
+            held(
+                &[("notes", "docs")],
+                &["docs/a.txt"],
+                &["notes/a.txt"],
+                &["docs/a.txt"]
+            ),
+            vec!["notes/a.txt"]
         );
-        // A rename back to the first name holds nothing.
-        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "docs", "notes");
-        WorkspaceStagingDaemon::move_open_writers_locked(&mut st, "notes/b.txt", "notes/a.txt");
-        st.open_writers.clear();
-        st.open_writers.insert("notes/a.txt".to_string(), 1);
-        let (held, _) = WorkspaceStagingDaemon::held_rename_sources_locked(&st);
-        assert!(held.is_empty());
+        // G19: a committed rename a to b stays in the log; then b opens and moves to c.
+        assert_eq!(
+            held(
+                &[
+                    ("notes/a.txt", "notes/b.txt"),
+                    ("notes/b.txt", "notes/c.txt")
+                ],
+                &["notes/c.txt"],
+                &["notes/b.txt"],
+                &["notes/c.txt"],
+            ),
+            vec!["notes/b.txt"]
+        );
+        // G20: mv a c, mv b a, open c: a keeps alpha and b keeps beta.
+        assert_eq!(
+            held(&[("a", "c"), ("b", "a")], &["c"], &["a", "b"], &["a", "c"]),
+            vec!["a", "b"]
+        );
+        // An open file that no rename moved holds nothing.
+        assert!(
+            held(
+                &[("x", "y")],
+                &["logs/run.log"],
+                &["x"],
+                &["y", "logs/run.log"]
+            )
+            .is_empty()
+        );
+        // A rename back to the first name holds nothing but that name.
+        assert_eq!(
+            held(&[("a", "b"), ("b", "a")], &["a"], &["a"], &["a"]),
+            vec!["a"]
+        );
+    }
+
+    #[test]
+    fn bfs_17_a_rename_log_that_overflows_holds_every_tracked_path_until_a_clean_save() {
+        let mut st = PathIoState::default();
+        for i in 0..=LOCAL_RENAMES_MAX {
+            WorkspaceStagingDaemon::move_open_writers_locked(
+                &mut st,
+                &format!("f{i}"),
+                &format!("g{i}"),
+            );
+        }
+        assert!(st.local_renames_overflowed);
+        assert_eq!(st.local_renames.len(), LOCAL_RENAMES_MAX);
     }
 }

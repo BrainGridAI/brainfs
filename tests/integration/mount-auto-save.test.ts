@@ -792,6 +792,31 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     );
 
     it.runIf(h.linux)(
+      "BFS-17 AC17.5: a saved rename, then the file opens and moves again while a log stays open",
+      async () => {
+        await withMount(h, "ac17-5", { seed: { "notes/a.txt": "alpha\n" } }, async (m) => {
+          const log = await holdOpen(m, "logs/run.log", "start\n");
+          const mv1 = await m.h.sh('mv "$1/notes/a.txt" "$1/notes/b.txt"', m.env, [m.dir]);
+          expect(mv1.code, mv1.stderr).toBe(0);
+          await waitUntil(async () => (await m.workspaceText("notes/b.txt")) === "alpha\n", 5000);
+          const writer = await holdOpen(m, "notes/b.txt", "", "more\n");
+          const mv2 = await m.h.sh('mv "$1/notes/b.txt" "$1/notes/c.txt"', m.env, [m.dir]);
+          expect(mv2.code, mv2.stderr).toBe(0);
+          await sleep(2500);
+          // The saved path stays until the whole rename commits.
+          expect(await m.workspaceText("notes/b.txt"), await m.daemonLog()).toBe("alpha\n");
+          await writer.release();
+          await waitUntil(
+            async () => (await m.workspaceText("notes/c.txt")) === "alpha\nmore\n",
+            5000,
+          );
+          expect(await m.workspaceText("notes/b.txt")).toBeNull();
+          await log.release();
+        });
+      },
+    );
+
+    it.runIf(h.linux)(
       "BFS-17 AC17.4: rename notes to docs, then open docs/a.txt before the save",
       async () => {
         await withMount(
