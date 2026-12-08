@@ -6,8 +6,16 @@ export const DOCKER_ENV = {
   PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
 };
 
-/** Start a throwaway `pgvector/pgvector:pg17` container and wait until it accepts queries. */
-export function startTestPostgresContainer(namePrefix = "brainfs-cli-it"): {
+/**
+ * Start a throwaway `pgvector/pgvector:pg17` container and wait until it accepts queries.
+ * `maxConnections` raises the server's `max_connections` (default 100) for a suite that keeps
+ * many handles open: a `BrainFs` handle has no close, so its idle pool connections stay until
+ * the process exits.
+ */
+export function startTestPostgresContainer(
+  namePrefix = "brainfs-cli-it",
+  opts: { maxConnections?: number } = {},
+): {
   containerId: string;
   url: string;
 } {
@@ -29,6 +37,7 @@ export function startTestPostgresContainer(namePrefix = "brainfs-cli-it"): {
       "-p",
       "127.0.0.1::5432",
       "pgvector/pgvector:pg17",
+      ...(opts.maxConnections ? ["-c", `max_connections=${opts.maxConnections}`] : []),
     ],
     { encoding: "utf8", env: DOCKER_ENV },
   ).trim();
