@@ -715,8 +715,8 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       });
     });
 
-    // D12: each fallback scan walks the whole directory, so a value under 50 scans every 50 ms.
-    it("BFS-17 AC8.6: the sync --watch fallback scans at least every 50 ms", async () => {
+    // R7 (D19 replaced the 50 ms floor of D12): the fallback uses a small value as given.
+    it("BFS-17 AC8.6: the sync --watch fallback scans at a small given interval", async () => {
       await withMount(
         h,
         "ac8-6",
@@ -725,7 +725,7 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
           const st = JSON.parse((await m.cli("status", m.dir, "--json")).stdout) as {
             autoSyncMs: number;
           };
-          expect(st.autoSyncMs).toBe(50);
+          expect(st.autoSyncMs).toBe(10);
           await m.write("tune/a.txt", "tuned\n");
           await waitUntil(async () => (await m.workspaceText("tune/a.txt")) === "tuned\n", 5000);
         },

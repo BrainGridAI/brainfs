@@ -1424,17 +1424,14 @@ fn kernel_auto_sync(auto_sync_ms: Option<u64>) -> AutoSync {
     }
 }
 
-/// The shortest scan interval of the `sync --watch` fallback. Each scan walks the whole
-/// directory, so a smaller `--auto-sync-ms` would keep a CPU busy.
-const SYNC_WATCH_SCAN_MIN: Duration = Duration::from_millis(50);
-
-/// The background scan of the `sync --watch` fallback: a given value is the interval (at least
-/// 50 ms), or off for 0; with no value, today's 300 ms scan.
+/// The background scan of the `sync --watch` fallback (R7): a given value is the interval, or
+/// off for 0; with no value, today's 300 ms scan. The scan loop waits the interval after each
+/// scan ends, so a small value cannot start scans faster than they finish.
 fn fallback_auto_sync(auto_sync_ms: Option<u64>) -> AutoSync {
     match auto_sync_ms {
         None => AutoSync::Scan(SYNC_WATCH_SCAN_INTERVAL),
         Some(0) => AutoSync::Off,
-        Some(ms) => AutoSync::Scan(Duration::from_millis(ms).max(SYNC_WATCH_SCAN_MIN)),
+        Some(ms) => AutoSync::Scan(Duration::from_millis(ms)),
     }
 }
 
@@ -1562,11 +1559,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bfs_17_fallback_scan_interval_has_a_floor() {
+    fn bfs_17_fallback_scan_interval_is_the_given_value() {
         assert_eq!(fallback_auto_sync(None).period_ms(), 300);
         assert_eq!(fallback_auto_sync(Some(0)).period_ms(), 0);
-        assert_eq!(fallback_auto_sync(Some(1)).period_ms(), 50);
-        assert_eq!(fallback_auto_sync(Some(49)).period_ms(), 50);
+        assert_eq!(fallback_auto_sync(Some(1)).period_ms(), 1);
+        assert_eq!(fallback_auto_sync(Some(49)).period_ms(), 49);
         assert_eq!(fallback_auto_sync(Some(2000)).period_ms(), 2000);
     }
 }

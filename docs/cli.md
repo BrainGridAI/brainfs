@@ -50,7 +50,7 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 |---|---|---|
 | `--daemon` | `false` | Detaches the mount or sync supervisor in the background and waits until `<MOUNTPOINT>` and its control socket are ready. |
 | `--auto` | `false` | Probes kernel mount support first; on `ENOENT`, `EPERM`, or `ENOSYS`, falls back automatically to `brainfs sync --watch` on the same directory. |
-| `--auto-sync-ms <MS>` | `1000` | On a kernel mount (Linux FUSE3, macOS NFSv3), saves each closed changed file to the workspace in one commit after `<MS>` ms with no local change, and at least every 30 s while changes continue. `0` turns background saves off: changes then save only on `brainfs flush`, `brainfs unmount`, or the exit of `-- <SUBCOMMAND>...`. On the `sync --watch` fallback, `<MS>` is the scan interval (default `300`, at least `50`). Accepts `0` to `3600000`; any other value exits with code `2`. |
+| `--auto-sync-ms <MS>` | `1000` | On a kernel mount (Linux FUSE3, macOS NFSv3), saves each closed changed file to the workspace in one commit after `<MS>` ms with no local change, and at least every 30 s while changes continue. `0` turns background saves off: changes then save only on `brainfs flush`, `brainfs unmount`, or the exit of `-- <SUBCOMMAND>...`. On the `sync --watch` fallback, `<MS>` is the scan interval (default `300`). Accepts `0` to `3600000`; any other value exits with code `2`. |
 | `--max-open-files <N>` | `1024` | Maximum concurrent open file descriptors before returning `EMFILE`. |
 | `--max-ram-mb <MB>` | `256` | Maximum pinned RAM snapshot bytes before returning `ENOSPC`. |
 | `--max-cache-mb <MB>` | `2048` | Local on-disk content-addressed blob cache ceiling with cold LRU eviction. |
