@@ -135,7 +135,7 @@ describe("BFS-15 pin authorization probes", () => {
     await pool?.end();
     if (managedContainerId) {
       try {
-        execFileSync("docker", ["rm", "-f", managedContainerId], {
+        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
           stdio: "ignore",
           env: DOCKER_ENV,
         });

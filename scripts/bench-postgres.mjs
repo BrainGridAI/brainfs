@@ -271,7 +271,7 @@ async function startEphemeralPostgres() {
 function registerEphemeralCleanup(cid) {
   const clean = () => {
     try {
-      execFileSync("docker", ["rm", "-f", cid], { stdio: "ignore" });
+      execFileSync("docker", ["rm", "-f", "-v", cid], { stdio: "ignore" });
     } catch {
       // ignore
     }
