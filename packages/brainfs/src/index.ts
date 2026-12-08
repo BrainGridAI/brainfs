@@ -85,6 +85,11 @@ export interface BrainFsOptions {
   shellLimits?: ShellLimits;
   migrate?: boolean;
   withSearch?: boolean;
+  /**
+   * With `migrate: true`, enable Postgres 16+ workspace row-level security. Default
+   * `false`. Once enabled on a database it stays enabled on later migrations.
+   */
+  withRls?: boolean;
 }
 
 export interface WorkspaceStat {
@@ -884,6 +889,7 @@ export class BrainFs {
       writeRules: options.writeRules,
       migrate: Boolean(options.migrate),
       withSearch: Boolean(options.withSearch),
+      withRls: Boolean(options.withRls),
       mapProjections,
     });
 

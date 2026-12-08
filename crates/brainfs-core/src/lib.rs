@@ -832,6 +832,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bfs_9_ac14_6_custom_store_rejects_with_rls() {
+        // ScopeIgnoringStore overrides `migrate(&self, with_search)` only, so it inherits the
+        // trait default for `migrate_with_options`.
+        let store = ScopeIgnoringStore {
+            inner: Arc::new(MemoryStore::new()),
+            search_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = store
+            .migrate_with_options(crate::store::MigrateOptions {
+                with_search: false,
+                with_rls: true,
+            })
+            .await
+            .expect_err("withRls must be rejected by a store without RLS support");
+        match err {
+            BrainFsError::InvalidArgument(msg) => assert!(msg.contains("withRls"), "{msg}"),
+            other => panic!("expected InvalidArgument naming withRls, got {other:?}"),
+        }
+        store
+            .migrate_with_options(crate::store::MigrateOptions {
+                with_search: true,
+                with_rls: false,
+            })
+            .await
+            .expect("withRls false delegates to migrate");
+        write_kit_test_report(
+            "bfs-9-ac14-6.json",
+            "BFS-9 AC14.6: A custom store that overrides only migrate rejects withRls",
+        );
+    }
+
+    #[tokio::test]
     async fn bfs_8_ac7_store_ignoring_scope_still_leaks_nothing() {
         let ws = format!("kernos-{}", Uuid::new_v4());
         let mem = Arc::new(MemoryStore::new());
