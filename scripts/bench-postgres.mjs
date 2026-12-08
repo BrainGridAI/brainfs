@@ -808,6 +808,8 @@ async function runAlternatingAb(opts) {
       timestamp: new Date().toISOString(),
       seedBaseMs,
       seedOptMs,
+      // BFS-15 AC20: the pins each run of this tree held while it timed commits.
+      optimizedPinsSeeded: optRuns.map((x) => x.pinsSeeded ?? 0),
       baseline: baseAgg,
       optimized: optAgg,
     };
