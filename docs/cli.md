@@ -55,20 +55,20 @@ brainfs mount [OPTIONS] <MOUNTPOINT> [-- <SUBCOMMAND>...]
 | `--max-ram-mb <MB>` | `256` | Maximum pinned RAM snapshot bytes before returning `ENOSPC`. |
 | `--max-cache-mb <MB>` | `2048` | Local on-disk content-addressed blob cache ceiling with cold LRU eviction. |
 | `--max-inflight-fetches <N>` | `64` | Maximum concurrent gateway blob downloads. |
-| `-- <SUBCOMMAND>...` | none | On Linux when `geteuid() != 0`, enters an unprivileged user and mount namespace (`CLONE_NEWUSER \| CLONE_NEWNS`), mounts FUSE3, runs `<SUBCOMMAND>...`, flushes dirty writes, and unmounts on exit. |
+| `-- <SUBCOMMAND>...` | none | Runs `<SUBCOMMAND>...`, flushes dirty writes, and unmounts on exit. On Linux when `geteuid() != 0`, attempts an unprivileged user and mount namespace (`CLONE_NEWUSER \| CLONE_NEWNS`) FUSE3 mount first, falling back automatically to `sync --watch` if the container sentry denies FUSE `mount(2)`. |
 
 Companion lifecycle commands:
 
 - `brainfs sync <DIR> [--watch] [--daemon]`: runs unprivileged two-way directory sync (`notify` file watcher + CAS commit + SSE `Last-Event-ID` apply) without `/dev/fuse`.
 - `brainfs flush [MOUNTPOINT] [--json]`: commits all dirty local writes at once, with no wait for the quiet period, and prints `{ ok, commitId, headCommitId, dirtyFiles }`. Background saves also run while the mount is up; use `flush` as a barrier when the next step must see the files now. A change that `flush` saved is not committed again by a background save.
 - `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes, autoSyncMs, lastAutoSyncError }` over the local Unix control socket. `autoSyncMs` is the quiet period in use on a kernel mount, or the scan interval on the `sync --watch` fallback (`0` when background saves are off). `lastAutoSyncError` is `null` after a successful save, else the message of the last failed background save. A failed save keeps the files dirty and tries again after 1, 2, 4, 8 and 16 s, then every 30 s.
-- `brainfs unmount <MOUNTPOINT>`: flushes pending writes, unmounts `<MOUNTPOINT>`, and stops the background daemon.
+- `brainfs unmount [--force] <MOUNTPOINT>`: flushes pending writes (unless `--force` is passed, which skips the flush and preserves uncommitted staging data plus `dirty_marker` on disk), unmounts `<MOUNTPOINT>`, and stops the background daemon.
 
 When a background save meets a newer remote version of the same path, the mount shows the remote content at `<path>` and keeps your local content at `<path>.brainfs-conflict`, or at `<path>.<8 hex>.brainfs-conflict` when that name exists. The backup stays on the mount and is never uploaded. A local delete that meets a remote change keeps no backup. While a process holds `<path>` open for writing, the mount waits for the close before it replaces the file. While a backup is on the mount, a later `brainfs mount` of the same directory keeps the local files, the backup too, in a `preserved-dirty-<ms>` directory and prints its path.
 
 ## `.brainfsignore` rules
 
-When `.brainfsignore` is present at the workspace root, matching paths stay writable on local scratch disk (`mmap` and `rename` work at native filesystem speed for `git`, `cargo`, and package managers) without uploading ephemeral build or index files to Postgres. Built-in defaults always ignore `.git`, `node_modules`, `target`, `.git/objects/pack/tmp_*`, and macOS `._*` AppleDouble sidecars.
+When `.brainfsignore` is present at the workspace root, matching paths stay writable on local scratch disk (`mmap` and `rename` work at native filesystem speed for `git`, `cargo`, and package managers) without uploading ephemeral build or index files to Postgres. Built-in defaults always ignore `node_modules`, `.next`, `target`, `.git/objects/pack/tmp_*`, `.brainfs.tmp.*`, `*.brainfs-conflict`, and macOS `._*` AppleDouble sidecars, while `.git` refs, `HEAD`, and committed packfiles remain part of the versioned workspace.
 
 ## Extended attributes (`user.brainfs.*`)
 

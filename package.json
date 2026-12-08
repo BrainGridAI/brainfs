@@ -21,6 +21,7 @@
     "bench": "node scripts/bench-postgres.mjs",
     "bench:scale": "node scripts/bench-postgres.mjs --scale-list 1000,5000,25000",
     "bench:ab": "node scripts/bench-postgres.mjs --ab --ab-rounds 2",
+    "bench:sandboxes": "node scripts/bench-cloud-sandboxes.mjs",
     "verify": "pnpm validate && pnpm test:all",
     "preflight": "node scripts/release-preflight.mjs",
     "lint-staged": "lint-staged",
