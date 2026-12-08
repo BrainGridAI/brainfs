@@ -70,7 +70,7 @@ export function startTestPostgresContainer(namePrefix = "brainfs-cli-it"): {
 /** Remove a container and ignore errors (it may already be gone). */
 export function removeContainer(containerId: string): void {
   try {
-    execFileSync("docker", ["rm", "-f", containerId], { stdio: "ignore", env: DOCKER_ENV });
+    execFileSync("docker", ["rm", "-f", "-v", containerId], { stdio: "ignore", env: DOCKER_ENV });
   } catch {
     // the container is already gone
   }

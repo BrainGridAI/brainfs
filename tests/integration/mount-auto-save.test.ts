@@ -18,15 +18,14 @@ import {
 // Node event loop.
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
-const LOCAL_BRAINFS_BIN = join(REPO_ROOT, "target/debug/brainfs");
+// BRAINFS_TEST_TARGET_DIR points the binaries to another cargo target directory, for example one
+// that a fix proof shares between the checkouts it builds.
+const TARGET_DIR = process.env.BRAINFS_TEST_TARGET_DIR ?? join(REPO_ROOT, "target");
+const LINUX_TRIPLE =
+  process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+const LOCAL_BRAINFS_BIN = join(TARGET_DIR, "debug/brainfs");
 const LINUX_BRAINFS_BIN =
-  process.env.BRAINFS_LINUX_BIN ??
-  join(
-    REPO_ROOT,
-    process.arch === "arm64"
-      ? "target/aarch64-unknown-linux-musl/debug/brainfs"
-      : "target/x86_64-unknown-linux-musl/debug/brainfs",
-  );
+  process.env.BRAINFS_LINUX_BIN ?? join(TARGET_DIR, LINUX_TRIPLE, "debug/brainfs");
 const LINUX_IMAGE = "alpine:3.20";
 const SECRET = "bfs17-auto-save-signing-secret-0123456789";
 
@@ -69,6 +68,37 @@ function run(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<ShR
     );
   });
 }
+
+/** Runs a cargo build of this checkout into TARGET_DIR and throws on a failure. */
+function cargoBuild(args: string[]): Promise<void> {
+  return new Promise((resolveBuild, rejectBuild) => {
+    execFile(
+      "cargo",
+      args,
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        timeout: 1_200_000,
+        env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
+        maxBuffer: 64 * 1024 * 1024,
+      },
+      (err, _stdout, stderr) =>
+        err === null
+          ? resolveBuild()
+          : rejectBuild(new Error(`cargo ${args.join(" ")} failed:\n${stderr.slice(-4000)}`)),
+    );
+  });
+}
+
+// A fix proof runs this file in a fresh checkout of each commit. BRAINFS_TEST_BUILD=1 builds the
+// mount binaries of that checkout first, so the test runs that commit's code.
+beforeAll(async () => {
+  if (process.env.BRAINFS_TEST_BUILD !== "1") {
+    return;
+  }
+  await cargoBuild(["build", "-p", "brainfs-cli", "--locked"]);
+  await cargoBuild(["zigbuild", "--target", LINUX_TRIPLE, "-p", "brainfs-cli", "--locked"]);
+}, 1_800_000);
 
 /** Where a mount runs: a Linux container with FUSE3, or the macOS host with NFSv3. */
 interface Harness {
