@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use fuser::{
 use crate::XattrReply;
 use crate::budget::{OpenSlotPermit, RamReservation};
 use crate::sync_watch::{
-    ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
+    AutoSync, ConfinedNodeStat, WorkspaceStagingDaemon, confined_lstat, confined_mkdirat,
     confined_open_dir_fd, confined_openat_file, confined_readdir_entries, confined_readlinkat,
     confined_symlinkat_new, confined_unlinkat, safe_relative_symlink_target,
 };
@@ -117,6 +117,9 @@ impl FuseInodeMap {
 struct OpenFdBacking {
     file: Mutex<std::fs::File>,
     writable_rel: Option<String>,
+    /// True once this handle changed the file (a write, a truncate, or a create), so its close
+    /// counts as local activity for the background save.
+    wrote: AtomicBool,
     _open_permit: OpenSlotPermit,
     _ram_reservation: Option<RamReservation>,
 }
@@ -222,7 +225,7 @@ impl BrainFsLinuxFuse {
         } else {
             unsafe { (libc::geteuid(), libc::getegid()) }
         };
-        let size = size_override.unwrap_or_else(|| meta.len());
+        let size = size_override.unwrap_or(meta.len());
         let blocks = if size_override.is_some() {
             size.div_ceil(512)
         } else {
@@ -462,14 +465,17 @@ impl Filesystem for BrainFsLinuxFuse {
                     reply.error(io_to_errno(e));
                     return;
                 }
-                if let Some(sz) = size {
-                    if let Err(e) = f.set_len(sz) {
-                        reply.error(io_to_errno(e));
-                        return;
-                    }
-                    self.daemon.mark_local_dirty();
-                } else if mode.is_some() {
-                    self.daemon.mark_local_dirty();
+                if let Some(sz) = size
+                    && let Err(e) = f.set_len(sz)
+                {
+                    reply.error(io_to_errno(e));
+                    return;
+                }
+                if size.is_some() || mode.is_some() {
+                    // A truncate or a chmod through the handle is a change: its close starts a
+                    // save, as after a write.
+                    entry.wrote.store(true, Ordering::SeqCst);
+                    self.daemon.note_local_activity();
                 }
                 handled_via_fh = true;
             }
@@ -517,7 +523,7 @@ impl Filesystem for BrainFsLinuxFuse {
                             reply.error(io_to_errno(e));
                             return;
                         }
-                        self.daemon.mark_local_dirty();
+                        self.daemon.note_local_activity();
                     }
                     Err(e) => {
                         reply.error(io_to_errno(e));
@@ -614,7 +620,7 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.error(io_to_errno(e));
             return;
         }
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         self.inodes
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -700,7 +706,7 @@ impl Filesystem for BrainFsLinuxFuse {
             return;
         }
         drop(_ns_read);
-        self.daemon.mark_local_dirty();
+        self.daemon.note_local_activity();
         let ino = self
             .inodes
             .write()
@@ -825,8 +831,11 @@ impl Filesystem for BrainFsLinuxFuse {
             return;
         }
 
+        // The handle id is taken before the writer count, so the count follows this handle
+        // across a rename of the file or of a parent directory.
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
         let writable_rel = if want_write {
-            self.daemon.inc_open_write(&rel_plain);
+            self.daemon.inc_open_write_handle(fh, &rel_plain);
             Some(rel_plain.clone())
         } else {
             None
@@ -846,8 +855,8 @@ impl Filesystem for BrainFsLinuxFuse {
         let file = match confined_openat_file(&self.work_dir, &rel, oflags, 0) {
             Ok(f) => f,
             Err(e) => {
-                if let Some(ref wr) = writable_rel {
-                    self.daemon.dec_open_write(wr);
+                if writable_rel.is_some() {
+                    self.daemon.dec_open_write_handle(fh);
                 }
                 reply.error(io_to_errno(e));
                 return;
@@ -855,7 +864,7 @@ impl Filesystem for BrainFsLinuxFuse {
         };
 
         if want_write && truncate {
-            self.daemon.mark_local_dirty();
+            self.daemon.note_local_activity();
         }
 
         let rel_str = format!("/{}", rel_plain);
@@ -869,7 +878,6 @@ impl Filesystem for BrainFsLinuxFuse {
         } else {
             FopenFlags::empty()
         };
-        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
         self.open_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -878,6 +886,7 @@ impl Filesystem for BrainFsLinuxFuse {
                 OpenFdBacking {
                     file: Mutex::new(file),
                     writable_rel,
+                    wrote: AtomicBool::new(want_write && truncate),
                     _open_permit: open_permit,
                     _ram_reservation: ram_reservation,
                 },
@@ -933,7 +942,8 @@ impl Filesystem for BrainFsLinuxFuse {
         }
 
         let rel_plain_create = child_rel_str.clone();
-        self.daemon.inc_open_write(&rel_plain_create);
+        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
+        self.daemon.inc_open_write_handle(fh, &rel_plain_create);
 
         let mut oflags = libc::O_RDWR | libc::O_CREAT;
         if excl {
@@ -946,7 +956,7 @@ impl Filesystem for BrainFsLinuxFuse {
         let file = match confined_openat_file(&self.work_dir, &child_rel, oflags, eff_mode) {
             Ok(f) => f,
             Err(e) => {
-                self.daemon.dec_open_write(&rel_plain_create);
+                self.daemon.dec_open_write_handle(fh);
                 reply.error(io_to_errno(e));
                 return;
             }
@@ -961,14 +971,13 @@ impl Filesystem for BrainFsLinuxFuse {
         let attr = match self.build_attr(req, ino, &child_rel) {
             Ok(a) => a,
             Err(e) => {
-                self.daemon.dec_open_write(&rel_plain_create);
+                self.daemon.dec_open_write_handle(fh);
                 reply.error(e);
                 return;
             }
         };
 
-        self.daemon.mark_local_dirty();
-        let fh = self.next_fh.fetch_add(1, Ordering::SeqCst);
+        self.daemon.note_local_activity();
         self.open_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -977,6 +986,7 @@ impl Filesystem for BrainFsLinuxFuse {
                 OpenFdBacking {
                     file: Mutex::new(file),
                     writable_rel: Some(rel_plain_create),
+                    wrote: AtomicBool::new(true),
                     _open_permit: open_permit,
                     _ram_reservation: None,
                 },
@@ -1078,7 +1088,8 @@ impl Filesystem for BrainFsLinuxFuse {
                 reply.error(io_to_errno(e));
                 return;
             }
-            self.daemon.mark_local_dirty();
+            entry.wrote.store(true, Ordering::SeqCst);
+            self.daemon.note_local_activity();
             reply.written(data.len() as u32);
             return;
         }
@@ -1104,7 +1115,7 @@ impl Filesystem for BrainFsLinuxFuse {
                     reply.error(io_to_errno(e));
                     return;
                 }
-                self.daemon.mark_local_dirty();
+                self.daemon.note_local_activity();
                 reply.written(data.len() as u32);
             }
             Err(e) => reply.error(io_to_errno(e)),
@@ -1169,9 +1180,14 @@ impl Filesystem for BrainFsLinuxFuse {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fh.0)
-            && let Some(rel_w) = removed.writable_rel
+            && removed.writable_rel.is_some()
         {
-            self.daemon.dec_open_write(&rel_w);
+            self.daemon.dec_open_write_handle(fh.0);
+            // The close of a handle that changed the file starts the quiet period; a handle that
+            // was opened for writing and closed with no write changes nothing.
+            if removed.wrote.load(Ordering::SeqCst) {
+                self.daemon.note_local_activity();
+            }
         }
         reply.ok();
     }
@@ -1314,6 +1330,7 @@ pub struct FuseMountError {
 pub fn mount_fuse_linux(
     daemon: Arc<WorkspaceStagingDaemon>,
     in_userns: bool,
+    auto_sync: AutoSync,
 ) -> Result<(), FuseMountError> {
     if !Path::new("/dev/fuse").exists() {
         return Err(FuseMountError {
@@ -1384,7 +1401,7 @@ pub fn mount_fuse_linux(
     });
 
     daemon
-        .spawn_background_loops(false, Some(unmount_hook))
+        .spawn_background_loops(auto_sync, Some(unmount_hook))
         .map_err(|e| FuseMountError {
             kind: FuseMountFailureKind::Other,
             message: e,

@@ -21,7 +21,7 @@ use brainfs_mount::cache::{
 };
 use brainfs_mount::mount_runtime_dir;
 use brainfs_mount::sync_watch::{
-    WorkspaceStagingDaemon, send_control_request, send_control_request_by_sock,
+    AutoSync, WorkspaceStagingDaemon, send_control_request, send_control_request_by_sock,
 };
 use brainfs_shell::{ShellLimits, VirtualShell};
 use clap::{Parser, Subcommand};
@@ -221,6 +221,16 @@ enum Commands {
         max_cache_mb: u64,
         #[arg(long, default_value_t = 64)]
         max_inflight_fetches: usize,
+        /// Save closed changed files after MS ms with no local change (default 1000 on FUSE3 and
+        /// NFSv3; a 300 ms scan on the sync fallback). 0 saves only on flush, unmount or
+        /// subcommand exit. Range: 0 to 3600000.
+        #[arg(
+            long = "auto-sync-ms",
+            value_name = "MS",
+            allow_negative_numbers = true,
+            value_parser = parse_auto_sync_ms
+        )]
+        auto_sync_ms: Option<u64>,
         /// Optional subshell command to run inside mounted workspace (`-- <cmd...>`)
         #[arg(last = true)]
         subcommand: Vec<String>,
@@ -341,10 +351,9 @@ fn main() -> ExitCode {
             && !subcommand.is_empty()
             && fuse_probe_override.is_none()
             && unsafe { libc::geteuid() } != 0
+            && brainfs_mount::fuse_linux::enter_user_and_mount_namespace().is_ok()
         {
-            if brainfs_mount::fuse_linux::enter_user_and_mount_namespace().is_ok() {
-                entered_linux_userns = true;
-            }
+            entered_linux_userns = true;
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1034,9 +1043,12 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             max_ram_mb,
             max_cache_mb,
             max_inflight_fetches,
+            auto_sync_ms,
             subcommand,
         } => {
             let (gw_url, tokens, _) = require_gateway_client(&gw_url_opt, &tok_opt, &refresh_opt)?;
+            let kernel_sync = kernel_auto_sync(auto_sync_ms);
+            let fallback_sync = fallback_auto_sync(auto_sync_ms);
             let budget_cfg = MountBudgetConfig {
                 max_open_files,
                 max_ram_bytes: max_ram_mb * 1024 * 1024,
@@ -1061,8 +1073,16 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                         "brainfs: kernel mount unavailable ({p}); falling back to sync --watch on {}",
                         abs_mp.display()
                     );
-                    return run_sync_mode(&gw_url, tokens, abs_mp, budget_cfg, true, subcommand)
-                        .await;
+                    return run_sync_mode(
+                        &gw_url,
+                        tokens,
+                        abs_mp,
+                        budget_cfg,
+                        true,
+                        fallback_sync,
+                        subcommand,
+                    )
+                    .await;
                 }
             }
 
@@ -1108,13 +1128,24 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                     true,
                 )
                 .await?;
-                match brainfs_mount::nfs_macos::mount_nfs_macos(Arc::clone(&daemon)).await {
+                match brainfs_mount::nfs_macos::mount_nfs_macos(Arc::clone(&daemon), kernel_sync)
+                    .await
+                {
                     Ok(()) => finish_mount_lifecycle(daemon, subcommand).await,
                     Err(err) if auto => {
                         eprintln!(
                             "brainfs: NFS mount unavailable ({err}); falling back to sync --watch"
                         );
-                        run_sync_mode(&gw_url, tokens, abs_mp, budget_cfg, true, subcommand).await
+                        run_sync_mode(
+                            &gw_url,
+                            tokens,
+                            abs_mp,
+                            budget_cfg,
+                            true,
+                            fallback_sync,
+                            subcommand,
+                        )
+                        .await
                     }
                     Err(err) => Err(err),
                 }
@@ -1140,6 +1171,7 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                 match brainfs_mount::fuse_linux::mount_fuse_linux(
                     Arc::clone(&daemon),
                     entered_linux_userns,
+                    kernel_sync,
                 ) {
                     Ok(()) => finish_mount_lifecycle(daemon, subcommand).await,
                     Err(fuse_err) => {
@@ -1151,8 +1183,16 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                                 fuse_err.message,
                                 abs_mp.display()
                             );
-                            run_sync_mode(&gw_url, tokens, abs_mp, budget_cfg, true, subcommand)
-                                .await
+                            run_sync_mode(
+                                &gw_url,
+                                tokens,
+                                abs_mp,
+                                budget_cfg,
+                                true,
+                                fallback_sync,
+                                subcommand,
+                            )
+                            .await
                         } else {
                             Err(fuse_err.message)
                         }
@@ -1164,8 +1204,16 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             {
                 let _ = entered_linux_userns;
                 if auto {
-                    return run_sync_mode(&gw_url, tokens, abs_mp, budget_cfg, true, subcommand)
-                        .await;
+                    return run_sync_mode(
+                        &gw_url,
+                        tokens,
+                        abs_mp,
+                        budget_cfg,
+                        true,
+                        fallback_sync,
+                        subcommand,
+                    )
+                    .await;
                 }
                 Err("kernel mount is only supported on Linux (FUSE3) and macOS (NFSv3); use --auto or brainfs sync --watch".to_string())
             }
@@ -1190,7 +1238,16 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
                 max_cache_bytes: max_cache_mb * 1024 * 1024,
                 max_inflight_fetches,
             };
-            run_sync_mode(&gw_url, tokens, abs_dir, budget_cfg, watch, Vec::new()).await
+            run_sync_mode(
+                &gw_url,
+                tokens,
+                abs_dir,
+                budget_cfg,
+                watch,
+                AutoSync::Scan(SYNC_WATCH_SCAN_INTERVAL),
+                Vec::new(),
+            )
+            .await
         }
 
         Commands::Flush {
@@ -1343,12 +1400,48 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
     }
 }
 
+/// The largest `--auto-sync-ms` value: one hour.
+const AUTO_SYNC_MS_MAX: u64 = 3_600_000;
+/// The quiet period of a kernel mount when `--auto-sync-ms` is absent.
+const KERNEL_QUIET_PERIOD_DEFAULT_MS: u64 = 1000;
+/// The scan interval of `sync --watch`, and of the mount fallback when `--auto-sync-ms` is absent.
+const SYNC_WATCH_SCAN_INTERVAL: Duration = Duration::from_millis(300);
+
+fn parse_auto_sync_ms(raw: &str) -> Result<u64, String> {
+    match raw.trim().parse::<u64>() {
+        Ok(ms) if ms <= AUTO_SYNC_MS_MAX => Ok(ms),
+        _ => Err(format!(
+            "--auto-sync-ms must be a whole number from 0 to {AUTO_SYNC_MS_MAX}"
+        )),
+    }
+}
+
+/// The background save of a FUSE3 or NFSv3 mount: a quiet period, or off for 0.
+fn kernel_auto_sync(auto_sync_ms: Option<u64>) -> AutoSync {
+    match auto_sync_ms.unwrap_or(KERNEL_QUIET_PERIOD_DEFAULT_MS) {
+        0 => AutoSync::Off,
+        ms => AutoSync::Quiet(Duration::from_millis(ms)),
+    }
+}
+
+/// The background scan of the `sync --watch` fallback (R7): a given value is the interval, or
+/// off for 0; with no value, today's 300 ms scan. The scan loop waits the interval after each
+/// scan ends, so a small value cannot start scans faster than they finish.
+fn fallback_auto_sync(auto_sync_ms: Option<u64>) -> AutoSync {
+    match auto_sync_ms {
+        None => AutoSync::Scan(SYNC_WATCH_SCAN_INTERVAL),
+        Some(0) => AutoSync::Off,
+        Some(ms) => AutoSync::Scan(Duration::from_millis(ms)),
+    }
+}
+
 async fn run_sync_mode(
     gw_url: &str,
     tokens: GatewayTokenBundle,
     abs_dir: PathBuf,
     budget_cfg: MountBudgetConfig,
     watch: bool,
+    auto_sync: AutoSync,
     subcommand: Vec<String>,
 ) -> Result<u8, String> {
     let daemon = WorkspaceStagingDaemon::initialize(
@@ -1367,7 +1460,7 @@ async fn run_sync_mode(
         return Ok(0);
     }
 
-    daemon.spawn_background_loops(true, None)?;
+    daemon.spawn_background_loops(auto_sync, None)?;
     finish_mount_lifecycle(daemon, subcommand).await
 }
 
@@ -1381,9 +1474,10 @@ async fn finish_mount_lifecycle(
             .current_dir(&daemon.user_mountpoint)
             .status()
             .map_err(|e| format!("execute '{}' failed: {e}", subcommand[0]))?;
+        daemon.stop_background_saves().await;
         let flush_res = daemon.flush_dirty("subcommand exit flush").await;
         if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
-            daemon.mark_local_dirty();
+            daemon.keep_dirty();
         }
         let _ = send_control_request(
             &daemon.user_mountpoint,
@@ -1406,9 +1500,10 @@ async fn finish_mount_lifecycle(
         .map_err(|e| format!("install SIGTERM handler failed: {e}"))?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
+            daemon.stop_background_saves().await;
             let flush_res = daemon.flush_dirty("sigint flush").await;
             if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
-                daemon.mark_local_dirty();
+                daemon.keep_dirty();
             }
             let _ = send_control_request(
                 &daemon.user_mountpoint,
@@ -1430,9 +1525,10 @@ async fn finish_mount_lifecycle(
                 std::future::pending::<()>().await;
             }
         } => {
+            daemon.stop_background_saves().await;
             let flush_res = daemon.flush_dirty("sigterm flush").await;
             if flush_res.is_err() && daemon.count_dirty_files().await > 0 {
-                daemon.mark_local_dirty();
+                daemon.keep_dirty();
             }
             let _ = send_control_request(
                 &daemon.user_mountpoint,
@@ -1456,4 +1552,18 @@ async fn finish_mount_lifecycle(
         } => {}
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bfs_17_fallback_scan_interval_is_the_given_value() {
+        assert_eq!(fallback_auto_sync(None).period_ms(), 300);
+        assert_eq!(fallback_auto_sync(Some(0)).period_ms(), 0);
+        assert_eq!(fallback_auto_sync(Some(1)).period_ms(), 1);
+        assert_eq!(fallback_auto_sync(Some(49)).period_ms(), 49);
+        assert_eq!(fallback_auto_sync(Some(2000)).period_ms(), 2000);
+    }
 }

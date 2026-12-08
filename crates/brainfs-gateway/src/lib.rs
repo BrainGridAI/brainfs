@@ -594,7 +594,7 @@ async fn handle_get_tree(
         _ => None,
     };
 
-    let mut ws_stat = match svc.get_or_ensure_workspace(&claims.workspace_id).await {
+    let ws_stat = match svc.get_or_ensure_workspace(&claims.workspace_id).await {
         Ok(s) => s,
         Err(err) => return brainfs_error_response(err),
     };
@@ -649,13 +649,12 @@ async fn handle_get_tree(
 
         // Re-check pruned watermark AFTER reading commits_since so a concurrent GC prune
         // during incremental replay upgrades cleanly to a full snapshot instead of losing deletes.
-        if let Ok(Some(ws_after)) = svc.store.get_workspace(&claims.workspace_id).await {
-            if ws_after.head_commit_id > ws_stat.head_commit_id {
-                ws_stat = ws_after.clone();
-            }
-            if since <= ws_after.pruned_through_commit_id {
-                full_snapshot = true;
-            }
+        // The reported head stays the one read before the walk: a later head can name a commit
+        // the walk did not see, and a client that moves to it never fetches that commit.
+        if let Ok(Some(ws_after)) = svc.store.get_workspace(&claims.workspace_id).await
+            && since <= ws_after.pruned_through_commit_id
+        {
+            full_snapshot = true;
         }
 
         if !full_snapshot && !candidate_paths.is_empty() {

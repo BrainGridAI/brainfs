@@ -87,9 +87,14 @@ brainfs mount --auto --daemon /tmp/kernos-ws
 
 cat /tmp/kernos-ws/reports/total.txt   # 605000
 cd /tmp/kernos-ws && git init && git add . && git commit -m "initial snapshot"
-brainfs flush /tmp/kernos-ws
+brainfs flush /tmp/kernos-ws   # optional: closed files also save about 1 s after writes stop
 brainfs unmount /tmp/kernos-ws
 ```
+
+A kernel mount saves each closed changed file to the workspace about 1 second after writes stop, so
+your host reads sandbox edits with no extra command. Run `brainfs flush` when the next step must
+see the files now: it saves at once and returns the new head commit. Pass `--auto-sync-ms <ms>` to
+change the wait, or `--auto-sync-ms 0` to save only on `brainfs flush` and `brainfs unmount`.
 
 ---
 

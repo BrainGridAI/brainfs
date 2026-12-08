@@ -26,6 +26,14 @@ them.
 - **See what you hold.** `fs.listPinnedBlobs("snapshots:kernos")` lists a scope's pins in
   pages of up to 10,000.
 
+### Improvement
+
+**Mounts save your work automatically.** `brainfs mount` on Linux and macOS now saves each
+closed file to your workspace 1 second after writes stop, so your host app reads sandbox edits
+without `brainfs flush`, and a killed sandbox keeps the files it already saved. Pass
+`--auto-sync-ms <ms>` to change the wait, or `--auto-sync-ms 0` to save only on
+`brainfs flush`.
+
 ### Fix
 
 - **Scoped search returns your full result count.** Search on a handle opened with `readRoots` now returns up to `limit` matches from the files that handle can read, and ranks count only those files. A file reached through a symlink is found under its real path, and only by handles that can read it; re-index existing symlinks so chunks move to the target path. If you implement `BrainFsStore` in Rust, `search_hybrid` now takes a `scope` argument (`brainfs_core::search::SearchScope`).
