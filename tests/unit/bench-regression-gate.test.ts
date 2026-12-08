@@ -8,6 +8,7 @@ interface Sample {
   unitCount?: number;
   p50Ms: number;
   p95Ms: number;
+  sqlRoundTrips?: number;
 }
 
 interface GateResult {
@@ -28,10 +29,17 @@ const evaluateRegressionGate = bench.evaluateRegressionGate as (
     maxRegressionPct: number;
     ceilingIds?: readonly string[];
     ceilingMs?: number;
+    perRoundTripMs?: number;
+    flatIds?: readonly string[];
   },
 ) => GateResult;
 const CORE = bench.CORE_WORKLOAD_IDS as readonly string[];
 const SEARCH = bench.SEARCH_WORKLOAD_IDS as readonly string[];
+const CORE_OPTS = {
+  maxRegressionPct: 5,
+  perRoundTripMs: bench.CORE_PER_ROUND_TRIP_MS as number,
+  flatIds: bench.CORE_FLAT_IDS as readonly string[],
+};
 
 const SEARCH_OPTS = {
   expectedIds: SEARCH,
@@ -177,5 +185,49 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
       expect(gate.passed).toBe(false);
       expect(gate.failures[0]).toContain(`invalid threshold maxRegressionPct=${String(bad)}`);
     }
+  });
+
+  it("BFS-9 AC13.9: a core read of 20 round trips may regress by 20 x 40 us over 5%", () => {
+    expect(CORE_OPTS.perRoundTripMs).toBe(0.04);
+    expect(CORE_OPTS.flatIds).toEqual(["W1"]);
+    const base = samples(CORE, () => 5).map((s) => ({ ...s, sqlRoundTrips: 20 }));
+    // +0.8 ms on a 5 ms read is +16%, inside 20 round trips x 0.04 ms = 0.8 ms.
+    const ok = base.map((s) => (s.id === "W2" ? { ...s, p50Ms: 5.8 } : s));
+    const pass = evaluateRegressionGate(base, ok, CORE_OPTS);
+    expect(pass.failures).toEqual([]);
+    expect(pass.passed).toBe(true);
+
+    const over = base.map((s) => (s.id === "W2" ? { ...s, p50Ms: 5.85 } : s));
+    const fail = evaluateRegressionGate(base, over, CORE_OPTS);
+    expect(fail.passed).toBe(false);
+    expect(fail.failures).toHaveLength(1);
+    expect(fail.failures[0]).toContain("W2 regressed +17.0% > +5.0%");
+    expect(fail.failures[0]).toContain("0.850 ms > 0.800 ms (20 round trips x 0.04 ms)");
+  });
+
+  it("BFS-9 AC13.10: W1 keeps the flat 5% budget whatever its round trips", () => {
+    const base = samples(CORE, () => 5).map((s) => ({ ...s, sqlRoundTrips: 20 }));
+    const cand = base.map((s) => (s.id === "W1" ? { ...s, p50Ms: 5.3 } : s));
+    const gate = evaluateRegressionGate(base, cand, CORE_OPTS);
+    expect(gate.passed).toBe(false);
+    expect(gate.failures).toEqual(["W1 regressed +6.0% > +5.0% (5.30 ms vs 5.00 ms)"]);
+  });
+
+  it("BFS-9 AC13.11: a long workload keeps the 5% budget when it exceeds the round-trip one", () => {
+    const base = samples(CORE, () => 100).map((s) => ({ ...s, sqlRoundTrips: 10 }));
+    // 10 round trips allow 0.4 ms; 5% of 100 ms allows 5 ms, so +4.9 ms passes, +5.1 ms fails.
+    const pass = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W7" ? { ...s, p50Ms: 104.9 } : s)),
+      CORE_OPTS,
+    );
+    expect(pass.passed).toBe(true);
+    const fail = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W7" ? { ...s, p50Ms: 105.1 } : s)),
+      CORE_OPTS,
+    );
+    expect(fail.passed).toBe(false);
+    expect(fail.failures[0]).toContain("W7 regressed +5.1% > +5.0%");
   });
 });
