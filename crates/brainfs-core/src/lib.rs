@@ -902,6 +902,12 @@ mod tests {
         async fn get_file(&self, workspace_id: &str, rel_path: &str) -> Result<Option<FileEntry>, BrainFsError>;
         async fn list_files(&self, workspace_id: &str, rel_prefix: Option<&str>) -> Result<Vec<FileEntry>, BrainFsError>;
         async fn commit_turn(&self, input: crate::store::CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError>;
+        async fn pin_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<crate::pins::PinResult, BrainFsError>;
+        async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError>;
+        async fn list_pinned_blobs(&self, scope_id: &str, after: Option<&str>, limit: Option<u32>) -> Result<Vec<crate::pins::PinnedBlob>, BrainFsError>;
+        async fn stage_pinned_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn read_pinned_blob(&self, scope_id: &str, sha256: &str, object_store: Option<&dyn ObjectStoreBackend>) -> Result<Vec<u8>, BrainFsError>;
         async fn gc_blobs(&self, workspace_id: &str, retain_commits: usize, object_store: Option<&dyn ObjectStoreBackend>) -> Result<GcResult, BrainFsError>;
         async fn acquire_claims(&self, workspace_id: &str, session_id: &str, patterns: &[String], ttl_secs: u64) -> Result<Vec<PathClaim>, BrainFsError>;
         async fn release_claim(&self, workspace_id: &str, claim_id: Uuid, session_id: Option<&str>) -> Result<bool, BrainFsError>;
