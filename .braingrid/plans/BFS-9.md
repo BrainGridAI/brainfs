@@ -328,6 +328,7 @@ Scenario Outline: Benchmark aggregation and regression gate validate workload ID
 
 - **D15** (made): Make Postgres row-level security opt-in during migration (`withRls: true` / `--with-rls`, default `false`) rather than mandatory, superseding `D14`. Decided: the user (`"yes lets regroud to be optional"`).
 - **D16** (made): Use a two-migration split (`20261207145518_workspace_rpcs.sql` always applied with `SECURITY INVOKER` functions and deferred search RPC installation; `20261207145519_workspace_rls.sql` applied on `withRls: true` / `--with-rls` with monotonic persistence, `SECURITY DEFINER` promotion + function/table ACL lockdown, fail-closed `relrowsecurity` consistency check, and CLI `rlsEnabled` reporting). Decided: Codex-advised (`gpt-6-astra`).
+- **D18** (made): Spec approved as `6ddfdea80b39`, prototype attachment `9cfc868d-b61b-403b-8f8c-12e9322cd298`. Decided: the user (`"/kit-accept-plan work with max autonomy. dont stop until you are done. Use your best judgement for questions, you alweays have codex if you need a second opinion"`).
 
 ## Technical design
 
@@ -476,9 +477,44 @@ create:
 ## Record
 
 - Agent: Grok Build. Session ID: 1337cb52-cd27-4736-9201-83506823e24e.
+- Build agent: Grok Build.
+- Build session: 1337cb52-cd27-4736-9201-83506823e24e.
 - Baseline: origin/dev @ c581308907ae17ce86903bb388d3a855ccf4ee73 fetched 2026-12-08T00:56Z.
 - Proof: a test proves a scenario by its name (`BFS-9 AC1: ...`), and an example of an outline by its number (`AC1.1`).
 - Plan review: P1 → R1 · P2 → R1 · P3 → AC4 · P4 → R1 · P5 → R2 · P6 → R2 · P7 → R3 · P8 → R4 · P9 → AC13 · P10 → R5 · P11 → R1 · P12 → R5 · P13 → AC7 · P14 → R1 · P15 → AC4 · P16 → R2 · P17 → AC5 · P18 → R4 · P19 → R3 · P20 → R3 · P21 → R5 · P22 → AC13 · P23 → R1 · P24 → R1 · B1 → R1 · B2 → Planner's call · B3 → R3 · B4 → Planner's call · B5 → Planner's call · B6 → Planner's call · B7 → Planner's call
 - Inputs checked: default non-RLS migration on `NOCREATEROLE` without roles, OFF-mode `SECURITY INVOKER` non-escalation, deferred search in OFF mode, in-place OFF-to-ON upgrade, monotonic `withRls: false` on already-enabled DB, fail-closed `relrowsecurity` tamper check, and unsupported custom `BrainFsStore` `withRls: true` (AC14.1 to AC14.6) · raw `SELECT *` on all 8 tables with `app.workspace_id` set (AC1.1 to AC1.8) · `app.workspace_id` unset, empty `''`, post-`COMMIT`, post-`ROLLBACK`, and unused workspace id (AC2.1 to AC2.5) · uncontextualized, cross-workspace, empty `''`, new-workspace `INSERT`, `UPDATE`, `DELETE`, and cross-workspace `commit_id` FK (AC3.1 to AC3.8) · `NOSUPERUSER CREATEROLE` repeated/deferred search/adapter `--with-rls` migrations, `NOCREATEROLE` with/without roles, CLI subcommands, and ungranted runtime login (AC4.1 to AC4.7) · all 32 K4 tenant methods across superuser URL, `NOSUPERUSER` tenant-only URL, explicit caller tx `dbAdapter`, and Mount Gateway (AC5.1 to AC5.3, AC12) · 84 interleaved ops, conflict rollback, caller tx pre-state, and idle `current_user`/`app.workspace_id` checks on `max = 1` pool (AC6) · `fs_blobs` dedup, unreferenced read denial, and blocked direct `SELECT`/`INSERT`/`UPDATE`/`DELETE`/helper calls as `brainfs_app` (AC7.1 to AC7.8) · immediate `pending_until` clear + shared digest survival across delete + `gcBlobs(0)`, `objectStore.delete` retry, and `objectStore` omitted (AC8.1 to AC8.6) · `brainfs_admin` vs tenant-only `brainfs_app` privileges (AC9.1 to AC9.5) · wire round-trip caps (AC10), `EXPLAIN` B-tree/GIN/HNSW plans in both modes (AC11.1, AC11.2), and `--with-rls` + `--assert-max-regression-pct` unit + 3-round A/B gates (AC13, Proof needs).
 - Children: BFS-29, BFS-30.
-- Approval: pending.
+- Approval: D18.
+
+## Tree
+
+| Child | Title | Blocked by | Proves | Tags |
+| :--- | :--- | :--- | :--- | :--- |
+| BFS-29 | Queries, turns, mounts, and garbage collection stay within their workspace or admin role | none | AC1, AC2, AC3, AC4, AC5, AC6, AC7, AC8, AC9, AC10, AC11, AC12, AC14 | `[auth, db]` |
+| BFS-30 | Latency checks enforce regression budgets and operators find the isolation setup documented | BFS-29 | AC13 | `[db]` |
+
+### Coverage matrix
+
+| Scenario | Child |
+| :--- | :--- |
+| AC1 | BFS-29 |
+| AC2 | BFS-29 |
+| AC3 | BFS-29 |
+| AC4 | BFS-29 |
+| AC5 | BFS-29 |
+| AC6 | BFS-29 |
+| AC7 | BFS-29 |
+| AC8 | BFS-29 |
+| AC9 | BFS-29 |
+| AC10 | BFS-29 |
+| AC11 | BFS-29 |
+| AC12 | BFS-29 |
+| AC13 | BFS-30 |
+| AC14 | BFS-29 |
+
+- **Surfaces:** J1 `@sdk` -> BFS-29 · J1 `@gateway` -> BFS-29 · J1 `@cli` -> BFS-29 · J2 `@sdk` -> BFS-29.
+- **Docs and changelog:** `README.md`, `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md`, `docs/changelog.md` -> BFS-30.
+- **UI library / components:** no UI surface.
+- **Events:** none.
+- **Proof needs:** local Postgres 17 + `pgvector` integration checks (default OFF mode, `NOSUPERUSER CREATEROLE`, isolated `NOCREATEROLE`, `NOINHERIT` zero-direct-grant `brainfs_app`, `brainfs_admin` GC, `max = 1` pooler, wire RTTs, `EXPLAIN` + `auto_explain`) and `#5: BFS-15` (`fs_blob_pins`) rebase contingency -> BFS-29 · 3-round alternating A/B `scripts/bench-postgres.mjs --with-rls` gates (`--assert-max-regression-pct 5` on `W1`..`W9` and `--search-bench --assert-max-regression-pct 10` on `S1`..`S3`) against `origin/dev` -> BFS-30.
+- **Files:** `crates/brainfs-core/src/store.rs`, `packages/brainfs/src/index.ts`, `packages/brainfs/src/lib.rs`, `crates/brainfs-cli/src/main.rs`, `tests/integration/vfs-and-gateway.test.ts`, `migrations/20261207145518_workspace_rpcs.sql`, `migrations/20261207145519_workspace_rls.sql`, `tests/integration/postgres-rls.test.ts` -> BFS-29 · `scripts/bench-postgres.mjs`, `README.md`, `docs/architecture.md`, `docs/sdk.md`, `docs/cli.md`, `docs/changelog.md`, `tests/unit/bench-regression-gate.test.ts` -> BFS-30.
