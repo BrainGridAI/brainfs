@@ -115,7 +115,7 @@ describe("BFS-15 blob pins migration on the Postgres stores", () => {
     await pool?.end();
     if (managedContainerId) {
       try {
-        execFileSync("docker", ["rm", "-f", managedContainerId], {
+        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
           stdio: "ignore",
           env: DOCKER_ENV,
         });
