@@ -414,6 +414,9 @@ pub struct WorkspaceStagingDaemon {
     projection_hashes: Mutex<BTreeMap<String, String>>,
     /// Serializes the reads and writes of the `conflict_backups` runtime file.
     conflict_backups_io: Mutex<()>,
+    /// The last full tree that a reconcile fetched. Reconcile tasks fetch one at a time and reuse
+    /// a tree that is at or past the head, so many deferred paths cost one full fetch.
+    reconcile_tree: tokio::sync::Mutex<Option<Arc<crate::cache::RemoteTreeSnapshot>>>,
     authorized_peer_uid: Option<u32>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
     remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
@@ -501,6 +504,7 @@ impl WorkspaceStagingDaemon {
             auto_sync_mode: Mutex::new(AutoSync::Off),
             projection_hashes: Mutex::new(BTreeMap::new()),
             conflict_backups_io: Mutex::new(()),
+            reconcile_tree: tokio::sync::Mutex::new(None),
             authorized_peer_uid,
             projected_tools: Mutex::new(BTreeMap::new()),
             remote_update_hook: Mutex::new(None),
@@ -648,6 +652,38 @@ impl WorkspaceStagingDaemon {
         list.push('\n');
         let _ = write_private_runtime_file(&path, list.as_bytes());
         self.keep_dirty();
+    }
+
+    /// After a local rename of `from` to `to`, moves each recorded conflict backup at `from` or
+    /// under it to its new path. Without it, a renamed backup reads as removed, and a remount
+    /// deletes the staging files that hold it. The caller holds `conflict_backups_io` across the
+    /// rename, so no check reads the list between the rename and this update.
+    fn rename_conflict_backups_locked(&self, from: &str, to: &str) {
+        let path = self.runtime_dir.join(CONFLICT_BACKUPS_FILE);
+        let Ok(list) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let moved = Self::renamed_backup_list(&list, from, to);
+        if moved != list {
+            let _ = write_private_runtime_file(&path, moved.as_bytes());
+        }
+    }
+
+    /// The backup list with each path at `from` or under it moved to `to`.
+    fn renamed_backup_list(list: &str, from: &str, to: &str) -> String {
+        let from_prefix = format!("{from}/");
+        let mut out = String::with_capacity(list.len());
+        for rel in list.lines().filter(|l| !l.is_empty()) {
+            if rel == from {
+                out.push_str(to);
+            } else if let Some(rest) = rel.strip_prefix(&from_prefix) {
+                out.push_str(&format!("{to}/{rest}"));
+            } else {
+                out.push_str(rel);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     /// True while a recorded conflict backup is on the mount. It forgets the backups that the
@@ -1226,6 +1262,10 @@ impl WorkspaceStagingDaemon {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // The writer counts move in the same critical section as the rename: a save asks
             // `has_open_write` under this lock, so it never sees a new path without its writers.
+            let backups_io = self
+                .conflict_backups_io
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut io = self.path_io.state.lock().unwrap_or_else(|e| e.into_inner());
             if Self::path_guards_at_or_under(&io, from_clean) > own_guards {
                 continue;
@@ -1245,6 +1285,10 @@ impl WorkspaceStagingDaemon {
                 Self::move_open_writers_locked(&mut io, from_clean, to_clean);
             }
             drop(io);
+            if from_clean != to_clean {
+                self.rename_conflict_backups_locked(from_clean, to_clean);
+            }
+            drop(backups_io);
             if from_clean != to_clean {
                 let to_prefix = format!("{to_clean}/");
                 guard.retain(|k, _| k != to_clean && !k.starts_with(&to_prefix));
@@ -2214,6 +2258,20 @@ impl WorkspaceStagingDaemon {
         Ok(())
     }
 
+    /// A full tree at or past the head. Tasks take turns: the first one fetches, and the others
+    /// reuse its tree while the head has not moved past it.
+    async fn reconcile_snapshot(&self) -> Result<Arc<crate::cache::RemoteTreeSnapshot>, String> {
+        let mut cached = self.reconcile_tree.lock().await;
+        if let Some(snap) = cached.as_ref()
+            && self.head_commit_id() <= snap.head_commit_id
+        {
+            return Ok(snap.clone());
+        }
+        let snap = Arc::new(self.client.fetch_tree(None).await?);
+        *cached = Some(snap.clone());
+        Ok(snap)
+    }
+
     async fn reconcile_deferred_remote_path(&self, rel_path: &str) -> Result<(), String> {
         let rel = rel_path.trim_matches('/').to_string();
         if rel.is_empty() || self.core.is_ignored(&rel) || validate_rel_segments(&rel).is_err() {
@@ -2227,7 +2285,7 @@ impl WorkspaceStagingDaemon {
         // snapshot at or past the head, as catch_up_remote_tree does.
         let mut attempt = 0usize;
         let (snap, mut base) = loop {
-            let snap = self.client.fetch_tree(None).await?;
+            let snap = self.reconcile_snapshot().await?;
             let base = self.baseline.lock().await;
             if self.head_commit_id() <= snap.head_commit_id {
                 break (snap, base);
@@ -2542,9 +2600,13 @@ impl WorkspaceStagingDaemon {
         let held =
             |rel: &str| held_paths.contains(rel) || (hold_all_tracked && base.contains_key(rel));
         let mut skipped_raced_file = false;
+        // A held path waits for the close of an open file: each open file's last close starts
+        // a new save, also when that file wrote nothing.
+        let mut held_hit = false;
         for (rel, b) in base.iter() {
             if held(rel) {
                 skipped_raced_file = true;
+                held_hit = true;
                 continue;
             }
             if !ignore.is_ignored(rel)
@@ -2566,6 +2628,7 @@ impl WorkspaceStagingDaemon {
         for rel in &disk_files {
             if held(rel) {
                 skipped_raced_file = true;
+                held_hit = true;
                 self.keep_dirty();
                 continue;
             }
@@ -2816,6 +2879,11 @@ impl WorkspaceStagingDaemon {
                     },
                     false,
                 ));
+            }
+        }
+        if held_hit {
+            for p in &open_paths {
+                self.defer_save_until_close(p);
             }
         }
 
@@ -5342,6 +5410,26 @@ mod tests {
         assert_eq!(
             held(&[("a", "b"), ("b", "a")], &["a"], &["a"], &["a"]),
             vec!["a"]
+        );
+    }
+
+    #[test]
+    fn bfs_17_a_rename_moves_the_conflict_backups_under_it() {
+        let list = "other/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nz.brainfs-conflict\n";
+        // mv other docs: only the backup under other moves.
+        assert_eq!(
+            WorkspaceStagingDaemon::renamed_backup_list(list, "other", "docs"),
+            "docs/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nz.brainfs-conflict\n"
+        );
+        // A rename of the backup itself moves its record.
+        assert_eq!(
+            WorkspaceStagingDaemon::renamed_backup_list(list, "z.brainfs-conflict", "keep/z"),
+            "other/x.txt.brainfs-conflict\nother2/y.brainfs-conflict\nkeep/z\n"
+        );
+        // A rename of an unrelated path changes nothing.
+        assert_eq!(
+            WorkspaceStagingDaemon::renamed_backup_list(list, "oth", "x"),
+            list
         );
     }
 

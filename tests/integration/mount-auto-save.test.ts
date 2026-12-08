@@ -672,6 +672,23 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
         expect(await m.workspaceText("tune/a.txt")).toBe(saved ? "tuned\n" : null);
       });
     });
+
+    // D12: each fallback scan walks the whole directory, so a value under 50 scans every 50 ms.
+    it("BFS-17 AC8.6: the sync --watch fallback scans at least every 50 ms", async () => {
+      await withMount(
+        h,
+        "ac8-6",
+        { mountFlags: ["--auto", "--fuse-probe-override", "enoent", "--auto-sync-ms", "10"] },
+        async (m) => {
+          const st = JSON.parse((await m.cli("status", m.dir, "--json")).stdout) as {
+            autoSyncMs: number;
+          };
+          expect(st.autoSyncMs).toBe(50);
+          await m.write("tune/a.txt", "tuned\n");
+          await waitUntil(async () => (await m.workspaceText("tune/a.txt")) === "tuned\n", 5000);
+        },
+      );
+    });
   });
 
   describe("BFS-17 AC9: A value out of range is refused", () => {
@@ -817,6 +834,40 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
     );
 
     it.runIf(h.linux)(
+      "BFS-17 AC17.6: a closed edit, then a handle that writes nothing moves away and back",
+      async () => {
+        await withMount(
+          h,
+          "ac17-6",
+          { seed: { "notes/a.txt": "base\n" }, mountFlags: ["--auto-sync-ms", "3000"] },
+          async (m) => {
+            await m.write("notes/a.txt", "local\n");
+            const writer = await holdOpen(m, "notes/a.txt", "");
+            const mv = await m.h.sh(
+              'mv "$1/notes/a.txt" "$1/notes/b.txt" && mv "$1/notes/b.txt" "$1/notes/a.txt"',
+              m.env,
+              [m.dir],
+            );
+            expect(mv.code, mv.stderr).toBe(0);
+            // The save after the quiet period holds notes/a.txt for the open handle.
+            await sleep(4500);
+            expect(await m.workspaceText("notes/a.txt"), await m.daemonLog()).toBe("base\n");
+            // The close writes nothing, and still starts the save of the closed edit.
+            await writer.release();
+            await waitUntil(
+              async () => (await m.workspaceText("notes/a.txt")) === "local\n",
+              8000,
+            ).catch(async () => {
+              throw new Error(
+                `workspace=${JSON.stringify(await m.workspaceText("notes/a.txt"))} status=${JSON.stringify((await m.cli("status", m.dir, "--json")).stdout)}\n${await m.daemonLog()}`,
+              );
+            });
+          },
+        );
+      },
+    );
+
+    it.runIf(h.linux)(
       "BFS-17 AC17.4: rename notes to docs, then open docs/a.txt before the save",
       async () => {
         await withMount(
@@ -897,6 +948,32 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       ]);
       expect(kept.stdout, await m.daemonLog()).toBe("local");
       expect(await m.workspaceText("other/x.txt.brainfs-conflict")).toBeNull();
+    });
+  });
+
+  it("BFS-17 AC7.8: the backup of a conflict survives a rename of its directory and a remount", async () => {
+    await withMount(h, "ac7-8", { seed: { "other/x.txt": "base" } }, async (m) => {
+      await m.write("other/x.txt", "local");
+      const remote = m.hostFs.beginTurn({ sessionId: "remote-agent", turnId: "ac7-8" });
+      await remote.writeFile("other/x.txt", "remote");
+      await remote.commit("remote agent writes other/x.txt");
+      await waitUntil(async () => (await m.read("other/x.txt.brainfs-conflict")) === "local", 5000);
+
+      const mv = await m.h.sh('mv "$1/other" "$1/docs"', m.env, [m.dir]);
+      expect(mv.code, mv.stderr).toBe(0);
+      // The save of the rename ends with no changed file left but the backup.
+      await waitUntil(async () => (await m.workspaceText("docs/x.txt")) === "remote", 8000);
+      await sleep(1500);
+
+      const un = await m.cli("unmount", m.dir);
+      expect(un.code, un.stderr).toBe(0);
+      await m.mount();
+      const rt = await m.runtimeDir();
+      const kept = await m.h.sh('cat "$1"/preserved-dirty-*/docs/x.txt.brainfs-conflict', m.env, [
+        rt,
+      ]);
+      expect(kept.stdout, await m.daemonLog()).toBe("local");
+      expect(await m.workspaceText("docs/x.txt.brainfs-conflict")).toBeNull();
     });
   });
 
