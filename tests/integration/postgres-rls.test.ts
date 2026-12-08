@@ -1661,6 +1661,39 @@ describe("BFS-9 Postgres row-level security", () => {
       expect(await outsider.inspectBlob(S_OBJ)).toBeNull();
     });
 
+    it("BFS-9 AC7.6: a definer call in kernos context cannot clear the staging lease of a rival-only blob", async () => {
+      await ensureMainFixture();
+      const su = superUrl(main, MAIN_DB);
+      const rivalSha = sha256Hex(RIVAL_SECRET);
+      const lease = async () =>
+        (
+          await sql(
+            su,
+            `SELECT pending_until IS NOT NULL AS leased FROM fs_blobs WHERE sha256 = '${rivalSha}'`,
+          )
+        )[0]?.leased;
+      await sql(
+        su,
+        `UPDATE fs_blobs SET pending_until = now() + interval '1 hour' WHERE sha256 = '${rivalSha}'`,
+      );
+      expect(await lease()).toBe(true);
+      const recomputeAs = (ws: string) =>
+        withClient(tenantUrl, async (c) => {
+          await c.query("BEGIN");
+          await c.query("SET LOCAL ROLE brainfs_app");
+          await c.query("SELECT set_config('app.workspace_id', $1, true)", [ws]);
+          await c.query(
+            "SELECT _brainfs_definer_recompute_blob_ref_counts($1::text[], $1::text[])",
+            [[rivalSha]],
+          );
+          await c.query("COMMIT");
+        });
+      await recomputeAs("kernos");
+      expect(await lease()).toBe(true);
+      await recomputeAs("rival");
+      expect(await lease()).toBe(false);
+    });
+
     const directDml: Array<[string, string]> = [
       ["SELECT content FROM fs_blobs", "AC7.2"],
       ["INSERT INTO fs_blobs (sha256, byte_size) VALUES ('x', 0)", "AC7.3"],

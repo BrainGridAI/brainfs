@@ -542,7 +542,23 @@ BEGIN
         )
         + (SELECT count(*) FROM fs_blob_pins p WHERE p.sha256 = s)
       ) AS new_refs,
-      (s = ANY(COALESCE(p_clear_pending_shas, ARRAY[]::text[]))) AS clear_pending
+      -- Only a digest the active workspace authorized or references may lose its staging
+      -- lease: another workspace's in-flight blob keeps its lease against GC.
+      (
+        s = ANY(COALESCE(p_clear_pending_shas, ARRAY[]::text[]))
+        AND (
+          EXISTS (
+            SELECT 1 FROM fs_workspace_blobs wb
+            WHERE wb.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
+              AND wb.sha256 = s
+          )
+          OR EXISTS (
+            SELECT 1 FROM fs_files f
+            WHERE f.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
+              AND f.sha256 = s
+          )
+        )
+      ) AS clear_pending
     FROM unnest(v_shas) AS s
   )
   UPDATE fs_blobs b
