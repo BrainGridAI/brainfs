@@ -157,6 +157,12 @@ BEGIN
         "  SELECT pg_catalog.pg_get_userbyid(c.relowner) = 'brainfs_admin' INTO v_admin_owned
   FROM pg_catalog.pg_class c WHERE c.oid = to_regclass('fs_schema_migrations');
   IF COALESCE(v_admin_owned, false) THEN
+    IF NOT pg_catalog.pg_has_role(v_caller, 'brainfs_admin', 'SET') THEN
+      RAISE EXCEPTION USING
+        ERRCODE = '42501',
+        MESSAGE = pg_catalog.format('brainfs: row-level security is on, so migrate runs as brainfs_admin, and role %s cannot assume it. ', v_caller)
+          || pg_catalog.format('Ask a database administrator to run: GRANT brainfs_admin TO %I WITH INHERIT FALSE, SET TRUE;', v_caller);
+    END IF;
     PERFORM pg_catalog.set_config('role', 'brainfs_admin', true);
   END IF;
 ",

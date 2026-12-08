@@ -1250,6 +1250,17 @@ describe("BFS-9 Postgres row-level security", () => {
       });
     });
 
+    it("BFS-9 AC4.7: a second login without brainfs_admin that runs migrate on an RLS database fails naming the GRANT", async () => {
+      await sql(su("postgres"), `CREATE ROLE rotated LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      const res = spawnSync(CLI_BIN, ["--database-url", roleUrl(hard, "rotated", DB), "migrate"], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain("role rotated cannot assume it");
+      expect(res.stderr).toContain("GRANT brainfs_admin TO rotated WITH INHERIT FALSE, SET TRUE;");
+    });
+
     it("BFS-9 AC14.4: an upgrade migrate that meets a live transaction fails in seconds, changes nothing, and succeeds on retry", async () => {
       await sql(su("postgres"), "CREATE DATABASE hard_upgrade");
       const url = su("hard_upgrade");
