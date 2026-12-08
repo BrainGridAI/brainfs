@@ -17,6 +17,11 @@ use crate::claims::{
     PathClaim, normalize_claim_pattern, pattern_matches_abs_path, patterns_overlap,
 };
 use crate::history::{CommitChange, CommitEvent, CommitSummary, FileRevision};
+use crate::pins::{
+    PinResult, PinnedBlob, UNPIN_SCOPE_BATCH, blob_not_found, envelope_before, envelope_count,
+    parse_pin_result, parse_pinned_list, validate_batch, validate_digest, validate_list_args,
+    validate_scope, verify_pinned_bytes,
+};
 use crate::search::{
     ChunkInput, SearchHit, SearchScope, cosine_similarity, format_pgvector_literal,
     normalize_embedding_1536, rrf_fuse,
@@ -24,12 +29,55 @@ use crate::search::{
 use crate::vfs::{MODE_FILE_DEFAULT, sha256_hex};
 use crate::{BrainFsError, K1_INLINE_BLOB_THRESHOLD};
 
-pub const CORE_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206060000_brainfs_core.sql");
-pub const SEARCH_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206060001_brainfs_search.sql");
-pub const PERF_MIGRATION_SQL: &str =
-    include_str!("../../../migrations/20261206221023_perf_bulk_ops.sql");
+/// One schema migration of `migrations/`, in apply order.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    /// The file name without `.sql`, recorded in `fs_schema_migrations`.
+    pub version: &'static str,
+    pub sql: &'static str,
+    /// Applied only when the host asks for search (`withSearch`).
+    pub search_only: bool,
+    /// A SQL expression that is true when a database migrated before `fs_schema_migrations`
+    /// existed already holds this migration's objects.
+    pub present_probe: &'static str,
+}
+
+/// Names a migration once: the version is the file name, so the two cannot disagree.
+macro_rules! migration {
+    ($version:literal, search_only: $search:expr, present_probe: $probe:literal) => {
+        Migration {
+            version: $version,
+            sql: include_str!(concat!("../../../migrations/", $version, ".sql")),
+            search_only: $search,
+            present_probe: $probe,
+        }
+    };
+}
+
+/// Every migration in apply order: the one list both migrate paths read.
+pub const MIGRATIONS: &[Migration] = &[
+    migration!("20261206060000_brainfs_core", search_only: false,
+        present_probe: "to_regclass('fs_blobs') IS NOT NULL"),
+    migration!("20261206060001_brainfs_search", search_only: true,
+        present_probe: "to_regclass('fs_chunks') IS NOT NULL"),
+    migration!("20261206221023_perf_bulk_ops", search_only: false,
+        present_probe: "to_regprocedure('app_ancestor_prefixes(text[])') IS NOT NULL"),
+    migration!("20261207101551_blob_pins", search_only: false,
+        present_probe: "to_regclass('fs_blob_pins') IS NOT NULL"),
+];
+
+/// The migrations a host applies, in order.
+pub fn migration_steps(with_search: bool) -> impl Iterator<Item = &'static Migration> {
+    MIGRATIONS
+        .iter()
+        .filter(move |m| with_search || !m.search_only)
+}
+
+pub const CORE_MIGRATION_SQL: &str = MIGRATIONS[0].sql;
+pub const SEARCH_MIGRATION_SQL: &str = MIGRATIONS[1].sql;
+pub const PERF_MIGRATION_SQL: &str = MIGRATIONS[2].sql;
+pub const PINS_MIGRATION_SQL: &str = MIGRATIONS[3].sql;
+pub const PINS_MIGRATION_VERSION: &str = MIGRATIONS[3].version;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -326,6 +374,45 @@ pub trait BrainFsStore: Send + Sync {
     ) -> Result<Vec<FileEntry>, BrainFsError>;
 
     async fn commit_turn(&self, input: CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError>;
+
+    /// Pins `sha256s` under `scope_id`, all or nothing. Each digest must name a blob with no GC
+    /// claim that `workspace_id` may read, or that the scope already pins.
+    async fn pin_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<PinResult, BrainFsError>;
+
+    /// Removes the pins of `scope_id` on `sha256s` and returns how many it removed.
+    async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+
+    /// Removes every pin of `scope_id` and returns how many it removed.
+    async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError>;
+
+    /// One page of the pins of `scope_id`, sorted by `sha256`, after `after`.
+    async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<PinnedBlob>, BrainFsError>;
+
+    /// Gives `workspace_id` a staging authorization for each digest `scope_id` pins.
+    async fn stage_pinned_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError>;
+
+    /// Returns the whole blob `sha256` when `scope_id` pins it and no GC run has claimed it.
+    async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<Vec<u8>, BrainFsError>;
 
     async fn gc_blobs(
         &self,
@@ -693,6 +780,74 @@ impl PostgresStore {
     pub fn pool(&self) -> &Pool {
         &self.pool
     }
+
+    /// Runs one pin SQL function, which returns its `{"ok": ...}` envelope.
+    async fn pin_rpc(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Value, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare pin call failed", e))?;
+        let row = client
+            .query_one(&stmt, params)
+            .await
+            .map_err(|e| pg_err("pin call failed", e))?;
+        Ok(row.get(0))
+    }
+}
+
+/// Returns the bytes of a pinned blob row: its inline content, or its object fetched outside
+/// any transaction. A missing object is `blob_not_found`; a wrong size or digest is a
+/// `storage_error`.
+pub async fn read_pinned_bytes(
+    sha256: &str,
+    byte_size: u64,
+    content: Option<Vec<u8>>,
+    storage_key: Option<String>,
+    object_store: Option<&dyn ObjectStoreBackend>,
+) -> Result<Vec<u8>, BrainFsError> {
+    let bytes = if let Some(inline) = content {
+        inline
+    } else {
+        let Some(key) = storage_key else {
+            return Err(blob_not_found(vec![sha256.to_string()]));
+        };
+        let Some(store) = object_store else {
+            return Err(BrainFsError::Storage(
+                "objectStore required for external blob".to_string(),
+            ));
+        };
+        match store.get(&key, None).await? {
+            Some(bytes) => bytes,
+            None => return Err(blob_not_found(vec![sha256.to_string()])),
+        }
+    };
+    // Hashing up to 50 MiB takes 100 ms or more: under a Tokio runtime, an object-store blob is
+    // hashed on the blocking pool, not on an async worker thread that other calls share. An
+    // inline blob (at most 256 KiB) and a host with no Tokio runtime hash in place.
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if bytes.len() > crate::K1_INLINE_BLOB_THRESHOLD => {
+            let digest = sha256.to_string();
+            runtime
+                .spawn_blocking(move || {
+                    verify_pinned_bytes(&digest, byte_size, &bytes)?;
+                    Ok(bytes)
+                })
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("pinned blob check failed: {e}")))?
+        }
+        _ => {
+            verify_pinned_bytes(sha256, byte_size, &bytes)?;
+            Ok(bytes)
+        }
+    }
 }
 
 fn pg_err(context: &str, err: tokio_postgres::Error) -> BrainFsError {
@@ -743,14 +898,7 @@ impl BrainFsStore for PostgresStore {
         let applied: std::collections::HashSet<String> =
             applied_rows.into_iter().map(|r| r.get(0)).collect();
 
-        let mut steps: Vec<(&str, &str)> =
-            vec![("20261206060000_brainfs_core", CORE_MIGRATION_SQL)];
-        if with_search {
-            steps.push(("20261206060001_brainfs_search", SEARCH_MIGRATION_SQL));
-        }
-        steps.push(("20261206221023_perf_bulk_ops", PERF_MIGRATION_SQL));
-
-        for (version, sql) in steps {
+        for &Migration { version, sql, .. } in migration_steps(with_search) {
             if !applied.contains(version) {
                 tx.batch_execute(sql)
                     .await
@@ -2091,6 +2239,141 @@ impl BrainFsStore for PostgresStore {
         parse_commit_rpc_result(res)
     }
 
+    async fn pin_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<PinResult, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(PinResult::default());
+        }
+        let res = self
+            .pin_rpc(
+                "SELECT app_pin_blobs($1, $2, $3)",
+                &[&workspace_id, &scope_id, &sorted],
+            )
+            .await?;
+        parse_pin_result(&res)
+    }
+
+    async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let res = self
+            .pin_rpc("SELECT app_unpin_blobs($1, $2)", &[&scope_id, &sorted])
+            .await?;
+        envelope_count(&res, "unpinned")
+    }
+
+    async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        // The first call fixes the cutoff; later calls pass it back, so the loop removes only
+        // the pins the scope held when it started and ends (R5).
+        let mut total = 0u64;
+        let mut before: Option<String> = None;
+        loop {
+            let res = self
+                .pin_rpc(
+                    "SELECT app_unpin_scope($1, $2, $3)",
+                    &[&scope_id, &UNPIN_SCOPE_BATCH, &before],
+                )
+                .await?;
+            let removed = envelope_count(&res, "unpinned")?;
+            total += removed;
+            // A call removes every pin of its page under the scope lock, so a short page means
+            // no pin at or before the cutoff is left.
+            if removed < UNPIN_SCOPE_BATCH as u64 {
+                return Ok(total);
+            }
+            before = Some(envelope_before(&res)?);
+        }
+    }
+
+    async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<PinnedBlob>, BrainFsError> {
+        validate_scope(scope_id)?;
+        let limit = i32::try_from(validate_list_args(after, limit)?)
+            .map_err(|_| BrainFsError::InvalidArgument("limit is out of range".to_string()))?;
+        let res = self
+            .pin_rpc(
+                "SELECT app_list_pinned_blobs($1, $2, $3)",
+                &[&scope_id, &after, &limit],
+            )
+            .await?;
+        parse_pinned_list(&res)
+    }
+
+    async fn stage_pinned_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let res = self
+            .pin_rpc(
+                "SELECT app_stage_pinned_blobs($1, $2, $3)",
+                &[&workspace_id, &scope_id, &sorted],
+            )
+            .await?;
+        envelope_count(&res, "staged")
+    }
+
+    async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        validate_scope(scope_id)?;
+        validate_digest(sha256)?;
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let row = client
+            .query_opt(
+                "SELECT b.byte_size, b.content, b.storage_key
+                 FROM fs_blobs b
+                 JOIN fs_blob_pins p ON p.sha256 = b.sha256
+                 WHERE p.scope_id = $1 AND b.sha256 = $2 AND b.gc_locked_until IS NULL",
+                &[&scope_id, &sha256],
+            )
+            .await
+            .map_err(|e| pg_err("read pinned blob failed", e))?;
+        drop(client);
+        let Some(row) = row else {
+            return Err(blob_not_found(vec![sha256.to_string()]));
+        };
+        let byte_size: i64 = row.get(0);
+        let content: Option<Vec<u8>> = row.get(1);
+        let storage_key: Option<String> = row.get(2);
+        read_pinned_bytes(
+            sha256,
+            u64::try_from(byte_size).map_err(|_| {
+                BrainFsError::Storage(format!("blob '{sha256}' has a negative byte_size"))
+            })?,
+            content,
+            storage_key,
+            object_store,
+        )
+        .await
+    }
+
     async fn gc_blobs(
         &self,
         workspace_id: &str,
@@ -2214,20 +2497,11 @@ impl BrainFsStore for PostgresStore {
             .await
             .map_err(|e| pg_err("gc lock candidate blobs failed", e))?;
 
-            // Reconcile ref_count ONLY on candidate blobs (avoids cross-tenant global fs_blobs lock)
+            // Reconcile ref_count ONLY on candidate blobs (avoids cross-tenant global fs_blobs
+            // lock). The function counts files, changes and pins from a snapshot taken after
+            // the row locks are held.
             tx.execute(
-                "UPDATE fs_blobs b
-                 SET ref_count = (
-                   (SELECT count(*) FROM fs_files f WHERE f.sha256 = b.sha256)
-                   + (
-                     SELECT count(*) FROM (
-                       SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256
-                       UNION
-                       SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256
-                     ) u
-                   )
-                 )
-                 WHERE b.sha256 = ANY($1)",
+                "SELECT 1 FROM app_reconcile_blob_refs($1)",
                 &[&candidate_vec],
             )
             .await
@@ -2260,6 +2534,7 @@ impl BrainFsStore for PostgresStore {
                        AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
                        AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256)
                        AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256)
+                       AND NOT EXISTS (SELECT 1 FROM fs_blob_pins bp WHERE bp.sha256 = b.sha256)
                      RETURNING b.storage_key",
                 )
                 .await
@@ -2295,6 +2570,7 @@ impl BrainFsStore for PostgresStore {
                        AND NOT EXISTS (SELECT 1 FROM fs_files f WHERE f.sha256 = b.sha256)
                        AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.sha256 IS NOT NULL AND cc.sha256 = b.sha256)
                        AND NOT EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = b.sha256)
+                       AND NOT EXISTS (SELECT 1 FROM fs_blob_pins bp WHERE bp.sha256 = b.sha256)
                      RETURNING b.sha256",
                 )
                 .await
@@ -3253,6 +3529,36 @@ struct MemoryState {
     claims: Vec<PathClaim>,
     sessions: BTreeMap<(String, String), GatewaySessionRecord>,
     chunks: BTreeMap<(String, String, i32), MemoryChunk>,
+    /// `(scope_id, sha256)` -> `created_at`.
+    pins: BTreeMap<(String, String), DateTime<Utc>>,
+}
+
+impl MemoryState {
+    /// The workspace may read `sha256`: a file, a change, or a live staging authorization of
+    /// the workspace names it. A commit clears the window, so a cleared row authorizes nothing
+    /// (R9), as GC treats it.
+    fn workspace_may_read(&self, workspace_id: &str, sha256: &str, now: DateTime<Utc>) -> bool {
+        let key = (workspace_id.to_string(), sha256.to_string());
+        let staged = self.workspace_blobs.contains(&key)
+            && self
+                .workspace_blob_pending
+                .get(&key)
+                .is_some_and(|exp| *exp > now);
+        staged
+            || self
+                .files
+                .values()
+                .any(|f| f.workspace_id == workspace_id && f.sha256 == sha256)
+            || self.changes.iter().any(|c| {
+                c.workspace_id == workspace_id
+                    && (c.sha256.as_deref() == Some(sha256)
+                        || c.previous_sha256.as_deref() == Some(sha256))
+            })
+    }
+
+    fn is_pinned(&self, sha256: &str) -> bool {
+        self.pins.keys().any(|(_, s)| s == sha256)
+    }
 }
 
 #[derive(Clone)]
@@ -4137,6 +4443,180 @@ impl BrainFsStore for MemoryStore {
         })
     }
 
+    async fn pin_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<PinResult, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(PinResult::default());
+        }
+        let mut st = self.state.lock().await;
+        let now = Utc::now();
+        let missing: Vec<String> = sorted
+            .iter()
+            .filter(|sha| {
+                let claimable = st
+                    .blobs
+                    .get(sha.as_str())
+                    .is_some_and(|b| b.gc_locked_until.is_none());
+                let may_pin = st
+                    .pins
+                    .contains_key(&(scope_id.to_string(), (*sha).clone()))
+                    || st.workspace_may_read(workspace_id, sha, now);
+                !(claimable && may_pin)
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(blob_not_found(missing));
+        }
+        let mut result = PinResult::default();
+        for sha in sorted {
+            let key = (scope_id.to_string(), sha);
+            if let std::collections::btree_map::Entry::Vacant(e) = st.pins.entry(key) {
+                e.insert(now);
+                result.pinned += 1;
+            } else {
+                result.already_pinned += 1;
+            }
+        }
+        Ok(result)
+    }
+
+    async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        let mut st = self.state.lock().await;
+        let mut removed = 0u64;
+        for sha in sorted {
+            if st.pins.remove(&(scope_id.to_string(), sha)).is_some() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let mut st = self.state.lock().await;
+        let before = st.pins.len();
+        st.pins.retain(|(scope, _), _| scope != scope_id);
+        Ok((before - st.pins.len()) as u64)
+    }
+
+    async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<PinnedBlob>, BrainFsError> {
+        validate_scope(scope_id)?;
+        let limit = validate_list_args(after, limit)? as usize;
+        let st = self.state.lock().await;
+        st.pins
+            .iter()
+            .filter(|((scope, sha), _)| scope == scope_id && after.is_none_or(|a| sha.as_str() > a))
+            .take(limit)
+            .map(|((_, sha), created_at)| {
+                // A pin always names a stored blob; a missing one is a broken store.
+                let blob = st.blobs.get(sha).ok_or_else(|| {
+                    BrainFsError::Storage(format!("pin of '{sha}' names no stored blob"))
+                })?;
+                Ok(PinnedBlob {
+                    sha256: sha.clone(),
+                    byte_size: blob.byte_size,
+                    created_at: *created_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn stage_pinned_blobs(
+        &self,
+        workspace_id: &str,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        validate_scope(scope_id)?;
+        let sorted = validate_batch(sha256s)?;
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.state.lock().await;
+        let missing: Vec<String> = sorted
+            .iter()
+            .filter(|sha| {
+                !(st.pins
+                    .contains_key(&(scope_id.to_string(), (*sha).clone()))
+                    && st
+                        .blobs
+                        .get(sha.as_str())
+                        .is_some_and(|b| b.gc_locked_until.is_none()))
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(blob_not_found(missing));
+        }
+        let now = Utc::now();
+        let window_end = now + Duration::minutes(15);
+        st.workspaces
+            .entry(workspace_id.to_string())
+            .or_insert_with(|| WorkspaceStat {
+                workspace_id: workspace_id.to_string(),
+                max_bytes: crate::DEFAULT_WORKSPACE_MAX_BYTES,
+                used_bytes: 0,
+                head_commit_id: 0,
+                pruned_through_commit_id: 0,
+                updated_at: now,
+            });
+        for sha in &sorted {
+            st.workspace_blobs
+                .insert((workspace_id.to_string(), sha.clone()));
+            st.workspace_blob_pending
+                .insert((workspace_id.to_string(), sha.clone()), window_end);
+            if let Some(b) = st.blobs.get_mut(sha) {
+                b.pending_until = Some(b.pending_until.map_or(window_end, |p| p.max(window_end)));
+            }
+        }
+        Ok(sorted.len() as u64)
+    }
+
+    async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        validate_scope(scope_id)?;
+        validate_digest(sha256)?;
+        let blob = {
+            let st = self.state.lock().await;
+            if !st
+                .pins
+                .contains_key(&(scope_id.to_string(), sha256.to_string()))
+            {
+                return Err(blob_not_found(vec![sha256.to_string()]));
+            }
+            match st.blobs.get(sha256) {
+                Some(b) if b.gc_locked_until.is_none() => b.clone(),
+                _ => return Err(blob_not_found(vec![sha256.to_string()])),
+            }
+        };
+        read_pinned_bytes(
+            sha256,
+            blob.byte_size,
+            blob.inline,
+            blob.storage_key,
+            object_store,
+        )
+        .await
+    }
+
     async fn gc_blobs(
         &self,
         workspace_id: &str,
@@ -4187,6 +4667,7 @@ impl BrainFsStore for MemoryStore {
                         .iter()
                         .flat_map(|c| c.sha256.iter().chain(c.previous_sha256.iter()).cloned()),
                 )
+                .chain(st.pins.keys().map(|(_, sha)| sha.clone()))
                 .collect();
 
             let ws_pending_shas: BTreeSet<String> = st
@@ -4220,7 +4701,8 @@ impl BrainFsStore for MemoryStore {
                     || st
                         .workspace_blob_pending
                         .iter()
-                        .any(|((_, s), exp)| s == &sha && *exp > now);
+                        .any(|((_, s), exp)| s == &sha && *exp > now)
+                    || st.is_pinned(&sha);
                 if still_ref {
                     continue;
                 }
@@ -4256,7 +4738,8 @@ impl BrainFsStore for MemoryStore {
                 let still_ref = st.files.values().any(|f| f.sha256 == sha)
                     || st.changes.iter().any(|c| {
                         c.sha256.as_ref() == Some(&sha) || c.previous_sha256.as_ref() == Some(&sha)
-                    });
+                    })
+                    || st.is_pinned(&sha);
                 if !still_ref
                     && st.blobs.get(&sha).is_some_and(|b| {
                         b.gc_locked_until.is_some()
@@ -4663,5 +5146,766 @@ impl BrainFsStore for MemoryStore {
         };
 
         Ok(rrf_fuse(fts_candidates, vec_candidates, limit))
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    //! MemoryStore pin scenarios of BFS-15 (the Postgres stores are proven in
+    //! `tests/integration/blob-pins.test.ts`).
+    use super::*;
+    use crate::BrainFsHandle;
+    use crate::turn::WriteFileOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    const INLINE: usize = 1024;
+    const OBJECT: usize = 300_000;
+
+    fn bytes_of(size: usize, seed: u8) -> Vec<u8> {
+        (0..size)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn scopes_pins(st: &MemoryState, scope: &str) -> Vec<String> {
+        st.pins
+            .keys()
+            .filter(|(s, _)| s == scope)
+            .map(|(_, sha)| sha.clone())
+            .collect()
+    }
+
+    struct Fixture {
+        store: Arc<MemoryStore>,
+        objects: Arc<MemoryObjectStore>,
+    }
+
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                store: Arc::new(MemoryStore::new()),
+                objects: Arc::new(MemoryObjectStore::new()),
+            }
+        }
+
+        async fn handle(&self, ws: &str) -> BrainFsHandle {
+            BrainFsHandle::builder(ws)
+                .store(self.store.clone())
+                .object_store(self.objects.clone())
+                .build()
+                .await
+                .expect("build handle")
+        }
+
+        async fn commit_file(&self, ws: &str, path: &str, bytes: Vec<u8>) -> String {
+            let sha = sha256_hex(&bytes);
+            let h = self.handle(ws).await;
+            let n = TURN.fetch_add(1, Ordering::SeqCst);
+            let turn = h.begin_turn("s1", format!("t{n}"));
+            turn.write_file(path, bytes, WriteFileOptions::default())
+                .await
+                .expect("write");
+            turn.commit("write").await.expect("commit");
+            sha
+        }
+
+        async fn delete_file(&self, ws: &str, path: &str) {
+            let h = self.handle(ws).await;
+            let n = TURN.fetch_add(1, Ordering::SeqCst);
+            let turn = h.begin_turn("s1", format!("t{n}"));
+            turn.delete_file(path, None).await.expect("delete");
+            turn.commit("delete").await.expect("commit delete");
+        }
+
+        /// Stages `bytes` in `ws` and returns the digest.
+        async fn stage(&self, ws: &str, bytes: &[u8]) -> String {
+            self.store
+                .stage_blob(ws, bytes, Some(self.objects.as_ref()))
+                .await
+                .expect("stage")
+                .sha256
+        }
+
+        /// Test helper: removes a workspace with every row that names it, as
+        /// `DELETE FROM fs_workspaces` cascades in Postgres.
+        async fn remove_workspace(&self, ws: &str) {
+            let mut st = self.store.state.lock().await;
+            st.workspaces.remove(ws);
+            st.files.retain(|(w, _), _| w != ws);
+            st.commits.retain(|c| c.workspace_id != ws);
+            st.changes.retain(|c| c.workspace_id != ws);
+            st.workspace_blobs.retain(|(w, _)| w != ws);
+            st.workspace_blob_pending.retain(|(w, _), _| w != ws);
+            st.claims.retain(|c| c.workspace_id != ws);
+        }
+
+        /// Moves every staging window 16 minutes into the past.
+        async fn past_staging_window(&self) {
+            let mut st = self.store.state.lock().await;
+            let past = Utc::now() - Duration::minutes(16);
+            for b in st.blobs.values_mut() {
+                if b.pending_until.is_some() {
+                    b.pending_until = Some(past);
+                }
+            }
+            for exp in st.workspace_blob_pending.values_mut() {
+                *exp = past;
+            }
+        }
+
+        async fn raw_blob(&self, sha: &str) -> Option<MemoryBlob> {
+            self.store.state.lock().await.blobs.get(sha).cloned()
+        }
+
+        async fn gc(&self, ws: &str) -> Vec<String> {
+            self.store
+                .gc_blobs(ws, 0, Some(self.objects.as_ref()))
+                .await
+                .expect("gc")
+                .deleted_blobs
+        }
+    }
+
+    fn not_found_shas(err: BrainFsError) -> Vec<String> {
+        match err {
+            BrainFsError::BlobNotFound { sha256s } => sha256s,
+            other => panic!("expected blob_not_found, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac1_1_inline_blob_survives_a_commit_delete() {
+        ac1_case(INLINE, false).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac1_2_object_blob_survives_a_commit_delete() {
+        ac1_case(OBJECT, false).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac1_3_inline_blob_survives_workspace_removal() {
+        ac1_case(INLINE, true).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac1_4_object_blob_survives_workspace_removal() {
+        ac1_case(OBJECT, true).await;
+    }
+
+    async fn ac1_case(size: usize, remove_workspace: bool) {
+        let fx = Fixture::new();
+        let bytes = bytes_of(size, 7);
+        let x = fx.commit_file("kernos", "src/a.bin", bytes.clone()).await;
+        let kernos = fx.handle("kernos").await;
+        let res = kernos
+            .pin_blobs("braingit:kernos-repo", std::slice::from_ref(&x))
+            .await
+            .expect("pin");
+        assert_eq!(res.pinned, 1);
+        if remove_workspace {
+            fx.remove_workspace("kernos").await;
+        } else {
+            fx.delete_file("kernos", "src/a.bin").await;
+        }
+        let deleted = fx.gc("kernos").await;
+        assert!(
+            !deleted.contains(&x),
+            "size {size}: gc deleted a pinned blob"
+        );
+        let blob = fx.raw_blob(&x).await.expect("blob row kept");
+        match blob.inline {
+            Some(inline) => assert_eq!(inline, bytes),
+            None => {
+                let key = blob.storage_key.expect("storage key");
+                let got = fx
+                    .objects
+                    .get(&key, None)
+                    .await
+                    .unwrap()
+                    .expect("object kept");
+                assert_eq!(got, bytes);
+            }
+        }
+        let read = fx
+            .store
+            .read_blob_authorized("kernos", &x, None, Some(fx.objects.as_ref()))
+            .await
+            .unwrap_err();
+        assert!(matches!(read, BrainFsError::NotFound { .. }), "{read:?}");
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac8_1_unpin_releases_the_only_pin() {
+        let fx = Fixture::new();
+        let x = fx.stage("kernos", &bytes_of(INLINE, 1)).await;
+        fx.store
+            .pin_blobs("kernos", "braingit:a", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        fx.past_staging_window().await;
+        assert_eq!(
+            fx.store
+                .unpin_blobs("braingit:a", std::slice::from_ref(&x))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(fx.gc("kernos").await.contains(&x));
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac8_2_another_scope_keeps_the_blob() {
+        let fx = Fixture::new();
+        let x = fx.stage("kernos", &bytes_of(INLINE, 2)).await;
+        fx.store
+            .pin_blobs("kernos", "braingit:a", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        fx.store
+            .pin_blobs("kernos", "braingit:b", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        fx.past_staging_window().await;
+        assert_eq!(
+            fx.store
+                .unpin_blobs("braingit:a", std::slice::from_ref(&x))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!fx.gc("kernos").await.contains(&x));
+        assert!(fx.raw_blob(&x).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac8_3_unpin_scope_releases_every_pin() {
+        let fx = Fixture::new();
+        let x = fx.stage("kernos", &bytes_of(INLINE, 3)).await;
+        let y = fx.stage("kernos", &bytes_of(INLINE, 4)).await;
+        fx.store
+            .pin_blobs("kernos", "braingit:a", &[x.clone(), y.clone()])
+            .await
+            .unwrap();
+        fx.past_staging_window().await;
+        assert_eq!(fx.store.unpin_scope("braingit:a").await.unwrap(), 2);
+        let deleted = fx.gc("kernos").await;
+        assert!(deleted.contains(&x) && deleted.contains(&y), "{deleted:?}");
+    }
+
+    /// An object store whose `delete` waits on a latch.
+    struct LatchStore {
+        inner: MemoryObjectStore,
+        entered: Notify,
+        latch: Notify,
+    }
+
+    #[async_trait]
+    impl ObjectStoreBackend for LatchStore {
+        async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), BrainFsError> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(
+            &self,
+            key: &str,
+            range: Option<(u64, u64)>,
+        ) -> Result<Option<Vec<u8>>, BrainFsError> {
+            self.inner.get(key, range).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), BrainFsError> {
+            self.entered.notify_one();
+            self.latch.notified().await;
+            self.inner.delete(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac22_pin_refused_while_gc_deletes_the_object() {
+        let store = Arc::new(MemoryStore::new());
+        let objects = Arc::new(LatchStore {
+            inner: MemoryObjectStore::new(),
+            entered: Notify::new(),
+            latch: Notify::new(),
+        });
+        let bytes = bytes_of(OBJECT, 9);
+        let x = store
+            .stage_blob("kernos", &bytes, Some(objects.as_ref()))
+            .await
+            .unwrap()
+            .sha256;
+        {
+            // "Nothing names X": no file, change, pin or live staging window. The staging row
+            // stays with its window cleared, which authorizes nothing (R9), while the GC claim
+            // holds X. The pin is refused and GC deletes X.
+            let mut st = store.state.lock().await;
+            st.workspace_blob_pending.clear();
+            st.blobs.get_mut(&x).unwrap().pending_until = Some(Utc::now() - Duration::minutes(16));
+        }
+        let gc_store = store.clone();
+        let gc_objects = objects.clone();
+        let gc = tokio::spawn(async move {
+            gc_store
+                .gc_blobs(
+                    "kernos",
+                    0,
+                    Some(gc_objects.as_ref() as &dyn ObjectStoreBackend),
+                )
+                .await
+        });
+        objects.entered.notified().await;
+        let err = store
+            .pin_blobs("kernos", "braingit:a", std::slice::from_ref(&x))
+            .await
+            .unwrap_err();
+        assert_eq!(not_found_shas(err), vec![x.clone()]);
+        objects.latch.notify_one();
+        let result = gc.await.unwrap().unwrap();
+        assert!(result.deleted_blobs.contains(&x));
+        assert!(!store.state.lock().await.is_pinned(&x));
+    }
+
+    /// Polls a future to completion on this thread, with no async runtime.
+    fn block_on_without_runtime<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn bfs15_read_pinned_blob_needs_no_tokio_runtime() {
+        // A host may drive the store from any executor. Reading a pinned blob must not need a
+        // Tokio runtime, for an inline blob and for an object-store blob.
+        block_on_without_runtime(async {
+            let store = MemoryStore::new();
+            let objects = MemoryObjectStore::new();
+            for (size, seed) in [(64, 31), (OBJECT, 32)] {
+                let bytes = bytes_of(size, seed);
+                let x = store
+                    .stage_blob("kernos", &bytes, Some(&objects))
+                    .await
+                    .expect("stage")
+                    .sha256;
+                store
+                    .pin_blobs("kernos", "braingit:no-runtime", std::slice::from_ref(&x))
+                    .await
+                    .expect("pin");
+                let read = store
+                    .read_pinned_blob("braingit:no-runtime", &x, Some(&objects))
+                    .await
+                    .expect("read");
+                assert_eq!(read, bytes);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn bfs15_r9_a_cleared_staging_row_does_not_authorize_a_pin() {
+        // The workspace staged X, committed it (the commit clears the staging window), pinned
+        // it, then lost the file and its history. Only the cleared staging row still names X.
+        let f = Fixture::new();
+        let bytes = bytes_of(OBJECT, 21);
+        let x = f.stage("kernos", &bytes).await;
+        f.commit_file("kernos", "/src/secret.bin", bytes).await;
+        f.store
+            .pin_blobs("kernos", "braingit:archive", std::slice::from_ref(&x))
+            .await
+            .expect("pin while the file exists");
+        f.delete_file("kernos", "/src/secret.bin").await;
+        f.gc("kernos").await;
+        {
+            let st = f.store.state.lock().await;
+            let key = ("kernos".to_string(), x.clone());
+            assert!(st.workspace_blobs.contains(&key));
+            assert!(!st.workspace_blob_pending.contains_key(&key));
+        }
+        let err = f
+            .store
+            .pin_blobs("kernos", "braingit:exfil", std::slice::from_ref(&x))
+            .await
+            .unwrap_err();
+        assert_eq!(not_found_shas(err), vec![x]);
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac23_1_a_valid_batch_pins() {
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 11)).await;
+        let res = fx
+            .store
+            .pin_blobs("kernos", "braingit:a", std::slice::from_ref(&p1))
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            PinResult {
+                pinned: 1,
+                already_pinned: 0
+            }
+        );
+        assert_eq!(
+            scopes_pins(&*fx.store.state.lock().await, "braingit:a"),
+            vec![p1.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac23_2_an_absent_digest_refuses_the_batch() {
+        let z1 = "1".repeat(64);
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 11)).await;
+        let err = fx
+            .store
+            .pin_blobs("kernos", "braingit:a", &[p1.clone(), z1.clone()])
+            .await
+            .unwrap_err();
+        assert_eq!(not_found_shas(err), vec![z1.clone()]);
+        assert!(scopes_pins(&*fx.store.state.lock().await, "braingit:a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac23_3_a_gc_claimed_digest_refuses_the_batch() {
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 11)).await;
+        let g = fx.stage("kernos", &bytes_of(INLINE, 12)).await;
+        fx.store
+            .state
+            .lock()
+            .await
+            .blobs
+            .get_mut(&g)
+            .unwrap()
+            .gc_locked_until = Some(Utc::now() + Duration::seconds(60));
+        let err = fx
+            .store
+            .pin_blobs("kernos", "braingit:a", &[p1.clone(), g.clone()])
+            .await
+            .unwrap_err();
+        assert_eq!(not_found_shas(err), vec![g]);
+        assert!(scopes_pins(&*fx.store.state.lock().await, "braingit:a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac23_4_a_whitespace_scope_is_invalid() {
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 11)).await;
+        assert!(matches!(
+            fx.store
+                .pin_blobs("kernos", "\t", std::slice::from_ref(&p1))
+                .await,
+            Err(BrainFsError::InvalidArgument(_))
+        ));
+        assert!(scopes_pins(&*fx.store.state.lock().await, "braingit:a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac23_5_ten_thousand_and_one_copies_are_invalid() {
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 11)).await;
+        assert!(matches!(
+            fx.store
+                .pin_blobs("kernos", "braingit:a", &vec![p1.clone(); 10_001])
+                .await,
+            Err(BrainFsError::InvalidArgument(_))
+        ));
+        assert!(scopes_pins(&*fx.store.state.lock().await, "braingit:a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac24_1_repeated_pins_are_no_ops() {
+        ac24_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac24_2_an_empty_batch_is_a_no_op() {
+        ac24_case(true).await;
+    }
+
+    async fn ac24_case(empty: bool) {
+        let fx = Fixture::new();
+        let p1 = fx.stage("kernos", &bytes_of(INLINE, 21)).await;
+        let p2 = fx.stage("kernos", &bytes_of(INLINE, 22)).await;
+        fx.store
+            .pin_blobs("kernos", "braingit:a", std::slice::from_ref(&p1))
+            .await
+            .unwrap();
+        let t = fx
+            .store
+            .list_pinned_blobs("braingit:a", None, None)
+            .await
+            .unwrap()[0]
+            .created_at;
+
+        if empty {
+            let res = fx
+                .store
+                .pin_blobs("kernos", "braingit:a", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                res,
+                PinResult {
+                    pinned: 0,
+                    already_pinned: 0
+                }
+            );
+        } else {
+            let res = fx
+                .store
+                .pin_blobs(
+                    "kernos",
+                    "braingit:a",
+                    &[p1.clone(), p1.clone(), p2.clone()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res,
+                PinResult {
+                    pinned: 1,
+                    already_pinned: 1
+                }
+            );
+        }
+        let pins = fx
+            .store
+            .list_pinned_blobs("braingit:a", None, None)
+            .await
+            .unwrap();
+        let p1_pin = pins.iter().find(|p| p.sha256 == p1).unwrap();
+        assert_eq!(p1_pin.created_at, t);
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac25_lists_a_page_after_a_digest() {
+        let fx = Fixture::new();
+        let mut d: Vec<String> = Vec::new();
+        for seed in 31..35 {
+            d.push(fx.stage("kernos", &bytes_of(INLINE, seed)).await);
+        }
+        let d4 = d.pop().unwrap();
+        d.sort();
+        fx.store
+            .pin_blobs("kernos", "braingit:a", &d)
+            .await
+            .unwrap();
+        fx.store
+            .pin_blobs("kernos", "braingit:b", &[d4])
+            .await
+            .unwrap();
+        let page = fx
+            .store
+            .list_pinned_blobs("braingit:a", Some(&d[0]), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].sha256, d[1]);
+        assert_eq!(page[0].byte_size, INLINE as u64);
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac30_1_stages_a_pinned_blob_and_commits_it() {
+        ac30_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac30_2_a_digest_of_another_scope_refuses_the_batch() {
+        ac30_case(true).await;
+    }
+
+    async fn ac30_case(mixed: bool) {
+        let fx = Fixture::new();
+        let a_bytes = bytes_of(INLINE, 41);
+        let a = fx.commit_file("ws_1", "src/a.txt", a_bytes).await;
+        let c = fx
+            .commit_file("ws_3", "src/c.txt", bytes_of(INLINE, 42))
+            .await;
+        fx.store
+            .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        fx.store
+            .pin_blobs("ws_3", "braingit:b", std::slice::from_ref(&c))
+            .await
+            .unwrap();
+        fx.remove_workspace("ws_1").await;
+
+        if mixed {
+            let err = fx
+                .store
+                .stage_pinned_blobs("ws_2", "braingit:a", &[a.clone(), c.clone()])
+                .await
+                .unwrap_err();
+            assert_eq!(not_found_shas(err), vec![c.clone()]);
+            let st = fx.store.state.lock().await;
+            assert!(!st.workspace_blobs.iter().any(|(w, _)| w == "ws_2"));
+            return;
+        }
+
+        let staged = fx
+            .store
+            .stage_pinned_blobs("ws_2", "braingit:a", std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        assert_eq!(staged, 1);
+        let outcome = fx
+            .store
+            .commit_turn(CommitTurnInput {
+                workspace_id: "ws_2".to_string(),
+                session_id: "s2".to_string(),
+                turn_id: "restore".to_string(),
+                checkpoint_seq: 0,
+                is_checkpoint: false,
+                message: "restore".to_string(),
+                default_max_bytes: crate::DEFAULT_WORKSPACE_MAX_BYTES,
+                mutations: vec![RawMutation {
+                    op: "write".to_string(),
+                    path: "src/a.txt".to_string(),
+                    from_path: None,
+                    copy_source: false,
+                    check_expected: false,
+                    expected_sha256: None,
+                    check_source_expected: false,
+                    source_expected_sha256: None,
+                    sha256: Some(a.clone()),
+                    byte_size: Some(INLINE as u64),
+                    mode: None,
+                    symlink_target: None,
+                }],
+                base_commit_id: None,
+            })
+            .await
+            .expect("ws_2 commit naming A by digest");
+        assert!(outcome.commit_id > 0);
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac33_1_reads_an_inline_pinned_blob() {
+        ac33_case(INLINE, "braingit:a", true).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac33_2_reads_an_object_store_pinned_blob() {
+        ac33_case(OBJECT, "braingit:a", true).await;
+    }
+
+    #[tokio::test]
+    async fn bfs15_ac33_3_another_scope_cannot_read_it() {
+        ac33_case(INLINE, "braingit:b", false).await;
+    }
+
+    async fn ac33_case(size: usize, scope: &str, ok: bool) {
+        let fx = Fixture::new();
+        let bytes = bytes_of(size, 51);
+        let x = fx.commit_file("ws_1", "src/x.bin", bytes.clone()).await;
+        fx.store
+            .pin_blobs("ws_1", "braingit:a", std::slice::from_ref(&x))
+            .await
+            .unwrap();
+        fx.remove_workspace("ws_1").await;
+        let res = fx
+            .store
+            .read_pinned_blob(scope, &x, Some(fx.objects.as_ref()))
+            .await;
+        if ok {
+            assert_eq!(res.unwrap(), bytes, "size {size}");
+        } else {
+            assert_eq!(not_found_shas(res.unwrap_err()), vec![x]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs15_restricted_handle_refuses_every_pin_call() {
+        let fx = Fixture::new();
+        let x = fx
+            .commit_file("kernos", "src/a.bin", bytes_of(INLINE, 61))
+            .await;
+        let restricted = fx
+            .handle("kernos")
+            .await
+            .scoped_clone(Some(vec!["/src".to_string()]), None)
+            .unwrap();
+        let deny = fx
+            .handle("kernos")
+            .await
+            .scoped_clone(
+                None,
+                Some(crate::vfs::WriteRules {
+                    allow: Vec::new(),
+                    deny: vec!["/secret/**".to_string()],
+                }),
+            )
+            .unwrap();
+        let open_root = fx
+            .handle("kernos")
+            .await
+            .scoped_clone(
+                Some(vec!["/".to_string()]),
+                Some(crate::vfs::WriteRules {
+                    allow: vec!["/**".to_string()],
+                    deny: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let shas = std::slice::from_ref(&x);
+        for h in [&restricted, &deny] {
+            assert!(matches!(
+                h.pin_blobs("s", shas).await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                h.unpin_blobs("s", shas).await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                h.unpin_scope("s").await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                h.list_pinned_blobs("s", None, None).await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                h.stage_pinned_blobs("s", shas).await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                h.read_pinned_blob("s", &x).await,
+                Err(BrainFsError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(open_root.pin_blobs("s", shas).await.unwrap().pinned, 1);
+    }
+}
+
+#[cfg(test)]
+mod migration_list_tests {
+    use super::MIGRATIONS;
+
+    /// MIGRATIONS names every file of `migrations/`, once, in file-name order, and each SQL is
+    /// that file's text.
+    #[test]
+    fn migrations_list_matches_the_migrations_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read migrations/")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sql"))
+            .map(|n| n.trim_end_matches(".sql").to_string())
+            .collect();
+        files.sort();
+        let listed: Vec<String> = MIGRATIONS.iter().map(|m| m.version.to_string()).collect();
+        assert_eq!(listed, files);
+        for m in MIGRATIONS {
+            let text = std::fs::read_to_string(dir.join(format!("{}.sql", m.version))).unwrap();
+            assert_eq!(m.sql, text, "{}", m.version);
+        }
     }
 }

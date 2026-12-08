@@ -1,5 +1,6 @@
 pub mod claims;
 pub mod history;
+pub mod pins;
 pub mod projection;
 pub mod search;
 pub mod store;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::claims::PathClaim;
 use crate::history::{FileRevision, HistoryVirtualQuery, parse_history_virtual_path};
+use crate::pins::{PinResult, PinnedBlob};
 use crate::projection::{ProjectionInvokeOutcome, ProjectionProvider, ProjectionRegistry};
 use crate::search::{ChunkInput, SearchHit, SearchScope, chunk_text_default};
 use crate::store::{
@@ -79,6 +81,9 @@ pub enum BrainFsError {
 
     #[error("storage_error: {0}")]
     Storage(String),
+
+    #[error("blob_not_found: {}", pins::summarize_digests(.sha256s))]
+    BlobNotFound { sha256s: Vec<String> },
 }
 
 impl BrainFsError {
@@ -94,6 +99,7 @@ impl BrainFsError {
             Self::ProjectionReadOnly { .. } => "projection_read_only",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Storage(_) => "storage_error",
+            Self::BlobNotFound { .. } => "blob_not_found",
         }
     }
 }
@@ -520,6 +526,85 @@ impl BrainFsHandle {
             .await
     }
 
+    /// The pin calls act on host-wide scopes, so only a handle that sees the whole workspace
+    /// may make them: `read_roots` unset or exactly `["/"]`, and `write_rules` with an empty
+    /// `deny` and an `allow` that is empty or exactly `["/**"]`.
+    fn require_unrestricted_for_pins(&self) -> Result<(), BrainFsError> {
+        let policy = self.policy();
+        let reads_all = !policy.is_read_restricted() || policy.read_roots() == ["/"];
+        let rules = policy.write_rules();
+        let writes_all =
+            rules.deny.is_empty() && (rules.allow.is_empty() || rules.allow == ["/**"]);
+        if reads_all && writes_all {
+            Ok(())
+        } else {
+            Err(BrainFsError::InvalidArgument(
+                "pin calls need a handle with no readRoots or writeRules restriction".to_string(),
+            ))
+        }
+    }
+
+    /// Pins `sha256s` under `scope_id`. Each digest must be readable by this workspace or
+    /// already pinned by the scope.
+    pub async fn pin_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<PinResult, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .pin_blobs(self.workspace_id(), scope_id, sha256s)
+            .await
+    }
+
+    pub async fn unpin_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().unpin_blobs(scope_id, sha256s).await
+    }
+
+    pub async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().unpin_scope(scope_id).await
+    }
+
+    pub async fn list_pinned_blobs(
+        &self,
+        scope_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<PinnedBlob>, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store().list_pinned_blobs(scope_id, after, limit).await
+    }
+
+    /// Stages digests that `scope_id` pins into this workspace, so a commit can name them.
+    pub async fn stage_pinned_blobs(
+        &self,
+        scope_id: &str,
+        sha256s: &[String],
+    ) -> Result<u64, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .stage_pinned_blobs(self.workspace_id(), scope_id, sha256s)
+            .await
+    }
+
+    /// Reads the whole blob `sha256` through the scope that pins it.
+    pub async fn read_pinned_blob(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        self.require_unrestricted_for_pins()?;
+        self.store()
+            .read_pinned_blob(scope_id, sha256, self.object_store())
+            .await
+    }
+
     pub async fn file_history(
         &self,
         raw_path: &str,
@@ -817,6 +902,12 @@ mod tests {
         async fn get_file(&self, workspace_id: &str, rel_path: &str) -> Result<Option<FileEntry>, BrainFsError>;
         async fn list_files(&self, workspace_id: &str, rel_prefix: Option<&str>) -> Result<Vec<FileEntry>, BrainFsError>;
         async fn commit_turn(&self, input: crate::store::CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError>;
+        async fn pin_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<crate::pins::PinResult, BrainFsError>;
+        async fn unpin_blobs(&self, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn unpin_scope(&self, scope_id: &str) -> Result<u64, BrainFsError>;
+        async fn list_pinned_blobs(&self, scope_id: &str, after: Option<&str>, limit: Option<u32>) -> Result<Vec<crate::pins::PinnedBlob>, BrainFsError>;
+        async fn stage_pinned_blobs(&self, workspace_id: &str, scope_id: &str, sha256s: &[String]) -> Result<u64, BrainFsError>;
+        async fn read_pinned_blob(&self, scope_id: &str, sha256: &str, object_store: Option<&dyn ObjectStoreBackend>) -> Result<Vec<u8>, BrainFsError>;
         async fn gc_blobs(&self, workspace_id: &str, retain_commits: usize, object_store: Option<&dyn ObjectStoreBackend>) -> Result<GcResult, BrainFsError>;
         async fn acquire_claims(&self, workspace_id: &str, session_id: &str, patterns: &[String], ttl_secs: u64) -> Result<Vec<PathClaim>, BrainFsError>;
         async fn release_claim(&self, workspace_id: &str, claim_id: Uuid, session_id: Option<&str>) -> Result<bool, BrainFsError>;
