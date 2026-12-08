@@ -74,13 +74,80 @@ pub const AUTO_SYNC_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const AUTO_SYNC_BUSY_RETRY_MIN: Duration = Duration::from_millis(50);
 /// The waits after 1, 2, 3, 4, 5 and more failed background saves in a row.
 const AUTO_SYNC_RETRY_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
-/// The runtime file that lists the conflict backups on the mount, one path per line.
+/// The runtime file that lists the conflict backups on the mount, as a JSON array of paths.
 const CONFLICT_BACKUPS_FILE: &str = "conflict_backups";
 /// The most local renames a mount keeps for its next saves; past that, the oldest is dropped.
 const LOCAL_RENAMES_MAX: usize = 4096;
 /// The first and the longest wait before a deferred remote path that failed to apply tries again.
 const DEFERRED_RECONCILE_RETRY_MIN: Duration = Duration::from_millis(100);
 const DEFERRED_RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The full tree that the reconcile tasks share, or the failure of their last fetch. A failure
+/// holds a backoff (100 ms, doubled after each failure in a row, at most 30 s) during which no
+/// task fetches again; a successful fetch clears it.
+struct ReconcileTreeCache<T> {
+    tree: Option<T>,
+    failure: Option<ReconcileFailure>,
+}
+
+struct ReconcileFailure {
+    error: String,
+    wait: Duration,
+    until: tokio::time::Instant,
+}
+
+impl<T> Default for ReconcileTreeCache<T> {
+    fn default() -> Self {
+        Self {
+            tree: None,
+            failure: None,
+        }
+    }
+}
+
+impl<T: Clone> ReconcileTreeCache<T> {
+    /// The answer without a fetch: the tree while it is at or past `head`, else the last error
+    /// while its backoff runs. `None` means fetch.
+    fn reuse(
+        &self,
+        head: i64,
+        now: tokio::time::Instant,
+        head_of: impl Fn(&T) -> i64,
+    ) -> Option<Result<T, String>> {
+        if let Some(tree) = self.tree.as_ref()
+            && head <= head_of(tree)
+        {
+            return Some(Ok(tree.clone()));
+        }
+        match self.failure.as_ref() {
+            Some(f) if now < f.until => Some(Err(f.error.clone())),
+            _ => None,
+        }
+    }
+
+    /// Keeps the result of a fetch for the next tasks.
+    fn record(&mut self, fetched: &Result<T, String>, now: tokio::time::Instant) {
+        match fetched {
+            Ok(tree) => {
+                self.tree = Some(tree.clone());
+                self.failure = None;
+            }
+            Err(error) => {
+                let wait = self
+                    .failure
+                    .as_ref()
+                    .map_or(DEFERRED_RECONCILE_RETRY_MIN, |f| {
+                        (f.wait * 2).min(DEFERRED_RECONCILE_RETRY_MAX)
+                    });
+                self.failure = Some(ReconcileFailure {
+                    error: error.clone(),
+                    wait,
+                    until: now + wait,
+                });
+            }
+        }
+    }
+}
 const FLUSH_BUSY_ERROR: &str =
     "concurrent rename or hydration modified workspace during flush; retry flush";
 
@@ -414,9 +481,10 @@ pub struct WorkspaceStagingDaemon {
     projection_hashes: Mutex<BTreeMap<String, String>>,
     /// Serializes the reads and writes of the `conflict_backups` runtime file.
     conflict_backups_io: Mutex<()>,
-    /// The last full tree that a reconcile fetched. Reconcile tasks fetch one at a time and reuse
-    /// a tree that is at or past the head, so many deferred paths cost one full fetch.
-    reconcile_tree: tokio::sync::Mutex<Option<Arc<crate::cache::RemoteTreeSnapshot>>>,
+    /// The last full tree that a reconcile fetched, or its last failure. Reconcile tasks fetch
+    /// one at a time and share both, so many deferred paths cost one full fetch, and while the
+    /// gateway fails, one fetch per shared backoff.
+    reconcile_tree: tokio::sync::Mutex<ReconcileTreeCache<Arc<crate::cache::RemoteTreeSnapshot>>>,
     authorized_peer_uid: Option<u32>,
     projected_tools: Mutex<BTreeMap<String, ProjectionEntry>>,
     remote_update_hook: Mutex<Option<RemoteUpdateHook>>,
@@ -504,7 +572,7 @@ impl WorkspaceStagingDaemon {
             auto_sync_mode: Mutex::new(AutoSync::Off),
             projection_hashes: Mutex::new(BTreeMap::new()),
             conflict_backups_io: Mutex::new(()),
-            reconcile_tree: tokio::sync::Mutex::new(None),
+            reconcile_tree: tokio::sync::Mutex::new(ReconcileTreeCache::default()),
             authorized_peer_uid,
             projected_tools: Mutex::new(BTreeMap::new()),
             remote_update_hook: Mutex::new(None),
@@ -2277,17 +2345,17 @@ impl WorkspaceStagingDaemon {
     }
 
     /// A full tree at or past the head. Tasks take turns: the first one fetches, and the others
-    /// reuse its tree while the head has not moved past it.
+    /// reuse its tree while the head has not moved past it, or its error while the shared
+    /// backoff of a failed fetch runs.
     async fn reconcile_snapshot(&self) -> Result<Arc<crate::cache::RemoteTreeSnapshot>, String> {
-        let mut cached = self.reconcile_tree.lock().await;
-        if let Some(snap) = cached.as_ref()
-            && self.head_commit_id() <= snap.head_commit_id
-        {
-            return Ok(snap.clone());
+        let mut cache = self.reconcile_tree.lock().await;
+        let now = tokio::time::Instant::now();
+        if let Some(answer) = cache.reuse(self.head_commit_id(), now, |snap| snap.head_commit_id) {
+            return answer;
         }
-        let snap = Arc::new(self.client.fetch_tree(None).await?);
-        *cached = Some(snap.clone());
-        Ok(snap)
+        let fetched = self.client.fetch_tree(None).await.map(Arc::new);
+        cache.record(&fetched, tokio::time::Instant::now());
+        fetched
     }
 
     async fn reconcile_deferred_remote_path(&self, rel_path: &str) -> Result<(), String> {
@@ -5460,6 +5528,43 @@ mod tests {
         );
         // A rename of an unrelated path changes nothing.
         assert_eq!(rename(&list, "oth", "x"), list);
+    }
+
+    #[test]
+    fn bfs_17_reconcile_tasks_share_a_failed_tree_fetch() {
+        // 05e5: while the gateway fails, N waiting paths must not send N full-tree requests in
+        // each backoff. A failure is shared until its backoff ends; the backoff doubles to 30 s.
+        let t0 = tokio::time::Instant::now();
+        let head_of = |t: &i64| *t;
+        let mut cache = ReconcileTreeCache::<i64>::default();
+        assert!(
+            cache.reuse(5, t0, head_of).is_none(),
+            "an empty cache fetches"
+        );
+        cache.record(&Err("HTTP 503".to_string()), t0);
+        for _ in 0..100 {
+            assert_eq!(
+                cache.reuse(5, t0 + Duration::from_millis(50), head_of),
+                Some(Err("HTTP 503".to_string()))
+            );
+        }
+        assert!(
+            cache
+                .reuse(5, t0 + Duration::from_millis(100), head_of)
+                .is_none()
+        );
+        let mut at = t0;
+        for _ in 0..12 {
+            cache.record(&Err("HTTP 503".to_string()), at);
+            at += Duration::from_millis(1);
+        }
+        let failure = cache.failure.as_ref().expect("a failure is kept");
+        assert_eq!(failure.wait, Duration::from_secs(30));
+        // A successful fetch clears the failure, and its tree serves every head up to its own.
+        cache.record(&Ok(7), at);
+        assert!(cache.failure.is_none());
+        assert_eq!(cache.reuse(7, at, head_of), Some(Ok(7)));
+        assert!(cache.reuse(8, at, head_of).is_none());
     }
 
     #[test]
