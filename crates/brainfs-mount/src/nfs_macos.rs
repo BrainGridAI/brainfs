@@ -352,6 +352,7 @@ fn map_io_err(err: std::io::Error) -> nfsstat3 {
         std::io::ErrorKind::AlreadyExists => nfsstat3::NFS3ERR_EXIST,
         std::io::ErrorKind::PermissionDenied => nfsstat3::NFS3ERR_ACCES,
         std::io::ErrorKind::InvalidInput => nfsstat3::NFS3ERR_INVAL,
+        std::io::ErrorKind::DirectoryNotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -1261,6 +1262,17 @@ pub async fn mount_nfs_macos(daemon: Arc<WorkspaceStagingDaemon>) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmdir_of_a_non_empty_directory_answers_notempty() {
+        // macOS asks the server only when its cached listing has expired; an NFS3ERR_IO answer
+        // there makes `rm -r` and Node's `rmSync` stop with EIO instead of removing the children.
+        let dir = std::env::temp_dir().join(format!("brainfs-notempty-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("create dir");
+        let err = std::fs::remove_dir(&dir).expect_err("a non-empty directory must not go");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(map_io_err(err), nfsstat3::NFS3ERR_NOTEMPTY));
+    }
 
     fn build_auth_unix_call(xid: u32, prog: u32, vers: u32, proc_num: u32, uid: u32) -> Vec<u8> {
         // AUTH_UNIX body: stamp=1, machinename="mac" (len 3 -> padded 4), uid, gid=20, gids_len=0
