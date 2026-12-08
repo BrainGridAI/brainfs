@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { runWithDeadline, w1Ratio } from "../support/bench-ab.js";
+
+// The harness loads inside each case, so this file also runs on a tree without it.
+const harness = () => import("../support/bench-ab.js");
 
 describe("BFS-15 AC20 bench harness", () => {
   it("stops a stalled bench and its child processes at the deadline", async () => {
+    const { runWithDeadline } = await harness();
     const started = Date.now();
     // The shell starts a grandchild that would outlive a kill of the shell alone.
     const run = await runWithDeadline("/bin/sh", ["-c", "sleep 30 & wait"], {
@@ -16,6 +19,7 @@ describe("BFS-15 AC20 bench harness", () => {
   });
 
   it("returns the output and exit status of a bench that ends in time", async () => {
+    const { runWithDeadline } = await harness();
     const run = await runWithDeadline(process.execPath, ["-e", "console.log('W1 ok')"], {
       cwd: process.cwd(),
       env: process.env,
@@ -25,7 +29,8 @@ describe("BFS-15 AC20 bench harness", () => {
     expect(run.stdout).toContain("W1 ok");
   });
 
-  it("takes the W1 ratio from the unrounded medians", () => {
+  it("takes the W1 ratio from the unrounded medians", async () => {
+    const { w1Ratio } = await harness();
     // Printed with 2 decimals these are 10.10 and 10.61 (105.05%); the real ratio is below 105%.
     const ratio = w1Ratio({
       baseline: [{ id: "W1", p50Ms: 10.104 }],
