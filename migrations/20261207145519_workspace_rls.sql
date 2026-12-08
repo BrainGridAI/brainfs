@@ -24,10 +24,14 @@ DECLARE
   v_admin_bypass boolean;
   v_vector_schema text;
   v_search_path text;
-  v_tbl text;
+  v_role text;
+  v_seq text;
   v_rec record;
+  v_expr text := '(workspace_id = NULLIF(current_setting(''app.workspace_id''::text, true), ''''::text))';
   v_glob record;
-  v_k1 text[] := ARRAY[
+  -- The tenant tables (K1). _brainfs_assert_rls_consistent() in 20261207145518_workspace_rpcs.sql
+  -- holds the same list; tests/unit/rls-table-lists.test.ts fails when the two differ.
+  v_tenant_tables text[] := ARRAY[
     'fs_workspaces', 'fs_workspace_blobs', 'fs_files', 'fs_commits',
     'fs_commit_changes', 'fs_path_claims', 'fs_gateway_sessions', 'fs_chunks'
   ];
@@ -66,6 +70,16 @@ BEGIN
       CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
     END IF;
   END IF;
+  FOR v_rec IN
+    SELECT r.rolname
+    FROM pg_catalog.pg_roles r
+    WHERE (r.rolname = 'brainfs_app' AND (r.rolsuper OR r.rolbypassrls OR r.rolcanlogin))
+       OR (r.rolname = 'brainfs_admin' AND (r.rolsuper OR r.rolcanlogin))
+  LOOP
+    RAISE EXCEPTION USING
+      ERRCODE = '42501',
+      MESSAGE = format('brainfs: role %s has SUPERUSER, LOGIN or (brainfs_app only) BYPASSRLS and would bypass workspace isolation. ', v_rec.rolname) || format('Run: ALTER ROLE %I NOSUPERUSER NOLOGIN%s;', v_rec.rolname, CASE WHEN v_rec.rolname = 'brainfs_app' THEN ' NOBYPASSRLS' ELSE '' END);
+  END LOOP;
   IF v_caller_super THEN
     ALTER ROLE brainfs_admin BYPASSRLS;
   END IF;
@@ -94,13 +108,15 @@ BEGIN
 
   FOR v_rec IN
     SELECT m.rolname
-    FROM pg_catalog.pg_auth_members am
-    JOIN pg_catalog.pg_roles m ON m.oid = am.member
-    WHERE am.roleid = v_admin_oid AND am.inherit_option AND m.rolcanlogin AND NOT m.rolsuper
+    FROM pg_catalog.pg_roles m
+    WHERE m.rolcanlogin AND NOT m.rolsuper AND m.oid <> v_admin_oid
+      AND pg_catalog.pg_has_role(m.oid, v_admin_oid, 'USAGE')
   LOOP
+    -- USAGE follows every inheriting grant, so this also finds a login that inherits
+    -- brainfs_admin through a group role.
     RAISE EXCEPTION USING
       ERRCODE = '42501',
-      MESSAGE = format('brainfs: login role %s inherits brainfs_admin and would bypass workspace isolation. ', v_rec.rolname) || format('Run: REVOKE brainfs_admin FROM %1$I; GRANT brainfs_admin TO %1$I WITH INHERIT FALSE, SET TRUE;', v_rec.rolname);
+      MESSAGE = format('brainfs: login role %s inherits brainfs_admin, directly or through a group role, and would bypass workspace isolation. ', v_rec.rolname) || format('Grant it as GRANT brainfs_admin TO %1$I WITH INHERIT FALSE, SET TRUE; and revoke every inheriting grant on its path.', v_rec.rolname);
   END LOOP;
 
   -- 3. Schema access.
@@ -130,7 +146,7 @@ BEGIN
     FROM pg_catalog.pg_class c
     WHERE c.relnamespace = v_ns
       AND c.relkind IN ('r', 'p')
-      AND c.relname = ANY(v_k1 || ARRAY['fs_blobs', 'fs_blob_pins', 'fs_schema_migrations'])
+      AND c.relname = ANY(v_tenant_tables || ARRAY['fs_blobs', 'fs_blob_pins', 'fs_schema_migrations'])
       AND c.relowner <> v_admin_oid
   LOOP
     EXECUTE format('ALTER TABLE %I.%I OWNER TO brainfs_admin', v_schema, v_rec.relname);
@@ -164,20 +180,23 @@ BEGIN
   v_search_path := v_search_path || ', pg_temp';
 
   FOR v_rec IN
-    SELECT p.oid::regprocedure AS sig, p.proname, COALESCE(p.proacl, acldefault('f', p.proowner)) AS proacl
+    SELECT p.oid::regprocedure AS sig, p.proname, p.prosecdef, p.proconfig,
+           COALESCE(p.proacl, acldefault('f', p.proowner)) AS proacl
     FROM pg_catalog.pg_proc p
     WHERE p.pronamespace = v_ns
       AND (p.proname LIKE '\_brainfs\_definer\_%' OR p.proname = '_brainfs_assert_rls_consistent')
   LOOP
-    EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = %s', v_rec.sig, v_search_path);
+    IF NOT v_rec.prosecdef OR v_rec.proconfig IS DISTINCT FROM ARRAY['search_path=' || v_search_path] THEN
+      EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = %s', v_rec.sig, v_search_path);
+    END IF;
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_rec.sig);
-    FOR v_tbl IN
+    FOR v_role IN
       SELECT DISTINCT r.rolname
       FROM aclexplode(v_rec.proacl) a
       JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
       WHERE r.rolname NOT IN ('brainfs_app', 'brainfs_admin')
     LOOP
-      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', v_rec.sig, v_tbl);
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', v_rec.sig, v_role);
     END LOOP;
     IF v_rec.proname = '_brainfs_assert_rls_consistent' THEN
       EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC', v_rec.sig);
@@ -186,46 +205,82 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- 6. Migration ledger: readable and appendable by the migrating login only.
-  EXECUTE format('ALTER TABLE %I.fs_schema_migrations NO FORCE ROW LEVEL SECURITY', v_schema);
-  EXECUTE format('ALTER TABLE %I.fs_schema_migrations DISABLE ROW LEVEL SECURITY', v_schema);
-  EXECUTE format('REVOKE ALL ON TABLE %I.fs_schema_migrations FROM PUBLIC', v_schema);
+  -- 6. Migration ledger: every role may read it (it holds only version names, and the RPC
+  -- guard and a later migrate by another login must see the RLS row); only logins that ran
+  -- migrate may append to it. A table ALTER runs only when the state differs, so a repeated
+  -- migrate takes no ACCESS EXCLUSIVE lock.
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.relnamespace = v_ns AND c.relname = 'fs_schema_migrations'
+             AND (c.relrowsecurity OR c.relforcerowsecurity)) THEN
+    EXECUTE format('ALTER TABLE %I.fs_schema_migrations NO FORCE ROW LEVEL SECURITY', v_schema);
+    EXECUTE format('ALTER TABLE %I.fs_schema_migrations DISABLE ROW LEVEL SECURITY', v_schema);
+  END IF;
+  EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE %I.fs_schema_migrations FROM PUBLIC', v_schema);
+  EXECUTE format('GRANT SELECT ON TABLE %I.fs_schema_migrations TO PUBLIC', v_schema);
   EXECUTE format('GRANT SELECT, INSERT ON TABLE %I.fs_schema_migrations TO %I', v_schema, p_caller_role);
 
   -- 7. Tenant tables.
   FOR v_rec IN
-    SELECT c.oid, c.relname
+    SELECT c.oid, c.relname, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_class c
-    WHERE c.relnamespace = v_ns AND c.relkind IN ('r', 'p') AND c.relname = ANY(v_k1)
+    WHERE c.relnamespace = v_ns AND c.relkind IN ('r', 'p') AND c.relname = ANY(v_tenant_tables)
   LOOP
-    EXECUTE format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', v_schema, v_rec.relname);
-    IF v_admin_bypass THEN
+    -- Every ALTER and policy change runs only when the state differs: each one takes an
+    -- ACCESS EXCLUSIVE lock, and migrate runs at every boot.
+    IF NOT v_rec.relrowsecurity THEN
+      EXECUTE format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', v_schema, v_rec.relname);
+    END IF;
+    IF v_admin_bypass AND NOT v_rec.relforcerowsecurity THEN
       EXECUTE format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', v_schema, v_rec.relname);
-    ELSE
+    ELSIF NOT v_admin_bypass AND v_rec.relforcerowsecurity THEN
       EXECUTE format('ALTER TABLE %I.%I NO FORCE ROW LEVEL SECURITY', v_schema, v_rec.relname);
     END IF;
-    EXECUTE format('DROP POLICY IF EXISTS brainfs_workspace_isolation ON %I.%I', v_schema, v_rec.relname);
-    EXECUTE format(
-      'CREATE POLICY brainfs_workspace_isolation ON %I.%I '
-      'USING (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), '''')) '
-      'WITH CHECK (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), ''''))',
-      v_schema, v_rec.relname);
+    -- The permissive policy grants a row of the active workspace. The restrictive policy with
+    -- the same test is ANDed with every permissive policy, so another permissive policy on the
+    -- table (for example one a host added with USING (true)) cannot widen access.
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policy pol
+      WHERE pol.polrelid = v_rec.oid AND pol.polname = 'brainfs_workspace_isolation'
+        AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[0::oid]
+        AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = v_expr
+        AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = v_expr
+    ) THEN
+      EXECUTE format('DROP POLICY IF EXISTS brainfs_workspace_isolation ON %I.%I', v_schema, v_rec.relname);
+      EXECUTE format(
+        'CREATE POLICY brainfs_workspace_isolation ON %I.%I '
+        'USING (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), '''')) '
+        'WITH CHECK (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), ''''))',
+        v_schema, v_rec.relname);
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policy pol
+      WHERE pol.polrelid = v_rec.oid AND pol.polname = 'brainfs_workspace_isolation_strict'
+        AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[0::oid]
+        AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = v_expr
+        AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = v_expr
+    ) THEN
+      EXECUTE format('DROP POLICY IF EXISTS brainfs_workspace_isolation_strict ON %I.%I', v_schema, v_rec.relname);
+      EXECUTE format(
+        'CREATE POLICY brainfs_workspace_isolation_strict ON %I.%I AS RESTRICTIVE '
+        'USING (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), '''')) '
+        'WITH CHECK (workspace_id = NULLIF(pg_catalog.current_setting(''app.workspace_id'', true), ''''))',
+        v_schema, v_rec.relname);
+    END IF;
     EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM PUBLIC', v_schema, v_rec.relname);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I.%I TO brainfs_app', v_schema, v_rec.relname);
     IF p_caller_role <> 'brainfs_admin' THEN
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I.%I TO %I', v_schema, v_rec.relname, p_caller_role);
     END IF;
 
-    FOR v_tbl IN
+    FOR v_seq IN
       SELECT s.relname
       FROM pg_catalog.pg_depend d
       JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
       WHERE d.refobjid = v_rec.oid AND d.classid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
     LOOP
-      EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM PUBLIC', v_schema, v_tbl);
-      EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO brainfs_app', v_schema, v_tbl);
+      EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM PUBLIC', v_schema, v_seq);
+      EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO brainfs_app', v_schema, v_seq);
       IF p_caller_role <> 'brainfs_admin' THEN
-        EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO %I', v_schema, v_tbl, p_caller_role);
+        EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %I.%I TO %I', v_schema, v_seq, p_caller_role);
       END IF;
     END LOOP;
   END LOOP;
@@ -234,14 +289,18 @@ BEGIN
   -- workspaces, and a pin scope spans workspaces), and no role other than brainfs_admin keeps
   -- any table or column privilege. Only the _brainfs_definer_* helpers reach them.
   FOR v_glob IN
-    SELECT c.oid, c.relname
+    SELECT c.oid, c.relname, c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_class c
     WHERE c.relnamespace = v_ns AND c.relkind IN ('r', 'p') AND c.relname IN ('fs_blobs', 'fs_blob_pins')
   LOOP
-    EXECUTE format('ALTER TABLE %I.%I NO FORCE ROW LEVEL SECURITY', v_schema, v_glob.relname);
-    EXECUTE format('ALTER TABLE %I.%I DISABLE ROW LEVEL SECURITY', v_schema, v_glob.relname);
+    IF v_glob.relforcerowsecurity THEN
+      EXECUTE format('ALTER TABLE %I.%I NO FORCE ROW LEVEL SECURITY', v_schema, v_glob.relname);
+    END IF;
+    IF v_glob.relrowsecurity THEN
+      EXECUTE format('ALTER TABLE %I.%I DISABLE ROW LEVEL SECURITY', v_schema, v_glob.relname);
+    END IF;
     EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.%I FROM PUBLIC', v_schema, v_glob.relname);
-    FOR v_tbl IN
+    FOR v_role IN
       SELECT DISTINCT r.rolname
       FROM pg_catalog.pg_class c
       CROSS JOIN LATERAL (
@@ -256,7 +315,7 @@ BEGIN
       WHERE c.oid = v_glob.oid AND r.rolname <> 'brainfs_admin'
     LOOP
       -- A table-level REVOKE also removes every column-level grant of that role.
-      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.%I FROM %I', v_schema, v_glob.relname, v_tbl);
+      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE %I.%I FROM %I', v_schema, v_glob.relname, v_role);
     END LOOP;
   END LOOP;
 

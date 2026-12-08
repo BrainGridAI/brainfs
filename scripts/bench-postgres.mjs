@@ -955,7 +955,9 @@ async function runAlternatingAb(opts) {
       ? `${opts.searchChunks.toLocaleString()} indexed chunks`
       : `${opts.treeFiles.toLocaleString()} files`;
 
-    // Search mode always gates (default budget +10%); core mode gates when asked.
+    // Search mode always gates (default budget +10%); core mode gates when asked. BFS-9 K3
+    // applies the regression budget to each of S1, S2 and S3, plus the 250 ms ceiling on S2
+    // and S3; the gate before BFS-9 checked the S1 delta and the two ceilings only.
     const gatePct = opts.assertMaxRegressionPct ?? (opts.searchBench ? 10 : null);
     let gateMd = "";
     let gateError = null;

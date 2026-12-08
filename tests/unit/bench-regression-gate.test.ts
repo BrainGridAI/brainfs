@@ -89,11 +89,9 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
     expect(gate.passed).toBe(true);
     const w1 = gate.rows.find((r) => r.id === "W1");
     expect(w1?.deltaPct).toBeCloseTo(2.0, 5);
+    // Round 2 arrives reversed (W9 first): an index-based aggregation would pair W1 with W9
+    // and report about +80%, so this maximum proves aggregation by workload ID.
     expect(Math.max(...gate.rows.map((r) => r.deltaPct))).toBeCloseTo(2.0, 5);
-
-    // An index-based aggregation would pair W1 with W9 in round 2 and report about +80%.
-    const naive = c2[0];
-    expect(naive?.id).toBe("W9");
   });
 
   it("BFS-9 AC13.4: search S1..S3 within +10% and S2, S3 under 250 ms passes", () => {

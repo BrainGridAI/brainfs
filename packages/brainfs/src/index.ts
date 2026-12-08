@@ -87,7 +87,9 @@ export interface BrainFsOptions {
   withSearch?: boolean;
   /**
    * With `migrate: true`, enable Postgres 16+ workspace row-level security. Default
-   * `false`. Once enabled on a database it stays enabled on later migrations.
+   * `false`. Once enabled on a database it stays enabled on later migrations. Without
+   * `migrate: true`, open checks that row-level security is already on and fails with
+   * `invalid_argument` when it is not or when there is no Postgres backend.
    */
   withRls?: boolean;
 }

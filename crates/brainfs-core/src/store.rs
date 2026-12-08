@@ -163,9 +163,11 @@ BEGIN
     );
     for (idx, (version, sql)) in steps.iter().enumerate() {
         let tag = format!("$bfs_step_{idx}$");
-        debug_assert!(
-            !sql.contains(&tag),
-            "migration {version} contains its quote tag"
+        // Checked in release builds too: a migration that held its own quote tag would end
+        // the dollar quote early and run the rest of its text as top-level SQL.
+        assert!(
+            !sql.contains(&tag) && !sql.contains("$bfs_migrate$"),
+            "migration {version} contains a quote tag of the migration script"
         );
         out.push_str(&format!(
             "  IF NOT EXISTS (SELECT 1 FROM fs_schema_migrations WHERE version = '{version}') THEN
@@ -176,7 +178,11 @@ BEGIN
         ));
     }
     let rls_tag = "$bfs_step_rls$";
-    debug_assert!(!WORKSPACE_RLS_MIGRATION_SQL.contains(rls_tag));
+    assert!(
+        !WORKSPACE_RLS_MIGRATION_SQL.contains(rls_tag)
+            && !WORKSPACE_RLS_MIGRATION_SQL.contains("$bfs_migrate$"),
+        "the RLS migration contains a quote tag of the migration script"
+    );
     out.push_str(&format!(
         "  v_rls := EXISTS (SELECT 1 FROM fs_schema_migrations WHERE version = '{RLS_MIGRATION_VERSION}');
   IF {with_rls} OR v_rls THEN

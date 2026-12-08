@@ -499,7 +499,20 @@ async function exerciseKernos(fs: BrainFs, label: string): Promise<void> {
   const claims = await fs.claimPaths(`ac5-${label}`, [`flows/${label}/**`], 60);
   expect(claims.length).toBe(1);
   expect(claims.every((c) => c.workspaceId === "kernos")).toBe(true);
+  await expect(
+    fs.claimPaths(`ac5-${label}-other`, [`flows/${label}/a.txt`], 60),
+  ).rejects.toMatchObject({ code: "path_claimed" });
   expect(await fs.releaseClaim(claims[0]?.claimId ?? "", `ac5-${label}`)).toBe(true);
+
+  const del = fs.beginTurn({ sessionId: `ac5-${label}`, turnId: `del-${label}` });
+  await del.renameFile(`flows/${label}/b.txt`, `flows/${label}/c.txt`);
+  await del.deleteFile(`flows/${label}/big.bin`);
+  await del.commit(`ac5 delete ${label}`);
+  expect(await fs.statFile(`flows/${label}/big.bin`)).toBeNull();
+  expect((await fs.readFile(`flows/${label}/c.txt`)).toString("utf8")).toBe("bravo\n");
+  const deletedHistory = await fs.fileHistory(`flows/${label}/big.bin`);
+  expect(deletedHistory[0]?.op).toBe("delete");
+  expect(deletedHistory.every((r) => r.path === `flows/${label}/big.bin`)).toBe(true);
 
   const history = await fs.fileHistory("shared/config.json");
   expect(history.length).toBeGreaterThanOrEqual(2);
@@ -1129,6 +1142,141 @@ describe("BFS-9 Postgres row-level security", () => {
     });
   });
 
+  describe("Isolated container: unsafe roles, host policies, and repeated migrations", () => {
+    let hard: PgContainer;
+    const DB = "hard_a";
+    const su = (db: string) => superUrl(hard, db);
+    const migrateCli = (db: string, timeoutMs = 60_000) => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.BRAINFS_DATABASE_URL;
+      return spawnSync(CLI_BIN, ["--database-url", su(db), "migrate", "--with-rls"], {
+        encoding: "utf8",
+        env,
+        timeout: timeoutMs,
+      });
+    };
+
+    beforeAll(async () => {
+      hard = startPgContainer("brainfs-rls-hard");
+      await waitForPg(hard);
+      await sql(su("postgres"), `CREATE DATABASE ${DB}`);
+      await sql(su("postgres"), "CREATE DATABASE hard_off");
+      await sql(su("postgres"), `CREATE ROLE reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+    });
+
+    it("BFS-9 AC4.4: a brainfs_app with BYPASSRLS, or a login that inherits brainfs_admin through a group, blocks --with-rls", async () => {
+      const pgSu = su("postgres");
+      await sql(pgSu, "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+      await sql(pgSu, "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER BYPASSRLS");
+      const bypass = migrateCli(DB);
+      expect(bypass.status).not.toBe(0);
+      expect(bypass.stderr).toContain("ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS");
+      expect((await sql(su(DB), "SELECT to_regclass('fs_files') IS NULL AS clean"))[0]?.clean).toBe(
+        true,
+      );
+
+      await sql(pgSu, "ALTER ROLE brainfs_app NOBYPASSRLS");
+      await sql(pgSu, "CREATE ROLE bfs_group NOLOGIN INHERIT");
+      await sql(pgSu, "GRANT brainfs_admin TO bfs_group WITH INHERIT TRUE");
+      await sql(pgSu, `CREATE ROLE sneaky LOGIN PASSWORD '${PW}' NOSUPERUSER INHERIT`);
+      await sql(pgSu, "GRANT bfs_group TO sneaky WITH INHERIT TRUE");
+      const inherited = migrateCli(DB);
+      expect(inherited.status).not.toBe(0);
+      expect(inherited.stderr).toContain("login role sneaky inherits brainfs_admin");
+
+      await sql(pgSu, "REVOKE bfs_group FROM sneaky");
+      const ok = migrateCli(DB);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(JSON.parse(ok.stdout.trim().split("\n").pop() ?? "{}")).toMatchObject({
+        rlsEnabled: true,
+      });
+      await expectRlsOn(su(DB), CORE_K1_TABLES);
+    });
+
+    it("BFS-9 AC1.3: a host policy USING (true) on fs_files does not widen workspace isolation", async () => {
+      for (const ws of ["kernos", "rival"]) {
+        const fs = await BrainFs.open({ workspaceId: ws, databaseUrl: su(DB) });
+        await fs.writeFile("secret.txt", `${ws} secret\n`);
+      }
+      await sql(su(DB), "CREATE POLICY legacy_allow ON fs_files USING (true) WITH CHECK (true)");
+      await sql(su("postgres"), "GRANT brainfs_app TO reader WITH INHERIT FALSE, SET TRUE");
+      const policies = await sql(
+        su(DB),
+        "SELECT polname, polpermissive FROM pg_policy WHERE polrelid = 'fs_files'::regclass ORDER BY polname",
+      );
+      expect(policies).toEqual([
+        { polname: "brainfs_workspace_isolation", polpermissive: true },
+        { polname: "brainfs_workspace_isolation_strict", polpermissive: false },
+        { polname: "legacy_allow", polpermissive: true },
+      ]);
+      await withClient(roleUrl(hard, "reader", DB), async (c) => {
+        await c.query("BEGIN");
+        await c.query("SET LOCAL ROLE brainfs_app");
+        await c.query("SELECT set_config('app.workspace_id', 'kernos', true)");
+        const seen = await c.query("SELECT DISTINCT workspace_id FROM fs_files ORDER BY 1");
+        expect(seen.rows).toEqual([{ workspace_id: "kernos" }]);
+        await expectSqlState(
+          c.query(
+            "UPDATE fs_files SET workspace_id = 'rival' WHERE workspace_id = 'kernos' RETURNING 1",
+          ),
+          "42501",
+        );
+        await c.query("ROLLBACK");
+      });
+    });
+
+    it("BFS-9 AC4.1: a repeated --with-rls migrate needs no ACCESS EXCLUSIVE lock and any login reads the ledger", async () => {
+      await withClient(su(DB), async (holder) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT count(*) FROM fs_files");
+        // Before the change-only DDL, the migrate queued behind this open transaction.
+        const again = migrateCli(DB, 30_000);
+        expect(again.error, "migrate blocked on a table lock").toBeUndefined();
+        expect(again.status, again.stderr).toBe(0);
+        await holder.query("COMMIT");
+      });
+      const ledger = await sql(
+        roleUrl(hard, "reader", DB),
+        "SELECT version FROM fs_schema_migrations WHERE version = '20261207145519_workspace_rls'",
+      );
+      expect(ledger).toHaveLength(1);
+      await withClient(roleUrl(hard, "reader", DB), async (c) => {
+        await expectSqlState(
+          c.query("INSERT INTO fs_schema_migrations (version) VALUES ('forged')"),
+          "42501",
+        );
+      });
+    });
+
+    it("BFS-9 AC14.6: withRls without migrate needs a Postgres backend and a database that already has RLS", async () => {
+      const onDb = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su(DB),
+        withRls: true,
+      });
+      expect((await onDb.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
+
+      await BrainFs.open({ workspaceId: "kernos", databaseUrl: su("hard_off"), migrate: true });
+      const offErr = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su("hard_off"),
+        withRls: true,
+      }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(offErr?.code).toBe("invalid_argument");
+      expect(offErr?.message).toContain("row-level security is not enabled on this database");
+
+      const memErr = await BrainFs.open({ workspaceId: "kernos", withRls: true }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(memErr?.code).toBe("invalid_argument");
+      expect(memErr?.message).toContain("withRls needs a Postgres backend");
+    });
+  });
+
   describe("R2: store RPCs scope every transaction", () => {
     it("BFS-9 AC5.1: SDK over a superuser databaseUrl operates cleanly on kernos", async () => {
       await ensureMainFixture();
@@ -1323,7 +1471,7 @@ describe("BFS-9 Postgres row-level security", () => {
                   await t.writeFile("secret.txt", "overwrite", { expectedHash: "0".repeat(64) });
                   await t.commit("cas conflict");
                 })(),
-              ).rejects.toThrow();
+              ).rejects.toMatchObject({ code: "cas_conflict" });
             } else if (i % 4 === 1) {
               await rival.writeFile(`mux/r-${i}.txt`, `r${i}`);
             } else {

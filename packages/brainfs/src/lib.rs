@@ -38,6 +38,16 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+/// `withRls: true` without `migrate: true` asks for row-level security that a migration
+/// must already have enabled; opening without it would silently run unprotected.
+fn rls_not_enabled_error() -> BrainFsError {
+    BrainFsError::InvalidArgument(
+        "withRls is set but row-level security is not enabled on this database: \
+         run brainfs migrate --with-rls, or open with migrate: true"
+            .to_string(),
+    )
+}
+
 fn to_napi_err(err: BrainFsError) -> Error {
     let mut payload = json!({
         "code": err.code(),
@@ -1569,6 +1579,11 @@ impl NativeBrainFs {
             .max_bytes(cfg.max_bytes.unwrap_or(DEFAULT_WORKSPACE_MAX_BYTES));
 
         let has_postgres_backend = cfg.database_url.is_some() || db_query_cb.is_some();
+        if cfg.with_rls && !has_postgres_backend {
+            return Err(to_napi_err(BrainFsError::InvalidArgument(
+                "withRls needs a Postgres backend: pass databaseUrl or dbAdapter".to_string(),
+            )));
+        }
 
         if let Some(url) = &cfg.database_url {
             let pg = PostgresStore::connect(url).map_err(to_napi_err)?;
@@ -1579,6 +1594,8 @@ impl NativeBrainFs {
                 })
                 .await
                 .map_err(to_napi_err)?;
+            } else if cfg.with_rls && !pg.is_rls_enabled().await.map_err(to_napi_err)? {
+                return Err(to_napi_err(rls_not_enabled_error()));
             }
             let store_arc: Arc<dyn BrainFsStore> = Arc::new(pg);
             builder = builder.store(store_arc);
@@ -1592,6 +1609,19 @@ impl NativeBrainFs {
                     })
                     .await
                     .map_err(to_napi_err)?;
+            } else if cfg.with_rls {
+                let rows = adapter_store
+                    .query_rows("SELECT _brainfs_assert_rls_consistent() AS rls", vec![])
+                    .await
+                    .map_err(to_napi_err)?;
+                let enabled = rows
+                    .first()
+                    .and_then(|r| r.get("rls"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !enabled {
+                    return Err(to_napi_err(rls_not_enabled_error()));
+                }
             }
             let store_arc: Arc<dyn BrainFsStore> = Arc::new(adapter_store);
             builder = builder.store(store_arc);
