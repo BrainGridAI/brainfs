@@ -125,6 +125,14 @@ impl<T: Clone> ReconcileTreeCache<T> {
         }
     }
 
+    /// Forgets the tree and the failure when `idle` (no reconcile task runs).
+    fn release_if(&mut self, idle: bool) {
+        if idle {
+            self.tree = None;
+            self.failure = None;
+        }
+    }
+
     /// Keeps the result of a fetch for the next tasks.
     fn record(&mut self, fetched: &Result<T, String>, now: tokio::time::Instant) {
         match fetched {
@@ -1145,6 +1153,7 @@ impl WorkspaceStagingDaemon {
                         Self::finish_reconcile_locked(&mut st, &path_owned)
                     };
                     if !again {
+                        daemon.release_reconcile_tree_if_idle().await;
                         return;
                     }
                     wait = DEFERRED_RECONCILE_RETRY_MIN;
@@ -2342,6 +2351,20 @@ impl WorkspaceStagingDaemon {
         self.set_head_commit_id(snap.head_commit_id);
         drop(base);
         Ok(())
+    }
+
+    /// After the last reconcile task ends, drops the shared tree, so an idle mount holds no copy of
+    /// the whole tree. A task that starts later fetches a new one.
+    async fn release_reconcile_tree_if_idle(&self) {
+        let mut cache = self.reconcile_tree.lock().await;
+        let idle = self
+            .path_io
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconcile_running
+            .is_empty();
+        cache.release_if(idle);
     }
 
     /// A full tree at or past the head. Tasks take turns: the first one fetches, and the others
@@ -5565,6 +5588,12 @@ mod tests {
         assert!(cache.failure.is_none());
         assert_eq!(cache.reuse(7, at, head_of), Some(Ok(7)));
         assert!(cache.reuse(8, at, head_of).is_none());
+        // While a task runs the tree stays; after the last one ends, the mount holds no copy.
+        cache.release_if(false);
+        assert!(cache.tree.is_some());
+        cache.release_if(true);
+        assert!(cache.tree.is_none() && cache.failure.is_none());
+        assert!(cache.reuse(7, at, head_of).is_none());
     }
 
     #[test]
