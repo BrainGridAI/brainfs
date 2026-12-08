@@ -339,18 +339,22 @@ export function createCleanupTracker() {
     const entry = active.get(id);
     if (!entry) return Promise.resolve();
     if (!entry.promise) {
-      entry.promise = (async () => {
+      const runPromise = (async () => {
+        await Promise.resolve();
         try {
           await entry.fn();
           active.delete(id);
           syncFailureStats();
           if (entry.counterKey) stats[entry.counterKey] += 1;
         } catch (err) {
-          entry.promise = null;
+          if (entry.promise === runPromise) {
+            entry.promise = null;
+          }
           entry.lastError = err instanceof Error ? err.message : String(err);
           syncFailureStats();
         }
       })();
+      entry.promise = runPromise;
     }
     return entry.promise;
   }

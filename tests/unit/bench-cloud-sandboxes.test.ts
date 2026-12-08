@@ -838,6 +838,30 @@ appendFileSync(logFile, JSON.stringify(entries) + "\\n");
     expect(cleanup.stats.failed).toBe(0);
     expect(cleanup.stats.errors).toEqual([]);
 
+    // Synchronous throw on first release also resets entry.promise cleanly and recovers in drainAll
+    const syncCleanup = mod.createCleanupTracker();
+    let syncAttempts = 0;
+    const releaseSync = syncCleanup.register(
+      "sync-transient-resource",
+      () => {
+        syncAttempts += 1;
+        if (syncAttempts === 1) {
+          throw new Error("synchronous transient error");
+        }
+      },
+      "tunnelsStopped",
+    );
+    await releaseSync();
+    expect(syncAttempts).toBe(1);
+    expect(syncCleanup.stats.pending).toBe(1);
+    expect(syncCleanup.stats.failed).toBe(1);
+    await syncCleanup.drainAll();
+    expect(syncAttempts).toBe(2);
+    expect(syncCleanup.stats.tunnelsStopped).toBe(1);
+    expect(syncCleanup.stats.pending).toBe(0);
+    expect(syncCleanup.stats.failed).toBe(0);
+    expect(syncCleanup.stats.errors).toEqual([]);
+
     // 2. ensureReleaseNativeAddon invokes cargo build in the candidate worktree and never copies from another checkout
     const scratch = mkdtempSync(join(tmpdir(), "brainfs-addon-fresh-"));
     try {
