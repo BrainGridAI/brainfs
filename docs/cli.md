@@ -25,8 +25,7 @@ install -m 0755 brainfs-linux-x86_64-musl /usr/local/bin/brainfs
 ```
 
 The check works with GNU and BusyBox `sha256sum`. On macOS, use `shasum -a 256 -c -` in its place.
-Add a tag such as `v0.1.0` after `download` for a given release. While the repository is private,
-`gh` must be signed in to an account that can read it.
+Add a tag such as `v0.1.0` after `download` for a given release.
 
 Linux arm64 has no CLI asset yet: build it with
 `cargo zigbuild --release --locked -p brainfs-cli --target aarch64-unknown-linux-musl`.
