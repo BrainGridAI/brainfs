@@ -8,6 +8,7 @@
 
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,8 +29,16 @@ function machine(platform: string, arch: string, libc: string): MachineDescripti
   return { platform, arch, musl: libc === "musl" };
 }
 
+const nodeRequire = createRequire(import.meta.url);
+
+/** The error Node's own `require` throws for a module that is not there, as the loader sees it. */
 function moduleNotFound(id: string): Error {
-  return Object.assign(new Error(`Cannot find module '${id}'`), { code: "MODULE_NOT_FOUND" });
+  try {
+    nodeRequire(id);
+  } catch (err) {
+    return err as Error;
+  }
+  throw new Error(`${id} resolves in this checkout, so it cannot stand for a missing module`);
 }
 
 /** A loader context with no local build and the given installed packages. */

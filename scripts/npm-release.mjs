@@ -8,7 +8,8 @@
 //   node scripts/npm-release.mjs plan [--held a,b]        print the packages to publish, platform packages first
 //   node scripts/npm-release.mjs publish                  npm publish each package npm does not hold yet
 //   node scripts/npm-release.mjs cli-assets <in> <out>    name the CLI binaries for the release and write SHA256SUMS
-//   node scripts/npm-release.mjs targets                  print the native and CLI target lists as JSON
+//   node scripts/npm-release.mjs targets                  print the native and CLI target lists, and the files
+//                                                         stamp copies from the repository root, as JSON
 //
 // Every command takes --root <dir> (default: the current directory).
 // publish adds --provenance only when NPM_PROVENANCE=true: npm refuses provenance from a private
@@ -239,7 +240,9 @@ function main(argv) {
       return;
     }
     case "targets":
-      process.stdout.write(`${JSON.stringify({ native: NATIVE_TARGETS, cli: CLI_ASSETS })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ native: NATIVE_TARGETS, cli: CLI_ASSETS, shipped: SHIPPED_FROM_ROOT })}\n`,
+      );
       return;
     case "publish":
       return publish(root);

@@ -80,18 +80,24 @@ cpSync(join(ROOT, "packages/brainfs/npm"), join(stageMain, "npm"), {
   recursive: true,
   filter: (src) => !src.endsWith(".node"),
 });
-for (const file of ["README.md", "LICENSE", "docs/assets/logo.png"]) {
-  if (existsSync(join(ROOT, file))) {
-    mkdirSync(dirname(join(stage, file)), { recursive: true });
-    copyFileSync(join(ROOT, file), join(stage, file));
+// The files stamp copies into the main package come from the release script's own list.
+const releaseScript = join(ROOT, "scripts/npm-release.mjs");
+const { shipped: shippedFromRoot } = JSON.parse(
+  run(process.execPath, [releaseScript, "--root", ROOT, "targets"], ROOT),
+);
+for (const file of shippedFromRoot) {
+  if (!existsSync(join(ROOT, file))) {
+    fail(`${file} is missing at the repository root ${ROOT}`);
   }
+  mkdirSync(dirname(join(stage, file)), { recursive: true });
+  copyFileSync(join(ROOT, file), join(stage, file));
 }
 const platformDir = join(stageMain, "npm", target);
 if (!existsSync(join(platformDir, "package.json"))) {
   fail(`no platform package for ${target}`);
 }
 copyFileSync(addon, join(platformDir, `brainfs.${target}.node`));
-run(process.execPath, [join(ROOT, "scripts/npm-release.mjs"), "--root", stage, "stamp"], ROOT);
+run(process.execPath, [releaseScript, "--root", stage, "stamp"], ROOT);
 
 // 2. Both tarballs.
 const tarballs = join(work, "tarballs");
@@ -142,9 +148,11 @@ const strayNodeFiles = nodeFiles(installedMain);
 if (strayNodeFiles.length > 0) {
   fail(`the installed main package holds ${strayNodeFiles.join(", ")}`);
 }
-const shipped = ["README.md", "LICENSE", "docs/assets/logo.png"].filter((f) =>
-  existsSync(join(installedMain, f)),
-);
+const shipped = shippedFromRoot.filter((f) => existsSync(join(installedMain, f)));
+const notShipped = shippedFromRoot.filter((f) => !shipped.includes(f));
+if (notShipped.length > 0) {
+  fail(`the installed main package lacks ${notShipped.join(", ")}`);
+}
 
 process.stdout.write(
   `${JSON.stringify({

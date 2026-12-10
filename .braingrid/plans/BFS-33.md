@@ -314,12 +314,12 @@ Scenario: The PR workflow and the release workflow run the same checks
 
 - `@braingrid/brainfs` is the package name, set by the rename PR of the coordinator's other
   worker. Checked: the coordinator's task; the PR was not open at plan time (Proof needs).
-- npm provenance needs a public source repository; `BrainGridAI/brainfs` is private today.
-  Checked: `gh repo view` says PRIVATE, and brainfsm's publish failed with npm error 422
-  "Unsupported GitHub Actions source repository visibility: private". The release publishes
-  without provenance while the repository is private (D6).
+- npm provenance needs a public source repository, and `BrainGridAI/brainfs` is public now, so
+  the release publishes with provenance (D6). Checked: brainfsm's publish from a private
+  repository failed with npm error 422 "Unsupported GitHub Actions source repository visibility:
+  private"; `gh repo view` said PRIVATE at plan time and PUBLIC during the build.
 - npm Trusted Publishing is configured per package, and a package must exist on npm before it
-  can have a trusted publisher. Checked: the coordinator's task. Q3 holds the first-publish step.
+  can have a trusted publisher. Checked: the coordinator's task. D11 holds the first-publish step.
 - `cargo-zigbuild` cross-builds the Linux addons from one host. Checked: at plan time,
   `cargo zigbuild -p brainfs-napi --target x86_64-unknown-linux-gnu.2.17` built an addon whose
   newest symbol is `GLIBC_2.17`, and the `x86_64-unknown-linux-musl` addon built with
@@ -350,9 +350,11 @@ Scenario: The PR workflow and the release workflow run the same checks
   (`github.event.repository.private == false`), so the release works while the repository is
   private and gains provenance when it goes public. Supersedes Q2. Decided: the coordinator
   ("Make provenance conditional: pass --provenance only when the repository is public").
-- **Q3** (open): Create the six npm packages before the first release so each can get a trusted
-  publisher. Recommendation: Nico publishes a 0.0.0 placeholder of each by hand, sets the trusted
-  publisher, then publishes the release. Act: Nico's.
+- **D11** (made, closes Q3): Nico publishes a 0.0.0 placeholder of each of the six packages from
+  his laptop, then adds a trusted publisher (`BrainGridAI/brainfs`, `release.yml`, environment
+  `npm`) to each. The release publishes through Trusted Publishing only, with no npm token; a
+  token fallback (D10) was proposed and withdrawn. Decided: the coordinator ("Nico publishes a
+  0.0.0 placeholder of all 6 package names from his laptop ... So release.yml uses OIDC only").
 
 ## Technical design
 
@@ -439,13 +441,15 @@ none.
 
 ### Rollout
 
-Nico's steps, after the merge (no agent step):
+Nico's steps, after the merge (the agent created the `npm` environment during the build, limited
+to `v*` tags):
 
 1. Publish a placeholder of each of the six packages and add a trusted publisher for
-   `BrainGridAI/brainfs`, workflow `release.yml`, environment `npm` (Q3). Check: each package page
-   lists the publisher.
-2. Create the `npm` environment in the repository settings. Check: it is listed.
-3. Publish release `v0.1.0`. Check: `npm view @braingrid/brainfs@0.1.0 optionalDependencies`
+   `BrainGridAI/brainfs`, workflow `release.yml`, environment `npm` (D11). Check: each package
+   page lists the publisher.
+2. Confirm the `npm` environment. Check: `gh api repos/BrainGridAI/brainfs/environments/npm`
+   answers, with the `v*` tag policy.
+3. Publish release `v0.1.0` on a commit of `main`. Check: `npm view @braingrid/brainfs@0.1.0 optionalDependencies`
    lists 5 packages, and the release lists 4 assets. Stop: a failed job; re-run it, published
    packages are skipped.
 

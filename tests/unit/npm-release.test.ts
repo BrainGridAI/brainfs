@@ -150,6 +150,7 @@ describe("BFS-33 AC5: The loader, the package directories, the build matrix and 
     const scriptTargets = JSON.parse(release(["targets"]).stdout) as {
       native: string[];
       cli: Record<string, string>;
+      shipped: string[];
     };
     const publishList = release(["plan", "--held", ""])
       .stdout.trim()
@@ -167,6 +168,11 @@ describe("BFS-33 AC5: The loader, the package directories, the build matrix and 
     expect(publishList).toEqual(K1);
     // The CLI targets of the build matrix are the ones the release names (K3).
     expect(scriptTargets.cli).toEqual(K3);
+    // The smoke stages the files stamp copies from this one list (npm-smoke.mjs reads it).
+    expect(scriptTargets.shipped).toEqual(["README.md", "LICENSE", "docs/assets/logo.png"]);
+    expect(readFileSync(join(REPO_ROOT, "scripts/npm-smoke.mjs"), "utf8")).not.toContain(
+      '"docs/assets/logo.png"',
+    );
     expect(build.filter((r) => r.cli === "true").map((r) => r.target)).toEqual(Object.keys(K3));
     // Each platform package has a literal require, so bundlers and file tracers can see it.
     for (const pkg of PLATFORM) {
