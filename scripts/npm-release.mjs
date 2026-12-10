@@ -16,7 +16,14 @@
 // repository, so release.yml sets it only while the repository is public.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +44,7 @@ const CLI_ASSETS = {
 };
 
 const MAIN_DIR = "packages/brainfs";
+const MAIN_PACKAGE = "@braingrid/brainfs";
 
 /** Files the main package ships from the repository root; the README logo loads from the package (jsDelivr). */
 const SHIPPED_FROM_ROOT = ["README.md", "LICENSE", "docs/assets/logo.png"];
@@ -174,7 +182,39 @@ function publishArgs(env = process.env) {
   return args;
 }
 
+/**
+ * What `stage-native` and `stamp` leave behind, checked before any npm call: npm publishes a
+ * package whose `files` entry is missing, and a published version can never be replaced.
+ */
+function unstaged(root) {
+  const manifest = mainManifest(root);
+  const problems = [];
+  for (const target of NATIVE_TARGETS) {
+    const addon = join(platformDir(root, target), `brainfs.${target}.node`);
+    if (!existsSync(addon) || statSync(addon).size === 0) {
+      problems.push(`no staged addon for ${target} (run stage-native)`);
+    }
+  }
+  const optional = manifest.optionalDependencies ?? {};
+  for (const target of NATIVE_TARGETS) {
+    const name = readJson(join(platformDir(root, target), "package.json")).name;
+    if (optional[name] !== manifest.version) {
+      problems.push(`${MAIN_PACKAGE} does not list ${name}@${manifest.version} (run stamp)`);
+    }
+  }
+  for (const file of ["dist/index.js", ...SHIPPED_FROM_ROOT]) {
+    if (!existsSync(join(root, MAIN_DIR, file))) {
+      problems.push(`${MAIN_PACKAGE} lacks ${file}`);
+    }
+  }
+  return problems;
+}
+
 function publish(root) {
+  const problems = unstaged(root);
+  if (problems.length > 0) {
+    fail(`not ready to publish, nothing was published: ${problems.join("; ")}`);
+  }
   const plan = publishPlan(root, heldOnNpm(root));
   if (plan.length === 0) {
     process.stdout.write("npm already holds every package at this version\n");

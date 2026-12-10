@@ -56,6 +56,7 @@ function context(
       if (id in installed) return installed[id];
       throw moduleNotFound(id);
     },
+    packageInstalled: (id) => id in installed,
   };
 }
 
@@ -137,12 +138,30 @@ describe("BFS-33 AC1: Each supported machine maps to its own platform package", 
     ctx.requireModule = () => {
       throw moduleNotFound(missingFile);
     };
+    ctx.packageInstalled = () => true;
     expect(() => loadNativeModuleFrom(ctx)).toThrow(missingFile);
     try {
       loadNativeModuleFrom(ctx);
     } catch (err) {
       expect(err).not.toBeInstanceOf(BrainFsSdkError);
     }
+  });
+
+  it("BFS-33 R2: under Yarn Plug'n'Play, a platform package npm skipped is native_binary_missing", () => {
+    const m = machine("linux", "x64", "glibc");
+    const ctx = context(m, {});
+    // The error Yarn 4.5 PnP throws for an optional platform package it did not install
+    // (captured from a real project: esbuild requiring @esbuild/linux-x64 on macOS).
+    ctx.requireModule = () => {
+      throw Object.assign(
+        new Error(
+          "Required unplugged package missing from disk. This may happen when switching branches without running installs (unplugged packages must be fully materialized on disk to work).",
+        ),
+        { code: "MODULE_NOT_FOUND", pnpCode: "QUALIFIED_PATH_RESOLUTION_FAILED" },
+      );
+    };
+    expect(() => loadNativeModuleFrom(ctx)).toThrow(BrainFsSdkError);
+    expect(() => loadNativeModuleFrom(ctx)).toThrow("install @braingrid/brainfs-linux-x64-gnu");
   });
 
   it("BFS-33 R2: an addon that fails to load passes its own error through", () => {

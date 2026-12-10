@@ -413,13 +413,18 @@ export interface NativeLoadContext {
   localCandidates: string[];
   exists: (path: string) => boolean;
   requireModule: (id: string) => unknown;
+  /** True when the package's own `package.json` resolves: the package is on disk. */
+  packageInstalled: (id: string) => boolean;
 }
 
-/** True when `err` says that `id` itself cannot be resolved, not a file or module inside it. */
-function isPackageNotFound(err: unknown, id: string): boolean {
+/**
+ * True when loading `id` failed because the package itself is not installed, not a file inside
+ * it. Node says "Cannot find module" and Yarn Plug'n'Play "Required unplugged package missing
+ * from disk", both with code MODULE_NOT_FOUND, so the test is whether the package resolves.
+ */
+function isPackageNotFound(err: unknown, id: string, ctx: NativeLoadContext): boolean {
   const code = (err as { code?: unknown } | null)?.code;
-  const message = err instanceof Error ? err.message : "";
-  return code === "MODULE_NOT_FOUND" && message.startsWith(`Cannot find module '${id}'`);
+  return code === "MODULE_NOT_FOUND" && !ctx.packageInstalled(id);
 }
 
 /**
@@ -445,7 +450,7 @@ export function loadNativeModuleFrom(ctx: NativeLoadContext): NativeModule {
   try {
     return ctx.requireModule(packageName) as NativeModule;
   } catch (err) {
-    if (isPackageNotFound(err, packageName)) {
+    if (isPackageNotFound(err, packageName, ctx)) {
       throw new BrainFsSdkError(
         "native_binary_missing",
         `brainfs native addon for ${target} is not installed: install ${packageName}, an optional dependency of @braingrid/brainfs. Reinstall without --no-optional or --omit=optional, and with a lockfile made on a ${target} machine or one that lists it; in a bundled app, keep @braingrid/brainfs external. In a checkout of the brainfs repository, run \`pnpm build\`.`,
@@ -488,6 +493,14 @@ export function loadNativeModule(): NativeModule {
     ],
     exists: existsSync,
     requireModule: requirePlatformPackage,
+    packageInstalled: (id) => {
+      try {
+        req.resolve(`${id}/package.json`);
+        return true;
+      } catch {
+        return false;
+      }
+    },
   });
   return cachedNative;
 }

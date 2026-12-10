@@ -96,6 +96,29 @@ function repoCopy(name: string): string {
 }
 
 /**
+ * A repository copy as the publish job leaves it before `publish`: the SDK built, every addon
+ * staged by the real `stage-native`, and the main manifest stamped by the real `stamp`.
+ */
+function readyCopy(name: string): string {
+  const root = repoCopy(name);
+  writeFileSync(join(root, "packages/brainfs/dist/index.js"), "export {};\n");
+  for (const file of ["README.md", "LICENSE", "docs/assets/logo.png"]) {
+    mkdirSync(join(root, file, ".."), { recursive: true });
+    cpSync(join(REPO_ROOT, file), join(root, file));
+  }
+  const addons = join(work, `${name}-addons`);
+  mkdirSync(addons, { recursive: true });
+  for (const t of K1) {
+    writeFileSync(join(addons, `brainfs.${t}.node`), `addon for ${t}\n`);
+  }
+  for (const step of [["stage-native", addons], ["stamp"]]) {
+    const res = release(step, { root });
+    expect(res.status, `${step[0]}: ${res.stderr}`).toBe(0);
+  }
+  return root;
+}
+
+/**
  * A fake `npm` on PATH. `view <name>@<v> version` answers from FAKE_NPM_HELD (comma list), with
  * E404 for the rest, or fails with FAKE_NPM_VIEW_ERROR; `publish` logs the package and its args.
  */
@@ -281,7 +304,7 @@ describe("BFS-33 AC8: The publish plan puts the platform packages first and skip
     ["AC8.4", [...PLATFORM, MAIN], []],
   ];
   it.each(rows)("BFS-33 %s: npm holds %j", (id, held, plan) => {
-    const root = repoCopy(`publish-${id}`);
+    const root = readyCopy(`publish-${id}`);
     const npm = fakeNpm(`publish-${id}`);
     const env = { PATH: `${npm.bin}:${process.env.PATH}`, FAKE_NPM_HELD: held.join(",") };
 
@@ -295,7 +318,7 @@ describe("BFS-33 AC8: The publish plan puts the platform packages first and skip
   });
 
   it("BFS-33 R7: an npm view failure other than E404 stops the release before any publish", () => {
-    const root = repoCopy("publish-view-error");
+    const root = readyCopy("publish-view-error");
     const npm = fakeNpm("publish-view-error");
     const res = release(["publish"], {
       root,
@@ -303,6 +326,44 @@ describe("BFS-33 AC8: The publish plan puts the platform packages first and skip
     });
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("the publish plan is unknown");
+    expect(published(npm.log)).toEqual([]);
+  });
+
+  const unready: Array<[string, (root: string) => void, string]> = [
+    [
+      "an addon stage-native did not stage",
+      (root) => rmSync(join(root, "packages/brainfs/npm/darwin-x64/brainfs.darwin-x64.node")),
+      "no staged addon for darwin-x64",
+    ],
+    [
+      "an empty addon",
+      (root) =>
+        writeFileSync(
+          join(root, "packages/brainfs/npm/linux-x64-musl/brainfs.linux-x64-musl.node"),
+          "",
+        ),
+      "no staged addon for linux-x64-musl",
+    ],
+    [
+      "a main manifest stamp did not stamp",
+      (root) =>
+        cpSync(
+          join(REPO_ROOT, "packages/brainfs/package.json"),
+          join(root, "packages/brainfs/package.json"),
+        ),
+      "does not list @braingrid/brainfs-linux-x64-gnu@0.1.0",
+    ],
+  ];
+  it.each(
+    unready,
+  )("BFS-33 R5: publish refuses %s and publishes nothing", (label, spoil, message) => {
+    const root = readyCopy(`unready-${label.replace(/\W+/g, "-")}`);
+    spoil(root);
+    const npm = fakeNpm(`unready-${label.replace(/\W+/g, "-")}`);
+    const res = release(["publish"], { root, env: { PATH: `${npm.bin}:${process.env.PATH}` } });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("not ready to publish, nothing was published");
+    expect(res.stderr).toContain(message);
     expect(published(npm.log)).toEqual([]);
   });
 
@@ -373,10 +434,22 @@ describe("BFS-33 AC9: The release workflow publishes through Trusted Publishing,
     expect(publishJob).toMatch(
       /NPM_PROVENANCE: .+\n\s+run: node scripts\/npm-release\.mjs publish\n/,
     );
+    // The addons are downloaded and staged, and the manifest stamped, before the publish.
+    const order = [
+      "pattern: native-*",
+      "run: node scripts/npm-release.mjs stage-native native",
+      "run: node scripts/npm-release.mjs stamp",
+      "run: node scripts/npm-release.mjs publish",
+    ].map((step) => publishJob.indexOf(step));
+    expect(
+      order.every((at) => at >= 0),
+      `publish job steps at ${order}`,
+    ).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
     // The job that holds the OIDC token installs no dependency.
     expect(publishJob).not.toMatch(/pnpm|npm ci|npm install (?!--global npm@)/);
 
-    const root = repoCopy(`provenance-${id}`);
+    const root = readyCopy(`provenance-${id}`);
     const npm = fakeNpm(`provenance-${id}`);
     const res = release(["publish"], {
       root,
