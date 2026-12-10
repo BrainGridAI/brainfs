@@ -143,6 +143,12 @@ describe("BFS-15 blob pins migration on the Postgres stores", () => {
         await q(`CREATE DATABASE ${dbName}`);
         const url = databaseUrl.replace(/\/[^/?]+(\?|$)/, `/${dbName}$1`);
         const db = new pg.Pool({ connectionString: url, max: 8 });
+        // db.end() resolves before each idle socket closes, so the DROP ... WITH (FORCE) below
+        // can end a closing backend (57P01). The pool re-emits that as "error"; with no
+        // listener it is an uncaught exception that fails the whole run.
+        db.on("error", (err: Error & { code?: string }) => {
+          if (err.code !== "57P01") throw err;
+        });
         try {
           await db.query(coreSql);
           await db.query(perfSql);
