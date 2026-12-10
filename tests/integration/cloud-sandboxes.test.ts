@@ -27,6 +27,7 @@ import { BrainFs } from "brainfs";
 import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
 import { ModalClient } from "modal";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { modalSandboxBackend } from "./helpers/modal-sandbox-backend.js";
 import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
 import {
   DOCKER_ENV,
@@ -1328,6 +1329,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
       });
 
       try {
+        // The sandbox id shows the backend: modal >= 0.11.0 creates on Modal's new one.
+        expect(modalSandboxBackend(sb.sandboxId)).toBe("new");
+
         await sb.filesystem.copyFromLocal(LINUX_MUSL_BRAINFS_BIN, "/usr/local/bin/brainfs");
         const chmodProc = await sb.exec(["chmod", "0755", "/usr/local/bin/brainfs"]);
         expect(await chmodProc.wait()).toBe(0);
@@ -1645,6 +1649,9 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
               read1_4k_warm: { p50: number };
               write1_4k_durable_flush: { p50: number };
             };
+            volumeCrossSandbox: {
+              reloadVolumes: { windowMs: number; calls: number; error: string | null };
+            };
           };
         };
 
@@ -1684,6 +1691,11 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
           }),
         );
 
+        // Every benchmark sandbox ran on Modal's new backend (the id form shows it).
+        expect(report.resources.modalSandboxIds.map(modalSandboxBackend)).toEqual(
+          report.resources.modalSandboxIds.map(() => "new"),
+        );
+
         expect(report.brainfsHost.warmOpenTurnMs.p50).toBeGreaterThan(0);
         expect(report.brainfsHost.read1_4k.p50).toBeGreaterThan(0);
         expect(report.brainfsHost.write1_4k.p50).toBeGreaterThan(0);
@@ -1708,6 +1720,10 @@ describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", (
         expect(report.modal.inSandboxBrainfsAutoSync.write1_4k_durable_flush.p50).toBeGreaterThan(
           0,
         );
+        // modal >= 0.11.0: Sandbox B reloads its Volumes in the cross-sandbox handoff phase.
+        expect(report.modal.volumeCrossSandbox.reloadVolumes.windowMs).toBe(3_000);
+        expect(report.modal.volumeCrossSandbox.reloadVolumes.calls).toBeGreaterThan(0);
+        expect(report.modal.volumeCrossSandbox.reloadVolumes.error).toBeNull();
       } finally {
         modalVerifyClient?.close();
         rmSync(scratch, { recursive: true, force: true });

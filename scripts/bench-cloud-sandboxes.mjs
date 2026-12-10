@@ -109,7 +109,8 @@ export function printHelp(writeFn = (text) => process.stdout.write(text)) {
       "  --iters <N>           Timed single-file iterations per operation (default: 5)",
       "  --warmup <N>          Untimed warmup iterations per operation (default: 1)",
       "  --batch-iters <N>     Timed 100-file batch iterations per operation (default: 3)",
-      "  --modal-poll-ms <MS>  Modal Volume cross-sandbox poll window in ms (default: 6000)",
+      "  --modal-poll-ms <MS>  Modal Volume cross-sandbox poll window in ms (default: 6000);",
+      "                        the reloadVolumes() phase polls for twice this window",
       "  --only <s1,s2>        Comma-separated subset of brainfsHost,coLocatedMount,vercel,modal",
       "  --skip-snapshot       Skip Vercel sandbox.snapshot() + restore handoff measurement",
       "  --db-url <URL>        Migrate schema on an existing PostgreSQL URL and delete created kernos-* benchmark workspaces on exit",
@@ -2167,6 +2168,17 @@ async function main() {
         }
         results.modal.gatewayHttpsRttMs = JSON.parse((await mHealthP.stdout.readText()).trim());
 
+        // Where Modal placed this sandbox: the region, cloud and kernel the figures come from.
+        const mRuntimeP = await msb.exec([
+          "python3",
+          "-c",
+          "import json,os,platform; print(json.dumps({'region':os.environ.get('MODAL_REGION'),'cloudProvider':os.environ.get('MODAL_CLOUD_PROVIDER'),'kernel':platform.release()}))",
+        ]);
+        if ((await mRuntimeP.wait()) !== 0) {
+          throw new Error(`Modal runtime probe failed: ${await mRuntimeP.stderr.readText()}`);
+        }
+        results.modal.runtime = JSON.parse((await mRuntimeP.stdout.readText()).trim());
+
         const pLocal = await msb.exec([
           "python3",
           "/tmp/bench_guest.py",
@@ -2247,16 +2259,50 @@ async function main() {
         results.resources.modalSandboxIds.push(msb2.sandboxId);
         const secondSandboxBootMs = formatLatencyMs(performance.now() - sb2BootT0);
 
-        let visibleWhileAlive = false;
-        const pollStart = performance.now();
-        while (performance.now() - pollStart < opts.modalPollMs) {
+        const volumeFileVisibleInSandboxB = async (fileName, expected) => {
           const chk = await msb2.exec([
             "sh",
             "-lc",
-            "test -f /mnt/vol/handoff.txt && cat /mnt/vol/handoff.txt",
+            `test -f /mnt/vol/${fileName} && cat /mnt/vol/${fileName}`,
           ]);
-          if ((await chk.wait()) === 0 && (await chk.stdout.readText()) === "modal-vol-handoff\n") {
+          return (await chk.wait()) === 0 && (await chk.stdout.readText()) === expected;
+        };
+
+        let visibleWhileAlive = false;
+        const pollStart = performance.now();
+        while (performance.now() - pollStart < opts.modalPollMs) {
+          if (await volumeFileVisibleInSandboxB("handoff.txt", "modal-vol-handoff\n")) {
             visibleWhileAlive = true;
+            break;
+          }
+          await sleep(250);
+        }
+        const propagationWaitMs = formatLatencyMs(performance.now() - pollStart);
+
+        // modal >= 0.11.0 has sandbox.reloadVolumes(). A second file measures how long a write
+        // takes to reach the running Sandbox B when B reloads its Volumes before every poll.
+        const pVolWriteReload = await msb.exec([
+          "sh",
+          "-lc",
+          "printf 'modal-vol-reload\\n' > /mnt/vol/reload.txt && sync /mnt/vol/reload.txt && sync -f /mnt/vol",
+        ]);
+        if ((await pVolWriteReload.wait()) !== 0) {
+          throw new Error(await pVolWriteReload.stderr.readText());
+        }
+        const reloadWindowMs = opts.modalPollMs * 2;
+        let visibleAfterReload = false;
+        let reloadCalls = 0;
+        let reloadError = null;
+        const reloadStart = performance.now();
+        while (performance.now() - reloadStart < reloadWindowMs) {
+          try {
+            await msb2.reloadVolumes();
+            reloadCalls += 1;
+          } catch (err) {
+            reloadError = String(err?.message ?? err);
+          }
+          if (await volumeFileVisibleInSandboxB("reload.txt", "modal-vol-reload\n")) {
+            visibleAfterReload = true;
             break;
           }
           await sleep(250);
@@ -2265,7 +2311,14 @@ async function main() {
           syncWriteMs,
           secondSandboxBootMs,
           visibleInRunningSecondSandboxWithinWindow: visibleWhileAlive,
-          propagationWaitMs: formatLatencyMs(performance.now() - pollStart),
+          propagationWaitMs,
+          reloadVolumes: {
+            windowMs: reloadWindowMs,
+            calls: reloadCalls,
+            visibleInRunningSecondSandboxWithinWindow: visibleAfterReload,
+            propagationWaitMs: formatLatencyMs(performance.now() - reloadStart),
+            error: reloadError,
+          },
         };
       } finally {
         await releaseMsb2();
