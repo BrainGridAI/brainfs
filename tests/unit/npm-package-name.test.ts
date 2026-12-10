@@ -79,6 +79,14 @@ describe("npm package name", () => {
     expect(offenders(CODE_FILES, [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL])).toEqual([]);
   });
 
+  it("test titles name the scoped entrypoints", () => {
+    const titled = CODE_FILES.filter((file) => file.includes("/tests/"));
+    const stale = offenders(titled, [UNSCOPED_ENTRYPOINT]).filter((hit) =>
+      /\b(?:it|test|describe)\(/.test(hit),
+    );
+    expect(stale).toEqual([]);
+  });
+
   it("the guard patterns catch the unscoped forms and pass the scoped ones", () => {
     const bad = [
       [UNSCOPED_SPECIFIER, 'import { BrainFs } from "brainfs";'],

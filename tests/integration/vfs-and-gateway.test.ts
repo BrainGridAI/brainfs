@@ -624,7 +624,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       };
     }
 
-    it("BFS-1 AC11: Next.js Fetch handler from brainfs/gateway serves tree, blob, and commit requests for a minted token", async () => {
+    it("BFS-1 AC11: Next.js Fetch handler from @braingrid/brainfs/gateway serves tree, blob, and commit requests for a minted token", async () => {
       const wsId = `kernos-ac11-${randomUUID().slice(0, 6)}`;
       const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
       const seed = fs.beginTurn({ sessionId: "seed", turnId: "seed-ac11" });
