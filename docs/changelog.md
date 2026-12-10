@@ -4,6 +4,11 @@
 
 ### Feature
 
+**Install brainfs from npm.** Run `npm install @braingrid/brainfs` on Linux (x64 and arm64 with
+glibc, and x64 with musl) or macOS (Apple Silicon and Intel). npm installs the prebuilt native
+addon of your machine, so you need no Rust toolchain. Each release also attaches the static
+`brainfs` CLI for Linux x64 and macOS, with SHA-256 checksums.
+
 **Keep shared file contents alive across workspaces.** Build your own versioned layer on top
 of brainfs, such as a Git history or a snapshot store, and reuse the file contents brainfs
 already stores instead of copying them. Pin the contents you reference under your own scope,

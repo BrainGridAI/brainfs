@@ -1,0 +1,27 @@
+{
+  "name": "@braingrid/brainfs-darwin-arm64",
+  "version": "0.1.0",
+  "description": "brainfs native addon for darwin-arm64. Install @braingrid/brainfs; npm picks this package for your machine.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrainGridAI/brainfs.git",
+    "directory": "packages/brainfs/npm/darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "brainfs.darwin-arm64.node",
+  "files": [
+    "brainfs.darwin-arm64.node"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

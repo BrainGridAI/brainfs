@@ -2,6 +2,22 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  currentMachine,
+  type MachineDescription,
+  machineTargetName,
+  NATIVE_TARGETS,
+  nativePackageName,
+  nativeTarget,
+} from "./native-target.js";
+
+export {
+  type MachineDescription,
+  NATIVE_TARGETS,
+  type NativeTarget,
+  nativePackageName,
+  nativeTarget,
+} from "./native-target.js";
 
 export interface BrainFsDbAdapter {
   connectionString?: string;
@@ -390,27 +406,111 @@ export interface NativeMountVfsBinding {
 
 let cachedNative: NativeModule | null = null;
 
+export interface NativeLoadContext {
+  /** Describes the machine. Called only when no local development build is found. */
+  machine: () => MachineDescription;
+  /** Local development builds (`pnpm build` copies `brainfs.node` next to the package). */
+  localCandidates: string[];
+  exists: (path: string) => boolean;
+  requireModule: (id: string) => unknown;
+  /** True when the package's own `package.json` resolves: the package is on disk. */
+  packageInstalled: (id: string) => boolean;
+}
+
+/**
+ * True when loading `id` failed because the package itself is not installed, not a file inside
+ * it. Node says "Cannot find module" and Yarn Plug'n'Play "Required unplugged package missing
+ * from disk", both with code MODULE_NOT_FOUND, so the test is whether the package resolves.
+ */
+/**
+ * The `packageInstalled` check of `loadNativeModule`: a package is installed when its own
+ * `package.json` resolves from `req`, even if its entry file (the addon) is gone or broken.
+ */
+export function packageInstalledFrom(req: Pick<NodeJS.Require, "resolve">) {
+  return (id: string): boolean => {
+    try {
+      req.resolve(`${id}/package.json`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function isPackageNotFound(err: unknown, id: string, ctx: NativeLoadContext): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "MODULE_NOT_FOUND" && !ctx.packageInstalled(id);
+}
+
+/**
+ * Loads the native addon: a local development build when one sits next to the SDK, else the
+ * platform package of the machine (`@braingrid/brainfs-<target>`). An error from loading an
+ * installed addon (a corrupt file, a missing glibc symbol) passes through unchanged.
+ */
+export function loadNativeModuleFrom(ctx: NativeLoadContext): NativeModule {
+  for (const candidate of ctx.localCandidates) {
+    if (ctx.exists(candidate)) {
+      return ctx.requireModule(candidate) as NativeModule;
+    }
+  }
+  const machine = ctx.machine();
+  const target = nativeTarget(machine);
+  if (target === null) {
+    throw new BrainFsSdkError(
+      "native_binary_missing",
+      `brainfs has no prebuilt native addon for ${machineTargetName(machine)}; supported targets: ${NATIVE_TARGETS.join(", ")}`,
+    );
+  }
+  const packageName = nativePackageName(target);
+  try {
+    return ctx.requireModule(packageName) as NativeModule;
+  } catch (err) {
+    if (isPackageNotFound(err, packageName, ctx)) {
+      throw new BrainFsSdkError(
+        "native_binary_missing",
+        `brainfs native addon for ${target} is not installed: install ${packageName}, an optional dependency of @braingrid/brainfs. Reinstall without --no-optional or --omit=optional, and with a lockfile made on a ${target} machine or one that lists it; in a bundled app, keep @braingrid/brainfs external. In a checkout of the brainfs repository, run \`pnpm build\`.`,
+      );
+    }
+    throw err;
+  }
+}
+
 export function loadNativeModule(): NativeModule {
   if (cachedNative) {
     return cachedNative;
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const req = createRequire(import.meta.url);
-  const candidates = [
-    join(here, "..", "brainfs.node"),
-    join(here, "brainfs.node"),
-    join(here, "..", "..", "brainfs.node"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      cachedNative = req(candidate) as NativeModule;
-      return cachedNative;
+  // One literal require per platform package, so bundlers and file tracers (webpack, Next.js,
+  // Vercel's nft) can see the optional packages and copy the installed one into the output.
+  const requirePlatformPackage = (id: string): unknown => {
+    switch (id) {
+      case "@braingrid/brainfs-linux-x64-gnu":
+        return req("@braingrid/brainfs-linux-x64-gnu");
+      case "@braingrid/brainfs-linux-arm64-gnu":
+        return req("@braingrid/brainfs-linux-arm64-gnu");
+      case "@braingrid/brainfs-linux-x64-musl":
+        return req("@braingrid/brainfs-linux-x64-musl");
+      case "@braingrid/brainfs-darwin-arm64":
+        return req("@braingrid/brainfs-darwin-arm64");
+      case "@braingrid/brainfs-darwin-x64":
+        return req("@braingrid/brainfs-darwin-x64");
+      default:
+        return req(id);
     }
-  }
-  throw new BrainFsSdkError(
-    "native_binary_missing",
-    `brainfs native addon not found near ${here}; run 'pnpm build'`,
-  );
+  };
+  cachedNative = loadNativeModuleFrom({
+    machine: currentMachine,
+    localCandidates: [
+      join(here, "..", "brainfs.node"),
+      join(here, "brainfs.node"),
+      join(here, "..", "..", "brainfs.node"),
+    ],
+    exists: existsSync,
+    requireModule: requirePlatformPackage,
+    packageInstalled: packageInstalledFrom(req),
+  });
+  return cachedNative;
 }
 
 export function unwrapNativeError(err: unknown): never {

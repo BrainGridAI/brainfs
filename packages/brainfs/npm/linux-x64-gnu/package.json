@@ -1,0 +1,30 @@
+{
+  "name": "@braingrid/brainfs-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "brainfs native addon for linux-x64-gnu. Install @braingrid/brainfs; npm picks this package for your machine.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrainGridAI/brainfs.git",
+    "directory": "packages/brainfs/npm/linux-x64-gnu"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "brainfs.linux-x64-gnu.node",
+  "files": [
+    "brainfs.linux-x64-gnu.node"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Postgres-backed, content-addressed POSIX virtual filesystem, pure-Rust virtual Bash, and FUSE3/NFSv3 mount for AI agents and cloud sandboxes.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrainGridAI/brainfs.git",
+    "directory": "packages/brainfs"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -22,7 +27,7 @@
   },
   "files": [
     "dist",
-    "*.node",
+    "docs/assets/logo.png",
     "README.md",
     "LICENSE"
   ],

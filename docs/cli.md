@@ -5,6 +5,31 @@ The `brainfs` binary operates in two modes:
 1. Direct database mode (`--database-url` / `BRAINFS_DATABASE_URL` + `--workspace` / `BRAINFS_WORKSPACE`) for migrations, gateway hosting, token administration, virtual Bash execution, and search indexing.
 2. Gateway mode (`--gateway-url` / `BRAINFS_GATEWAY_URL` + `--token` / `BRAINFS_TOKEN` + `--refresh-token` / `BRAINFS_REFRESH_TOKEN`) for zero-secret cloud sandboxes and developer machines.
 
+## Install
+
+Each GitHub release of `brainfs` attaches the CLI for three machines, and a `SHA256SUMS` file:
+
+| Machine | Asset |
+|---|---|
+| Linux x64 (static, any distribution) | `brainfs-linux-x86_64-musl` |
+| macOS on Apple Silicon | `brainfs-darwin-arm64` |
+| macOS on Intel | `brainfs-darwin-x86_64` |
+
+Download the binary of your machine and the checksums from the latest release, check the binary,
+and put it on your `PATH`:
+
+```sh
+gh release download --repo BrainGridAI/brainfs --pattern brainfs-linux-x86_64-musl --pattern SHA256SUMS
+grep ' brainfs-linux-x86_64-musl$' SHA256SUMS | sha256sum -c -
+install -m 0755 brainfs-linux-x86_64-musl /usr/local/bin/brainfs
+```
+
+The check works with GNU and BusyBox `sha256sum`. On macOS, use `shasum -a 256 -c -` in its place.
+Add a tag such as `v0.1.0` after `download` for a given release.
+
+Linux arm64 has no CLI asset yet: build it with
+`cargo zigbuild --release --locked -p brainfs-cli --target aarch64-unknown-linux-musl`.
+
 ## Global options
 
 | Flag | Environment variable | Default | Purpose |
