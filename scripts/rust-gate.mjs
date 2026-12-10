@@ -33,6 +33,14 @@ function buildNativeAddon() {
   if (existsSync(built)) {
     copyFileSync(built, "packages/brainfs/brainfs.node");
   }
+  buildDist();
+  if (existsSync("crates/brainfs-cli/Cargo.toml")) {
+    runCargo(["build", "--package", "brainfs-cli", "--locked"]);
+  }
+}
+
+/** Compiles the TypeScript SDK into packages/brainfs/dist, with no Rust build. */
+function buildDist() {
   execFileSync(
     "./node_modules/.bin/tsc",
     [
@@ -60,13 +68,12 @@ function buildNativeAddon() {
     ],
     { stdio: "inherit", env },
   );
-  if (existsSync("crates/brainfs-cli/Cargo.toml")) {
-    runCargo(["build", "--package", "brainfs-cli", "--locked"]);
-  }
 }
 
 if (mode === "build") {
   buildNativeAddon();
+} else if (mode === "dist") {
+  buildDist();
 } else if (mode === "check") {
   runCargo(["fmt", "--all", "--", "--check"]);
   runCargo(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);

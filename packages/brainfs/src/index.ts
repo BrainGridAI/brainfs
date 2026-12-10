@@ -2,6 +2,25 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  currentMachine,
+  type MachineDescription,
+  machineTargetName,
+  NATIVE_TARGETS,
+  nativePackageName,
+  nativeTarget,
+} from "./native-target.js";
+
+export {
+  detectMusl,
+  type MachineDescription,
+  machineTargetName,
+  NATIVE_TARGETS,
+  type NativeTarget,
+  nativeFileName,
+  nativePackageName,
+  nativeTarget,
+} from "./native-target.js";
 
 export interface BrainFsDbAdapter {
   connectionString?: string;
@@ -390,27 +409,68 @@ export interface NativeMountVfsBinding {
 
 let cachedNative: NativeModule | null = null;
 
+export interface NativeLoadContext {
+  machine: MachineDescription;
+  /** Local development builds (`pnpm build` copies `brainfs.node` next to the package). */
+  localCandidates: string[];
+  exists: (path: string) => boolean;
+  requireModule: (id: string) => unknown;
+}
+
+function isModuleNotFound(err: unknown, id: string): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  const message = err instanceof Error ? err.message : "";
+  return code === "MODULE_NOT_FOUND" && message.includes(id);
+}
+
+/**
+ * Loads the native addon: a local development build when one sits next to the SDK, else the
+ * platform package of the machine (`@braingrid/brainfs-<target>`).
+ */
+export function loadNativeModuleFrom(ctx: NativeLoadContext): NativeModule {
+  for (const candidate of ctx.localCandidates) {
+    if (ctx.exists(candidate)) {
+      return ctx.requireModule(candidate) as NativeModule;
+    }
+  }
+  const target = nativeTarget(ctx.machine);
+  if (target === null) {
+    throw new BrainFsSdkError(
+      "native_binary_missing",
+      `brainfs has no prebuilt native addon for ${machineTargetName(ctx.machine)}; supported targets: ${NATIVE_TARGETS.join(", ")}`,
+    );
+  }
+  const packageName = nativePackageName(target);
+  try {
+    return ctx.requireModule(packageName) as NativeModule;
+  } catch (err) {
+    if (isModuleNotFound(err, packageName)) {
+      throw new BrainFsSdkError(
+        "native_binary_missing",
+        `brainfs native addon for ${target} is not installed: install ${packageName} (an optional dependency of @braingrid/brainfs; reinstall without --no-optional or --omit=optional)`,
+      );
+    }
+    throw err;
+  }
+}
+
 export function loadNativeModule(): NativeModule {
   if (cachedNative) {
     return cachedNative;
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const req = createRequire(import.meta.url);
-  const candidates = [
-    join(here, "..", "brainfs.node"),
-    join(here, "brainfs.node"),
-    join(here, "..", "..", "brainfs.node"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      cachedNative = req(candidate) as NativeModule;
-      return cachedNative;
-    }
-  }
-  throw new BrainFsSdkError(
-    "native_binary_missing",
-    `brainfs native addon not found near ${here}; run 'pnpm build'`,
-  );
+  cachedNative = loadNativeModuleFrom({
+    machine: currentMachine(),
+    localCandidates: [
+      join(here, "..", "brainfs.node"),
+      join(here, "brainfs.node"),
+      join(here, "..", "..", "brainfs.node"),
+    ],
+    exists: existsSync,
+    requireModule: (id) => req(id),
+  });
+  return cachedNative;
 }
 
 export function unwrapNativeError(err: unknown): never {
