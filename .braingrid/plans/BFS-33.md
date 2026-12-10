@@ -355,6 +355,11 @@ Scenario: The PR workflow and the release workflow run the same checks
   `npm`) to each. The release publishes through Trusted Publishing only, with no npm token; a
   token fallback (D10) was proposed and withdrawn. Decided: the coordinator ("Nico publishes a
   0.0.0 placeholder of all 6 package names from his laptop ... So release.yml uses OIDC only").
+- **D15** (made, closes review finding a8ab83b4b20a6977): Only repository admins can create, move
+  or delete a `v*` tag, so a writer cannot tag a branch with an edited `release.yml` and publish.
+  Nico created the tag ruleset "release tags: admins only" (target tag, active, `refs/tags/v*`,
+  rules creation, update and deletion, bypass: the Admin role) on brainfs (29236733), and the same
+  on brainfsm (29236738) and braingit (29236742). Decided: Nico ("Yes, add it").
 
 ## Technical design
 

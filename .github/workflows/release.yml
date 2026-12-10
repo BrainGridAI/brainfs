@@ -5,7 +5,9 @@
 # One-time setup before the first release (the publish fails with E404 or ENEEDAUTH without it):
 # - each of the six packages exists on npm and has a trusted publisher for BrainGridAI/brainfs,
 #   workflow release.yml, environment npm;
-# - the repository has an `npm` environment, limited to tags `v*`.
+# - the repository has an `npm` environment, limited to tags `v*`;
+# - the tag ruleset "release tags: admins only" lets only repository admins create, move or delete
+#   a `v*` tag, so a writer cannot tag a branch whose edited copy of this file publishes (D15).
 # npm accepts the OIDC token only from this file in the `npm` environment. The packages go live
 # when the publish job ends; there is no approval step.
 #
