@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" width="120" alt="brainfs logo">
+  <img src="https://cdn.jsdelivr.net/npm/@braingrid/brainfs/docs/assets/logo.png" width="120" alt="brainfs logo">
 </p>
 
 # brainfs
@@ -40,6 +40,11 @@ docker run -d --name brainfs-pg \
 
 pnpm add @braingrid/brainfs
 ```
+
+npm installs the prebuilt native addon of your machine from its own optional package: Linux x64
+and arm64 with glibc 2.17 or later, Linux x64 with musl (Alpine), and macOS on Apple Silicon or
+Intel. You need no Rust toolchain. The static `brainfs` CLI for Linux x64 and macOS is attached
+to each GitHub release with a `SHA256SUMS` file: see [CLI reference](docs/cli.md#install).
 
 ### 2. Commit an atomic turn and run virtual Bash on the host
 

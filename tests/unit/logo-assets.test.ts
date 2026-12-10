@@ -13,9 +13,11 @@ function pngSize(path: string): { width: number; height: number } {
 }
 
 describe("logo assets", () => {
-  it("README header shows the SVG logo above the title", () => {
+  it("README header shows the PNG logo from the published package above the title", () => {
     const readme = readFileSync(resolve(REPO_ROOT, "README.md"), "utf8");
-    const logoAt = readme.indexOf('src="docs/assets/logo.svg"');
+    const logoAt = readme.indexOf(
+      'src="https://cdn.jsdelivr.net/npm/@braingrid/brainfs/docs/assets/logo.png" width="120"',
+    );
     expect(logoAt).toBeGreaterThanOrEqual(0);
     expect(logoAt).toBeLessThan(readme.indexOf("# brainfs"));
   });
