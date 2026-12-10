@@ -422,6 +422,21 @@ export interface NativeLoadContext {
  * it. Node says "Cannot find module" and Yarn Plug'n'Play "Required unplugged package missing
  * from disk", both with code MODULE_NOT_FOUND, so the test is whether the package resolves.
  */
+/**
+ * The `packageInstalled` check of `loadNativeModule`: a package is installed when its own
+ * `package.json` resolves from `req`, even if its entry file (the addon) is gone or broken.
+ */
+export function packageInstalledFrom(req: Pick<NodeJS.Require, "resolve">) {
+  return (id: string): boolean => {
+    try {
+      req.resolve(`${id}/package.json`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
 function isPackageNotFound(err: unknown, id: string, ctx: NativeLoadContext): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   return code === "MODULE_NOT_FOUND" && !ctx.packageInstalled(id);
@@ -493,14 +508,7 @@ export function loadNativeModule(): NativeModule {
     ],
     exists: existsSync,
     requireModule: requirePlatformPackage,
-    packageInstalled: (id) => {
-      try {
-        req.resolve(`${id}/package.json`);
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    packageInstalled: packageInstalledFrom(req),
   });
   return cachedNative;
 }

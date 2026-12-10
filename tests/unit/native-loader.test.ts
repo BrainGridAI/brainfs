@@ -20,6 +20,7 @@ import {
   type NativeLoadContext,
   nativePackageName,
   nativeTarget,
+  packageInstalledFrom,
 } from "../../packages/brainfs/src/index.js";
 import { detectMusl, NATIVE_TARGETS } from "../../packages/brainfs/src/native-target.js";
 
@@ -162,6 +163,53 @@ describe("BFS-33 AC1: Each supported machine maps to its own platform package", 
     };
     expect(() => loadNativeModuleFrom(ctx)).toThrow(BrainFsSdkError);
     expect(() => loadNativeModuleFrom(ctx)).toThrow("install @braingrid/brainfs-linux-x64-gnu");
+  });
+
+  describe("BFS-33 R2: the real packageInstalled check, with Node's own require", () => {
+    // A project with one platform package installed whose addon file is gone, and none other.
+    const project = mkdtempSync(join(tmpdir(), "brainfs-installed-"));
+    afterAll(() => rmSync(project, { recursive: true, force: true }));
+    const pkgDir = join(project, "node_modules", "@braingrid", "brainfs-linux-x64-gnu");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({
+        name: "@braingrid/brainfs-linux-x64-gnu",
+        main: "brainfs.linux-x64-gnu.node",
+      }),
+    );
+    writeFileSync(join(project, "package.json"), JSON.stringify({ name: "kernos-app" }));
+    const req = createRequire(join(project, "index.js"));
+    const realContext = (m: MachineDescription): NativeLoadContext => ({
+      machine: () => m,
+      localCandidates: [],
+      exists: () => false,
+      requireModule: (id) => req(id),
+      packageInstalled: packageInstalledFrom(req),
+    });
+
+    it("says installed for a package whose addon is gone, and not installed for an absent one", () => {
+      const installed = packageInstalledFrom(req);
+      expect(installed("@braingrid/brainfs-linux-x64-gnu")).toBe(true);
+      expect(installed("@braingrid/brainfs-darwin-arm64")).toBe(false);
+    });
+
+    it("an absent platform package is native_binary_missing", () => {
+      const run = () => loadNativeModuleFrom(realContext(machine("darwin", "arm64", "none")));
+      expect(run).toThrow(BrainFsSdkError);
+      expect(run).toThrow("install @braingrid/brainfs-darwin-arm64");
+    });
+
+    it("an installed package with no addon file passes Node's error through", () => {
+      let err: unknown;
+      try {
+        loadNativeModuleFrom(realContext(machine("linux", "x64", "glibc")));
+      } catch (e) {
+        err = e;
+      }
+      expect(err).not.toBeInstanceOf(BrainFsSdkError);
+      expect((err as { code?: string }).code).toBe("MODULE_NOT_FOUND");
+    });
   });
 
   it("BFS-33 R2: an addon that fails to load passes its own error through", () => {
