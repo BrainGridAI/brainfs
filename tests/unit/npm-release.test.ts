@@ -468,6 +468,13 @@ describe("BFS-33 AC9: The release workflow publishes through Trusted Publishing,
 });
 
 describe("BFS-33 AC10: The PR workflow and the release workflow run the same checks", () => {
+  it("BFS-33 AC10: a merge into dev or main runs the checks, so a PR restores its base's Rust cache", () => {
+    // GitHub scopes a cache to its branch: a PR restores only its own caches and its base
+    // branch's. With no push run on dev and main, every new PR builds all five targets cold.
+    const checks = workflow("checks.yml");
+    expect(checks).toMatch(/^ {2}push:\n {4}branches: \[dev, main\]$/m);
+  });
+
   it("BFS-33 AC10: checks run on PRs into dev and main, and release runs them before publishing", () => {
     const checks = workflow("checks.yml");
     expect(checks).toMatch(/pull_request:\n {4}branches: \[dev, main\]/);

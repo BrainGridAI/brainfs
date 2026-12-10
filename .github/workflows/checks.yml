@@ -1,5 +1,5 @@
 # Runs the parts of `pnpm verify` that need no kit and no local services on each pull request into
-# dev and main, then builds and install-tests the native addon of every target (native.yml).
+# dev and main and on each merge into them, then builds and install-tests the native addon of every target (native.yml).
 # The binding check run is `sh .kit/kit.sh check run` on a machine with the kit: it also runs the
 # kit guards, which exit 1 on a runner with no kit, and the Docker and cloud integration suites,
 # which need Docker Desktop host networking and cloud credentials (BFS-33 D4).
@@ -8,6 +8,10 @@ name: checks
 
 on:
   pull_request:
+    branches: [dev, main]
+  # A cache belongs to its branch, and a PR restores only its own and its base's. This run on each
+  # merge keeps a warm Rust cache on dev and main, so a new PR does not build every target cold.
+  push:
     branches: [dev, main]
   workflow_call:
 
