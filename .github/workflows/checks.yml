@@ -34,6 +34,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      # The tests import @braingrid/brainfs by name, whose types are packages/brainfs/dist (gitignored).
+      - run: node scripts/rust-gate.mjs dist
       - run: pnpm type-check
       - run: node scripts/rust-gate.mjs check
       - run: pnpm test:unit

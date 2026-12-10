@@ -405,6 +405,8 @@ describe("BFS-33 AC10: The PR workflow and the release workflow run the same che
     expect(steps).toEqual([
       "pnpm install --frozen-lockfile",
       "pnpm lint",
+      // The tests import @braingrid/brainfs by name: its types (dist) exist before type-check.
+      "node scripts/rust-gate.mjs dist",
       "pnpm type-check",
       "node scripts/rust-gate.mjs check",
       "pnpm test:unit",
