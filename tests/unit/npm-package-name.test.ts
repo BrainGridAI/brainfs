@@ -1,9 +1,10 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const SELF = fileURLToPath(import.meta.url);
 const SCOPED = "@braingrid/brainfs";
 
 function readJson<T>(rel: string): T {
@@ -16,10 +17,42 @@ function filesUnder(rel: string, ext: RegExp): string[] {
     .map((e) => resolve(e.parentPath, e.name));
 }
 
-// An unscoped specifier: `from "brainfs"`, `import("brainfs/ai")`, `pnpm add brainfs`.
-const UNSCOPED_IMPORT = /(?:from\s+|import\(\s*)["']brainfs(?:\/[a-z]+)?["']/;
+// An unscoped module specifier: `from "brainfs"`, `import("brainfs/ai")`, `require("brainfs")`.
+const UNSCOPED_SPECIFIER = /(?:\bfrom\s+|\bimport\(\s*|\brequire\(\s*)["']brainfs(?:\/[a-z]+)?["']/;
+// An unscoped install: `pnpm add brainfs`, `npm i -D brainfs`.
 const UNSCOPED_INSTALL =
-  /\b(?:pnpm add|npm (?:i|install)|yarn add|bun add)\s+(?:-\S+\s+)*brainfs\b/;
+  /\b(?:pnpm add|npm (?:i|install)|yarn add|bun add)\s+(?:-\S+\s+)*brainfs(?![\w/-])/;
+// A bare entrypoint name in prose or a diagram label: `brainfs/ai`, `brainfs/gateway`.
+// Paths such as `packages/brainfs/src/gateway` and the scoped `@braingrid/brainfs/ai` pass.
+const UNSCOPED_ENTRYPOINT = /(?<![@\w/.-])brainfs\/(?:ai|gateway)(?![\w-])/;
+
+// Living docs: what a reader copies from. `.braingrid/plans/` holds approved plans as written.
+const DOC_FILES = [
+  "README.md",
+  "CHANGELOG.md",
+  "CLAUDE.md",
+  "AGENTS.md",
+  "packages/brainfs/README.md",
+  ".braingrid/actors.md",
+  ".braingrid/surfaces.md",
+]
+  .map((rel) => resolve(REPO_ROOT, rel))
+  .filter((file) => existsSync(file))
+  .concat(filesUnder("docs", /\.md$/));
+
+const CODE_FILES = [...filesUnder("tests", /\.ts$/), ...filesUnder("scripts", /\.m?[jt]s$/)].filter(
+  (file) => file !== SELF,
+);
+
+function offenders(files: string[], patterns: RegExp[]): string[] {
+  return files.flatMap((file) =>
+    readFileSync(file, "utf8")
+      .split("\n")
+      .map((line, i) => ({ line, at: `${file.slice(REPO_ROOT.length + 1)}:${i + 1}` }))
+      .filter(({ line }) => patterns.some((p) => p.test(line)))
+      .map(({ at, line }) => `${at}: ${line.trim()}`),
+  );
+}
 
 describe("npm package name", () => {
   it("publishes as the public scoped package @braingrid/brainfs", () => {
@@ -36,30 +69,43 @@ describe("npm package name", () => {
     expect(root.devDependencies).not.toHaveProperty("brainfs");
   });
 
-  it("documents, tests, and scripts import and install the scoped name, never bare brainfs", () => {
-    const files = [
-      resolve(REPO_ROOT, "README.md"),
-      ...filesUnder("docs", /\.md$/),
-      ...filesUnder("tests", /\.ts$/),
-      ...filesUnder("scripts", /\.m?[jt]s$/),
-    ].filter((file) => file !== fileURLToPath(import.meta.url));
-    const offenders = files.flatMap((file) =>
-      readFileSync(file, "utf8")
-        .split("\n")
-        .map((line, i) => ({ line, at: `${file.slice(REPO_ROOT.length + 1)}:${i + 1}` }))
-        .filter(({ line }) => UNSCOPED_IMPORT.test(line) || UNSCOPED_INSTALL.test(line))
-        .map(({ at, line }) => `${at}: ${line.trim()}`),
-    );
-    expect(offenders).toEqual([]);
+  it("living docs name, import, and install only the scoped package", () => {
+    expect(
+      offenders(DOC_FILES, [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL, UNSCOPED_ENTRYPOINT]),
+    ).toEqual([]);
+  });
+
+  it("tests and scripts import the scoped package, never bare brainfs", () => {
+    expect(offenders(CODE_FILES, [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL])).toEqual([]);
   });
 
   it("the guard patterns catch the unscoped forms and pass the scoped ones", () => {
-    expect(UNSCOPED_IMPORT.test('import { BrainFs } from "brainfs";')).toBe(true);
-    expect(UNSCOPED_IMPORT.test('await import("brainfs/gateway")')).toBe(true);
-    expect(UNSCOPED_INSTALL.test("pnpm add brainfs")).toBe(true);
-    expect(UNSCOPED_INSTALL.test("npm install -D brainfs")).toBe(true);
-    expect(UNSCOPED_IMPORT.test(`import { BrainFs } from "${SCOPED}";`)).toBe(false);
-    expect(UNSCOPED_IMPORT.test(`await import("${SCOPED}/ai")`)).toBe(false);
-    expect(UNSCOPED_INSTALL.test(`pnpm add ${SCOPED}`)).toBe(false);
+    const bad = [
+      [UNSCOPED_SPECIFIER, 'import { BrainFs } from "brainfs";'],
+      [UNSCOPED_SPECIFIER, "export { BrainFs } from 'brainfs';"],
+      [UNSCOPED_SPECIFIER, 'await import("brainfs/gateway")'],
+      [UNSCOPED_SPECIFIER, 'const { BrainFs } = require("brainfs");'],
+      [UNSCOPED_INSTALL, "pnpm add brainfs"],
+      [UNSCOPED_INSTALL, "npm install -D brainfs"],
+      [UNSCOPED_ENTRYPOINT, 'GW["Mount Gateway\\n(brainfs/gateway or brainfs serve)"]'],
+      [UNSCOPED_ENTRYPOINT, 'SDK["brainfs + brainfs/ai"]'],
+      [UNSCOPED_ENTRYPOINT, "Vercel AI SDK tools (`brainfs/ai`)"],
+    ] as const;
+    for (const [pattern, line] of bad) expect(pattern.test(line), line).toBe(true);
+
+    const good = [
+      `import { BrainFs } from "${SCOPED}";`,
+      `await import("${SCOPED}/ai")`,
+      `pnpm add ${SCOPED}`,
+      `Mount Gateway (\`${SCOPED}/gateway\` or \`brainfs serve\`)`,
+      "Node N-API bindings live in `packages/brainfs/src/gateway/`.",
+      "Run `brainfs mount /workspace` and `brainfs serve`.",
+      "Embed it in `app/api/brainfs/[...path]/route.ts`.",
+    ];
+    for (const line of good) {
+      for (const pattern of [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL, UNSCOPED_ENTRYPOINT]) {
+        expect(pattern.test(line), line).toBe(false);
+      }
+    }
   });
 });

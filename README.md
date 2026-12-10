@@ -105,7 +105,7 @@ flowchart TB
   subgraph App["Host application (Node / Next.js / Workers)"]
     SDK["BrainFs + BrainFsTurn\n(N-API Rust core)"]
     SHELL["VirtualShell\n(bashkit + rg + xan + sqlite3)"]
-    GW["Mount Gateway\n(brainfs/gateway or brainfs serve)"]
+    GW["Mount Gateway\n(@braingrid/brainfs/gateway or brainfs serve)"]
   end
 
   subgraph Storage["Tenant-isolated storage"]

@@ -5,8 +5,8 @@
 ```mermaid
 flowchart LR
   subgraph Host["Application host (Next.js / Node / Serverless)"]
-    SDK["brainfs + brainfs/ai\n(in-memory turn + VirtualShell)"]
-    GW["brainfs/gateway\n(stateless HTTP + SSE)"]
+    SDK["@braingrid/brainfs + @braingrid/brainfs/ai\n(in-memory turn + VirtualShell)"]
+    GW["@braingrid/brainfs/gateway\n(stateless HTTP + SSE)"]
     PROJ["ProjectionProvider::invoke\n(host credentials stay here)"]
   end
 
