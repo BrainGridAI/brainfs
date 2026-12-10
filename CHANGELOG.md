@@ -6,6 +6,10 @@ All notable changes to `brainfs` are documented in this file and in [docs/change
 
 ### Improvement
 
+**Install from the `@braingrid` scope.** The npm package is `@braingrid/brainfs`. Run
+`pnpm add @braingrid/brainfs` and import from `@braingrid/brainfs`, `@braingrid/brainfs/ai`
+and `@braingrid/brainfs/gateway`. The CLI binary and the Rust crates keep their names.
+
 **Mounts save your work automatically.** `brainfs mount` on Linux and macOS now saves each
 closed file to your workspace 1 second after writes stop, so your host app reads sandbox edits
 without `brainfs flush`, and a killed sandbox keeps the files it already saved. Pass
@@ -16,7 +20,7 @@ without `brainfs flush`, and a killed sandbox keeps the files it already saved. 
 
 ### Feature
 
-Share one persistent workspace across AI turns and cloud sandboxes with `brainfs`. Install `brainfs` from npm (`0` runtime dependencies) to give your AI agents atomic file tools and an in-memory virtual Bash shell backed by Postgres, then run `brainfs mount /workspace` inside Linux or macOS sandboxes so `git`, `node`, `cargo`, and `python` work against those exact files in real time.
+Share one persistent workspace across AI turns and cloud sandboxes with `brainfs`. Install `@braingrid/brainfs` from npm (`0` runtime dependencies) to give your AI agents atomic file tools and an in-memory virtual Bash shell backed by Postgres, then run `brainfs mount /workspace` inside Linux or macOS sandboxes so `git`, `node`, `cargo`, and `python` work against those exact files in real time.
 
 - Atomic turns without sandbox boot wait: run `rg`, `jq`, `awk`, `sed`, and ranged file edits in Rust memory and commit the whole turn atomically with Compare-And-Set conflict checks and `.history/` across renames.
 - Real OS mounts and unprivileged sync: mount over Linux FUSE3 or macOS loopback NFSv3 with local `mmap` caching and `.brainfsignore`, or pass `--auto` to fall back to `brainfs sync --watch` in unprivileged containers.

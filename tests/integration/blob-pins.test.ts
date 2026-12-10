@@ -8,8 +8,8 @@ import {
   type BrainFsObjectStore,
   type BrainFsOptions,
   BrainFsSdkError,
-} from "brainfs";
-import { createGatewayHandler, type GatewayFetchHandler } from "brainfs/gateway";
+} from "@braingrid/brainfs";
+import { createGatewayHandler, type GatewayFetchHandler } from "@braingrid/brainfs/gateway";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 

@@ -7,9 +7,9 @@ import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as tls from "node:tls";
-import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
-import { createBrainFsTools } from "brainfs/ai";
-import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "@braingrid/brainfs";
+import { createBrainFsTools } from "@braingrid/brainfs/ai";
+import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const DOCKER_ENV = {

@@ -5,7 +5,7 @@ Project: BrainFS (`BrainGridAI/brainfs`).
 Actors describe responsibilities in a workflow. One person can hold several roles. Plans
 reference these definitions and group jobs under the relevant actor.
 
-An AI agent that calls `brainfs/ai` tools or runs commands inside a mounted sandbox acts for the
+An AI agent that calls `@braingrid/brainfs/ai` tools or runs commands inside a mounted sandbox acts for the
 application or person who started the turn. It is a caller on a surface (`@sdk`, `@cli`), never an
 actor.
 
@@ -15,14 +15,14 @@ ID: `developer`
 
 Embeds `brainfs` in a host application or agent runtime (Next.js, Vercel Serverless, Node worker),
 migrates Postgres, configures workspace roots, write rules, quotas and projections, equips AI turns
-with `brainfs/ai` virtual Bash and file tools, and mints scoped Mount Gateway tokens.
+with `@braingrid/brainfs/ai` virtual Bash and file tools, and mints scoped Mount Gateway tokens.
 
 Can:
 
 - Apply `brainfs` schema migrations to Postgres (`migrations/` or `brainfs migrate`).
 - Open a `BrainFs` workspace handle scoped to one `workspace_id` via a shared JS DB pool adapter or direct `databaseUrl`.
 - Run atomic per-turn virtual Bash (`brainfs-shell`) and ranged file operations (`read_file`, `write_file`, `edit_file`) with Compare-And-Set commits, path claims, `.history/` time-travel, hybrid search, and host-executed `ProjectionProvider` hooks.
-- Expose `brainfs/gateway` over HTTPS/SSE and mint short-lived scoped tokens for sandboxes.
+- Expose `@braingrid/brainfs/gateway` over HTTPS/SSE and mint short-lived scoped tokens for sandboxes.
 
 Cannot:
 

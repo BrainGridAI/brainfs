@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BrainFs, type BrainFsDbAdapter } from "brainfs";
+import { BrainFs, type BrainFsDbAdapter } from "@braingrid/brainfs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
