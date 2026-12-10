@@ -5,8 +5,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BrainFs, type BrainFsObjectStore, BrainFsSdkError } from "brainfs";
-import { createGatewayHandler } from "brainfs/gateway";
+import { BrainFs, type BrainFsObjectStore, BrainFsSdkError } from "@braingrid/brainfs";
+import { createGatewayHandler } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");

@@ -7,9 +7,9 @@ import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as tls from "node:tls";
-import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "brainfs";
-import { createBrainFsTools } from "brainfs/ai";
-import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "@braingrid/brainfs";
+import { createBrainFsTools } from "@braingrid/brainfs/ai";
+import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const DOCKER_ENV = {
@@ -624,7 +624,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       };
     }
 
-    it("BFS-1 AC11: Next.js Fetch handler from brainfs/gateway serves tree, blob, and commit requests for a minted token", async () => {
+    it("BFS-1 AC11: Next.js Fetch handler from @braingrid/brainfs/gateway serves tree, blob, and commit requests for a minted token", async () => {
       const wsId = `kernos-ac11-${randomUUID().slice(0, 6)}`;
       const fs = await BrainFs.open({ workspaceId: wsId, databaseUrl });
       const seed = fs.beginTurn({ sessionId: "seed", turnId: "seed-ac11" });

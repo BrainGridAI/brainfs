@@ -8,7 +8,7 @@
 
 One five-crate Rust workspace compiles into two deliverables:
 
-1. `brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`brainfs`), Vercel AI SDK tools (`brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`brainfs/gateway`).
+1. `@braingrid/brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`@braingrid/brainfs`), Vercel AI SDK tools (`@braingrid/brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`@braingrid/brainfs/gateway`).
 2. `brainfs` CLI binary (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
 
 ---
@@ -29,7 +29,7 @@ Without a shared storage layer, teams end up zipping tarballs between Postgres a
 
 ## Quickstart in 60 seconds
 
-### 1. Start Postgres and install `brainfs`
+### 1. Start Postgres and install `@braingrid/brainfs`
 
 ```sh
 docker run -d --name brainfs-pg \
@@ -38,13 +38,13 @@ docker run -d --name brainfs-pg \
   -p 5432:5432 \
   pgvector/pgvector:pg17
 
-pnpm add brainfs
+pnpm add @braingrid/brainfs
 ```
 
 ### 2. Commit an atomic turn and run virtual Bash on the host
 
 ```ts
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 
 const fs = await BrainFs.open({
   workspaceId: "kernos",
@@ -69,7 +69,7 @@ const commit = await turn.commit("seed ledger and compute total");
 
 ### 3. Mount the same workspace on macOS or inside a Linux sandbox
 
-Start the stateless Mount Gateway (standalone via `brainfs serve` or embedded in Next.js via `brainfs/gateway`), mint a scoped token, and mount:
+Start the stateless Mount Gateway (standalone via `brainfs serve` or embedded in Next.js via `@braingrid/brainfs/gateway`), mint a scoped token, and mount:
 
 ```sh
 export BRAINFS_SECRET="replace-with-32-byte-hmac-secret"
@@ -109,7 +109,7 @@ flowchart TB
   subgraph App["Host application (Node / Next.js / Workers)"]
     SDK["BrainFs + BrainFsTurn\n(N-API Rust core)"]
     SHELL["VirtualShell\n(bashkit + rg + xan + sqlite3)"]
-    GW["Mount Gateway\n(brainfs/gateway or brainfs serve)"]
+    GW["Mount Gateway\n(@braingrid/brainfs/gateway or brainfs serve)"]
   end
 
   subgraph Storage["Tenant-isolated storage"]
@@ -311,12 +311,12 @@ Because `origin/dev` already includes these storage and shell optimizations, run
 
 ## TypeScript SDK, AI tools, and Mount Gateway
 
-### Vercel AI SDK v6 and v7 (`brainfs/ai`)
+### Vercel AI SDK v6 and v7 (`@braingrid/brainfs/ai`)
 
 ```ts
 import { generateText } from "ai";
-import { BrainFs } from "brainfs";
-import { createBrainFsTools } from "brainfs/ai";
+import { BrainFs } from "@braingrid/brainfs";
+import { createBrainFsTools } from "@braingrid/brainfs/ai";
 
 const fs = await BrainFs.open({
   workspaceId: "kernos",
@@ -387,7 +387,7 @@ Use the Supavisor transaction pooler URL (port `6543`) for Next.js/Vercel server
 
 ```ts
 import { S3Client, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 import { Pool } from "pg";
 
 // Port 6543 (Supavisor transaction mode): safe for pg_advisory_xact_lock
@@ -429,7 +429,7 @@ export const fs = await BrainFs.open({
 Neon provides `-pooler` endpoints (PgBouncer transaction mode) and direct compute endpoints. Point serverless turns at `NEON_POOLER_DATABASE_URL` (`?sslmode=require`) and point long-running `brainfs serve` gateways at `NEON_DIRECT_DATABASE_URL` when you want `LISTEN/NOTIFY` push without polling; keep scale-to-zero awareness in mind if a persistent `LISTEN` socket holds the compute awake. `pgvector` ships pre-installed on every Neon project, and Cloudflare R2 pairs well for `> 256 KiB` blobs with zero egress fees to cloud sandboxes.
 
 ```ts
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 
 export const fs = await BrainFs.open({
   workspaceId: "kernos",
@@ -457,7 +457,7 @@ On Aurora PostgreSQL (15.4+ / 16+ / 17+) and RDS for PostgreSQL, `pgvector` (`0.
 
 ```ts
 import { S3Client, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 
 const s3 = new S3Client({ region: process.env.AWS_REGION ?? "us-east-1" });
 
@@ -486,7 +486,7 @@ Cloud SQL for PostgreSQL and AlloyDB both include `vector` (`pgvector`) and supp
 
 ```ts
 import { Storage } from "@google-cloud/storage";
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 
 const storage = new Storage();
 const bucket = storage.bucket(process.env.GCS_BRAINFS_BUCKET ?? "kernos-brainfs");
@@ -546,7 +546,7 @@ Cloud sandbox runtimes differ sharply in how their hypervisor or container sentr
 Modal Sandboxes run on gVisor (`4.19.0-gvisor`). In the initial namespace, `/dev/fuse` is present while `CAP_SYS_ADMIN` is dropped (`mount(2)` returns `EPERM`). Use `brainfs mount /mnt/ws -- <cmd>` for a self-contained single-command build (attempts `unshare(CLONE_NEWUSER | CLONE_NEWNS)` + FUSE3 when `geteuid() != 0` and falls back automatically to `sync --watch` when gVisor's sentry denies FUSE `mount(2)`, flushing on exit), or run `brainfs mount --auto --daemon /workspace` when sharing `/workspace` across multiple sequential `sb.exec` calls.
 
 ```ts
-import { mintGatewayToken } from "brainfs/gateway";
+import { mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { ModalClient } from "modal";
 
 const token = await mintGatewayToken({
@@ -598,7 +598,7 @@ Vercel Sandbox boots dedicated Amazon Linux 2023 Firecracker microVMs (`Linux 6.
 
 ```ts
 import { Sandbox } from "@vercel/sandbox";
-import { mintGatewayToken } from "brainfs/gateway";
+import { mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { readFileSync } from "node:fs";
 
 const token = await mintGatewayToken({
@@ -650,7 +650,7 @@ E2B sandboxes run inside Firecracker microVMs with `/dev/fuse` enabled in the gu
 
 ```ts
 import { Sandbox } from "@e2b/code-interpreter";
-import { mintGatewayToken } from "brainfs/gateway";
+import { mintGatewayToken } from "@braingrid/brainfs/gateway";
 
 const token = await mintGatewayToken({
   databaseUrl: process.env.DATABASE_URL!,
@@ -682,7 +682,7 @@ Daytona workspaces run either in Kata/Sysbox microVM-isolated containers or stan
 
 ```ts
 import { Daytona } from "@daytonaio/sdk";
-import { mintGatewayToken } from "brainfs/gateway";
+import { mintGatewayToken } from "@braingrid/brainfs/gateway";
 
 const token = await mintGatewayToken({
   databaseUrl: process.env.DATABASE_URL!,
@@ -713,7 +713,7 @@ try {
 Fly Machines (and Fly Sprites ephemeral VMs) boot full Firecracker guest kernels as `root` (`uid == 0`) with `/dev/fuse` available out of the box and support fast stop/suspend states. Include the static `brainfs` binary in your Machine OCI image, pass `BRAINFS_GATEWAY_URL`, `BRAINFS_TOKEN`, and `BRAINFS_REFRESH_TOKEN` in the Machine `env` spec, and mount `/workspace` directly in your entrypoint before dropping privileges or launching the agent worker.
 
 ```ts
-import { mintGatewayToken } from "brainfs/gateway";
+import { mintGatewayToken } from "@braingrid/brainfs/gateway";
 
 const token = await mintGatewayToken({
   databaseUrl: process.env.DATABASE_URL!,
@@ -789,7 +789,7 @@ Pick a simpler or more specialized tool when your workload matches one of these 
 ## Documentation
 
 - [Architecture and wire protocol](docs/architecture.md): crate layout, `app_commit_fs_turn` locking, blob GC, VFS snapshot/budget invariants, and gateway endpoints.
-- [TypeScript SDK guide](docs/sdk.md): `BrainFs`, `dbAdapter`, `objectStore`, path claims, `ProjectionProvider::invoke`, `brainfs/ai`, and `brainfs/gateway`.
+- [TypeScript SDK guide](docs/sdk.md): `BrainFs`, `dbAdapter`, `objectStore`, path claims, `ProjectionProvider::invoke`, `@braingrid/brainfs/ai`, and `@braingrid/brainfs/gateway`.
 - [CLI reference](docs/cli.md): every `brainfs` subcommand, `--auto` and `-- <cmd>` mount modes, `.brainfsignore`, and `user.brainfs.*` extended attributes.
 - [Changelog](docs/changelog.md): release notes in customer language.
 

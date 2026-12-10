@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { BrainFs, type ProjectionRegistration } from "brainfs";
-import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+import { BrainFs, type ProjectionRegistration } from "@braingrid/brainfs";
+import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
 import {

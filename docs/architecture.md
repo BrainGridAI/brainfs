@@ -1,12 +1,12 @@
 # Architecture
 
-`brainfs` compiles one five-crate Rust 2024 workspace into two artifacts: the `brainfs` npm package (`napi-rs` v3, zero runtime npm dependencies) and the static `brainfs` CLI binary (`x86_64-unknown-linux-musl` on Linux, native Mach-O on macOS). Both artifacts speak to the same Postgres schema and Mount Gateway wire protocol.
+`brainfs` compiles one five-crate Rust 2024 workspace into two artifacts: the `@braingrid/brainfs` npm package (`napi-rs` v3, zero runtime npm dependencies) and the static `brainfs` CLI binary (`x86_64-unknown-linux-musl` on Linux, native Mach-O on macOS). Both artifacts speak to the same Postgres schema and Mount Gateway wire protocol.
 
 ```mermaid
 flowchart LR
   subgraph Host["Application host (Next.js / Node / Serverless)"]
-    SDK["brainfs + brainfs/ai\n(in-memory turn + VirtualShell)"]
-    GW["brainfs/gateway\n(stateless HTTP + SSE)"]
+    SDK["@braingrid/brainfs + @braingrid/brainfs/ai\n(in-memory turn + VirtualShell)"]
+    GW["@braingrid/brainfs/gateway\n(stateless HTTP + SSE)"]
     PROJ["ProjectionProvider::invoke\n(host credentials stay here)"]
   end
 

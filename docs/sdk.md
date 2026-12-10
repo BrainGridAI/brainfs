@@ -1,17 +1,17 @@
 # TypeScript SDK guide
 
-The `brainfs` package ships three entrypoints with zero runtime npm dependencies:
+The `@braingrid/brainfs` package ships three entrypoints with zero runtime npm dependencies:
 
-- `brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionRegistration` types.
-- `brainfs/ai`: `createBrainFsTools` for Vercel AI SDK v6 and v7 tool loops.
-- `brainfs/gateway`: `createGatewayHandler`, `mintGatewayToken`, and `revokeGatewaySession`.
+- `@braingrid/brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionRegistration` types.
+- `@braingrid/brainfs/ai`: `createBrainFsTools` for Vercel AI SDK v6 and v7 tool loops.
+- `@braingrid/brainfs/gateway`: `createGatewayHandler`, `mintGatewayToken`, and `revokeGatewaySession`.
 
 ## Opening a workspace
 
 Pass `databaseUrl` for a direct Rust `deadpool-postgres` pool, `dbAdapter` to attach a serverless Node database pool, or omit both in unit tests to use an isolated in-memory store.
 
 ```ts
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 
 const fs = await BrainFs.open({
   workspaceId: "kernos",
@@ -26,7 +26,7 @@ const fs = await BrainFs.open({
 On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
 
 ```ts
-import { BrainFs } from "brainfs";
+import { BrainFs } from "@braingrid/brainfs";
 import { Pool } from "pg";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
@@ -199,7 +199,7 @@ Open a handle with `withSearch: true` to index workspace files into full-text an
 
 ```ts
 import assert from "node:assert/strict";
-import { BrainFs, BrainFsSdkError } from "brainfs";
+import { BrainFs, BrainFsSdkError } from "@braingrid/brainfs";
 
 // PostgreSQL connection string with the pgvector extension installed.
 const databaseUrl =
@@ -320,14 +320,14 @@ const fs = await BrainFs.open({
 
 Inside both virtual Bash (`/.tools/lookup_ticket --id BFS-1`) and OS-mounted cloud sandboxes (`/workspace/.tools/lookup_ticket --id BFS-1`), `--help` prints generated flag usage from `inputSchema`, arguments validate before crossing the boundary, and `LINEAR_API_KEY` never enters sandbox memory or environment variables.
 
-## Vercel AI SDK integration (`brainfs/ai`)
+## Vercel AI SDK integration (`@braingrid/brainfs/ai`)
 
 `createBrainFsTools(turn)` returns a ready-to-pass tool map (`bash`, `read_file`, `write_file`, `edit_file`) bound to a `BrainFsTurn`:
 
 ```ts
 import { generateText } from "ai";
-import { BrainFs } from "brainfs";
-import { createBrainFsTools } from "brainfs/ai";
+import { BrainFs } from "@braingrid/brainfs";
+import { createBrainFsTools } from "@braingrid/brainfs/ai";
 
 const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: process.env.DATABASE_URL });
 const turn = fs.beginTurn({ sessionId: "chat-42", turnId: "msg-7" });
@@ -341,12 +341,12 @@ const result = await generateText({
 await turn.commit("agent turn msg-7");
 ```
 
-## Mount Gateway (`brainfs/gateway`)
+## Mount Gateway (`@braingrid/brainfs/gateway`)
 
 Embed the Mount Gateway directly inside a Next.js App Router route (`app/api/brainfs/[...path]/route.ts`), Hono, Cloudflare Worker, or standalone Node server:
 
 ```ts
-import { createGatewayHandler, mintGatewayToken } from "brainfs/gateway";
+import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 
 const gateway = createGatewayHandler({
   databaseUrl: process.env.DATABASE_URL,

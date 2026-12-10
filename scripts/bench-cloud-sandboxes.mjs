@@ -1413,8 +1413,8 @@ async function main() {
 
   ensureReleaseNativeAddon();
   const [{ BrainFs }, { createGatewayHandler, mintGatewayToken }] = await Promise.all([
-    import("brainfs"),
-    import("brainfs/gateway"),
+    import("@braingrid/brainfs"),
+    import("@braingrid/brainfs/gateway"),
   ]);
 
   const cleanup = createCleanupTracker();

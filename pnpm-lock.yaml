@@ -169,6 +169,9 @@ importers:
       '@biomejs/biome':
         specifier: 2.4.16
         version: 2.4.16
+      '@braingrid/brainfs':
+        specifier: workspace:*
+        version: link:packages/brainfs
       '@commitlint/cli':
         specifier: 21.2.3
         version: 21.2.3(conventional-commits-parser@7.1.4)(typescript@5.9.3)
@@ -184,9 +187,6 @@ importers:
       '@vercel/sandbox':
         specifier: ^1.10.2
         version: 1.10.2
-      brainfs:
-        specifier: workspace:*
-        version: link:packages/brainfs
       husky:
         specifier: 9.1.7
         version: 9.1.7

@@ -11,7 +11,7 @@ this file with it.
 |---|---|
 | Repo | `BrainGridAI/brainfs` |
 | Tracker | radial.build, workspace `braingrid`, team **`BFS`** |
-| Packages | npm `brainfs` · crates `brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs` |
+| Packages | npm `@braingrid/brainfs` · crates `brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs` |
 
 Root `orca.yaml` calls the shared kit for setup/archive and waits for setup before agent startup.
 Provisioning runs through `.kit/kit.sh` and `.kit/kit.env`; read failures in `.context/kit-errors.log`.
@@ -20,7 +20,7 @@ Provisioning runs through `.kit/kit.sh` and `.kit/kit.env`; read failures in `.c
 
 BrainFS (`brainfs`) is an open-source (`MIT`), Postgres-backed, content-addressed POSIX virtual
 filesystem, pure-Rust virtual Bash shell, and FUSE3/NFSv3 sandbox mount for AI agents and cloud
-sandboxes. One Rust engine powers two artifacts: the zero-runtime-dependency `brainfs` npm package
+sandboxes. One Rust engine powers two artifacts: the zero-runtime-dependency `@braingrid/brainfs` npm package
 (`napi-rs`) and the static `brainfs` CLI binary.
 
 Ontology: a tenant workspace is a `workspace` (`workspace_id`), content is a `blob` (`sha256` hex,
@@ -44,7 +44,7 @@ Postgres (`pgvector` optional for hybrid RRF search).
 | Stateless HTTPS + SSE Mount Gateway & rolling tokens | `crates/brainfs-gateway/` |
 | FUSE3 (Linux), NFSv3 (macOS), `sync --watch` fallback | `crates/brainfs-mount/` |
 | Standalone `brainfs` CLI binary | `crates/brainfs-cli/` |
-| Node N-API bindings, `brainfs/ai` tools, `brainfs/gateway` | `packages/brainfs/` |
+| Node N-API bindings, `@braingrid/brainfs/ai` tools, `@braingrid/brainfs/gateway` | `packages/brainfs/` |
 | Postgres schema migrations | `migrations/` |
 
 ## Non-negotiables

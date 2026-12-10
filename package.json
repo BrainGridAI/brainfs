@@ -29,12 +29,12 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.16",
+    "@braingrid/brainfs": "workspace:*",
     "@commitlint/cli": "21.2.3",
     "@commitlint/config-conventional": "21.2.3",
     "@types/node": "24.19.0",
     "@types/pg": "8.15.6",
     "@vercel/sandbox": "^1.10.2",
-    "brainfs": "workspace:*",
     "husky": "9.1.7",
     "lint-staged": "17.6.0",
     "modal": "^0.12.0",
