@@ -1,0 +1,96 @@
+# Publishes @braingrid/brainfs and its five platform packages to npm through Trusted Publishing
+# (OIDC), and attaches the static CLI binaries to the GitHub release. No NPM_TOKEN.
+# Provenance is on only while the repository is public: npm refuses it from a private one.
+# npm accepts the OIDC token only from this file (release.yml) in the `npm` environment, and only
+# for a package whose trusted publisher names this repository, this file and that environment.
+# The packages go live when the publish job ends; there is no approval step.
+#
+# Order: the tag check, then checks.yml (lint, type-check, Rust check, unit tests, and native.yml:
+# the addon and CLI of every target, built from the tag's commit and install-tested), then the
+# platform packages, then @braingrid/brainfs. A re-run skips each package npm already holds.
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Check the release tag matches every manifest
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/npm-release.mjs check-tag "$TAG"
+
+  checks:
+    needs: tag
+    uses: ./.github/workflows/checks.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm >= 11.5.1; the runner's Node 22 npm is older.
+      - run: npm install --global npm@12.2.3
+      - run: npm --version
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/rust-gate.mjs dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native
+      - run: node scripts/npm-release.mjs stage-native native
+      - run: node scripts/npm-release.mjs stamp
+      # npm refuses --provenance from a private repository (E422), so it is on only while public.
+      - name: Publish the platform packages, then @braingrid/brainfs
+        env:
+          NPM_PROVENANCE: ${{ github.event.repository.private == false }}
+        run: node scripts/npm-release.mjs publish
+
+  cli-assets:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: cli
+      - run: node scripts/npm-release.mjs cli-assets cli assets
+      - name: Attach the CLI binaries and SHA256SUMS to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" assets/* --clobber --repo "$GITHUB_REPOSITORY"

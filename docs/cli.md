@@ -5,6 +5,26 @@ The `brainfs` binary operates in two modes:
 1. Direct database mode (`--database-url` / `BRAINFS_DATABASE_URL` + `--workspace` / `BRAINFS_WORKSPACE`) for migrations, gateway hosting, token administration, virtual Bash execution, and search indexing.
 2. Gateway mode (`--gateway-url` / `BRAINFS_GATEWAY_URL` + `--token` / `BRAINFS_TOKEN` + `--refresh-token` / `BRAINFS_REFRESH_TOKEN`) for zero-secret cloud sandboxes and developer machines.
 
+## Install
+
+Each GitHub release of `brainfs` attaches the CLI for three machines, and a `SHA256SUMS` file:
+
+| Machine | Asset |
+|---|---|
+| Linux x64 (static, any distribution) | `brainfs-linux-x86_64-musl` |
+| macOS on Apple Silicon | `brainfs-darwin-arm64` |
+| macOS on Intel | `brainfs-darwin-x86_64` |
+
+Download the binary of your machine and the checksums, check the binary, and put it on your `PATH`:
+
+```sh
+gh release download v0.1.0 --repo BrainGridAI/brainfs --pattern brainfs-linux-x86_64-musl --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+install -m 0755 brainfs-linux-x86_64-musl /usr/local/bin/brainfs
+```
+
+On macOS, check with `shasum -a 256 --check --ignore-missing SHA256SUMS`.
+
 ## Global options
 
 | Flag | Environment variable | Default | Purpose |
