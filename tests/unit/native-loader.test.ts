@@ -20,6 +20,7 @@ import {
   nativePackageName,
   nativeTarget,
 } from "../../packages/brainfs/src/index.js";
+import { detectMusl, NATIVE_TARGETS } from "../../packages/brainfs/src/native-target.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 
@@ -38,7 +39,7 @@ function context(
   local: Record<string, unknown> = {},
 ): NativeLoadContext {
   return {
-    machine: m,
+    machine: () => m,
     localCandidates: ["/sdk/brainfs.node"],
     exists: (path) => path in local,
     requireModule: (id) => {
@@ -69,12 +70,69 @@ describe("BFS-33 AC1: Each supported machine maps to its own platform package", 
   it("BFS-33 R1: a local development build loads first, with or without a platform package", () => {
     const m = machine("darwin", "arm64", "none");
     const local = { "/sdk/brainfs.node": { from: "local" } };
-    expect(loadNativeModuleFrom(context(m, {}, local))).toEqual({ from: "local" });
+    const probed = context(m, {}, local);
+    let machineProbes = 0;
+    probed.machine = () => {
+      machineProbes += 1;
+      return m;
+    };
+    expect(loadNativeModuleFrom(probed)).toEqual({ from: "local" });
+    expect(machineProbes).toBe(0);
     expect(
       loadNativeModuleFrom(
         context(m, { "@braingrid/brainfs-darwin-arm64": { from: "pkg" } }, local),
       ),
     ).toEqual({ from: "local" });
+  });
+
+  describe("BFS-33 R1: a Linux machine is glibc when Node reports a glibc runtime, and musl otherwise", () => {
+    const report = (header: Record<string, unknown> | Error) => ({
+      excludeNetwork: false,
+      getReport: () => {
+        if (header instanceof Error) throw header;
+        return { header };
+      },
+    });
+    it.each([
+      ["glibc 2.36 reported", "linux", report({ glibcVersionRuntime: "2.36" }), false],
+      ["no glibc reported (Alpine)", "linux", report({}), true],
+      ["an empty glibc version", "linux", report({ glibcVersionRuntime: "" }), true],
+      ["the report throws", "linux", report(new Error("report off")), true],
+      ["no report at all", "linux", undefined, true],
+      ["macOS, whatever the report says", "darwin", report({}), false],
+    ] as const)("%s", (_case, platform, r, musl) => {
+      expect(detectMusl(platform, r)).toBe(musl);
+    });
+
+    it("asks the report to leave out the network section, and restores the setting", () => {
+      let excludedDuringCall: boolean | undefined;
+      const r = {
+        excludeNetwork: false,
+        getReport() {
+          excludedDuringCall = this.excludeNetwork;
+          return { header: { glibcVersionRuntime: "2.39" } };
+        },
+      };
+      expect(detectMusl("linux", r)).toBe(false);
+      expect(excludedDuringCall).toBe(true);
+      expect(r.excludeNetwork).toBe(false);
+    });
+  });
+
+  it("BFS-33 R2: an installed package whose addon file is missing passes Node's error through", () => {
+    const m = machine("linux", "x64", "glibc");
+    const ctx = context(m, {});
+    const missingFile =
+      "/app/node_modules/@braingrid/brainfs-linux-x64-gnu/brainfs.linux-x64-gnu.node";
+    ctx.requireModule = () => {
+      throw moduleNotFound(missingFile);
+    };
+    expect(() => loadNativeModuleFrom(ctx)).toThrow(missingFile);
+    try {
+      loadNativeModuleFrom(ctx);
+    } catch (err) {
+      expect(err).not.toBeInstanceOf(BrainFsSdkError);
+    }
   });
 
   it("BFS-33 R2: an addon that fails to load passes its own error through", () => {
@@ -104,6 +162,11 @@ describe("BFS-33 AC2: A machine with no loadable addon gets an error that names 
     expect(caught).toBeInstanceOf(BrainFsSdkError);
     expect((caught as BrainFsSdkError).code).toBe("native_binary_missing");
     expect((caught as BrainFsSdkError).message).toContain(text);
+    if (_id !== "AC2.4") {
+      expect((caught as BrainFsSdkError).message).toContain(NATIVE_TARGETS.join(", "));
+    } else {
+      expect((caught as BrainFsSdkError).message).toContain("pnpm build");
+    }
   });
 });
 

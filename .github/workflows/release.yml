@@ -1,13 +1,18 @@
 # Publishes @braingrid/brainfs and its five platform packages to npm through Trusted Publishing
 # (OIDC), and attaches the static CLI binaries to the GitHub release. No NPM_TOKEN.
 # Provenance is on only while the repository is public: npm refuses it from a private one.
-# npm accepts the OIDC token only from this file (release.yml) in the `npm` environment, and only
-# for a package whose trusted publisher names this repository, this file and that environment.
-# The packages go live when the publish job ends; there is no approval step.
 #
-# Order: the tag check, then checks.yml (lint, type-check, Rust check, unit tests, and native.yml:
-# the addon and CLI of every target, built from the tag's commit and install-tested), then the
-# platform packages, then @braingrid/brainfs. A re-run skips each package npm already holds.
+# One-time setup before the first release (the publish fails with E404 or ENEEDAUTH without it):
+# - each of the six packages exists on npm and has a trusted publisher for BrainGridAI/brainfs,
+#   workflow release.yml, environment npm;
+# - the repository has an `npm` environment, limited to tags `v*`.
+# npm accepts the OIDC token only from this file in the `npm` environment. The packages go live
+# when the publish job ends; there is no approval step.
+#
+# Order: the tag check (the tag is v<version> of every manifest, on main), then checks.yml (lint,
+# type-check, Rust check, unit tests, and native.yml: the addon and CLI of every target, built
+# from the tag's commit and install-tested), then the platform packages, then @braingrid/brainfs.
+# A re-run skips each package npm already holds.
 name: release
 
 on:
@@ -27,6 +32,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -34,11 +41,19 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: node scripts/npm-release.mjs check-tag "$TAG"
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "the release commit $GITHUB_SHA is not on main: release from a commit of main"
+            exit 1
+          fi
 
   checks:
     needs: tag
     uses: ./.github/workflows/checks.yml
 
+  # Holds the OIDC token, so it installs no dependency and runs no third-party action: it takes
+  # the compiled SDK (sdk-dist) and the addons from the checks run.
   publish:
     needs: checks
     runs-on: ubuntu-latest
@@ -49,17 +64,17 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: pnpm
           registry-url: https://registry.npmjs.org
-      # Trusted Publishing needs npm >= 11.5.1; the runner's Node 22 npm is older.
+      # Trusted Publishing needs npm >= 11.5.1; the npm that ships with Node 22 is older.
       - run: npm install --global npm@12.2.3
       - run: npm --version
-      - run: pnpm install --frozen-lockfile
-      - run: node scripts/rust-gate.mjs dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-dist
+          path: packages/brainfs/dist
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*

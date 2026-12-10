@@ -15,15 +15,21 @@ Each GitHub release of `brainfs` attaches the CLI for three machines, and a `SHA
 | macOS on Apple Silicon | `brainfs-darwin-arm64` |
 | macOS on Intel | `brainfs-darwin-x86_64` |
 
-Download the binary of your machine and the checksums, check the binary, and put it on your `PATH`:
+Download the binary of your machine and the checksums from the latest release, check the binary,
+and put it on your `PATH`:
 
 ```sh
-gh release download v0.1.0 --repo BrainGridAI/brainfs --pattern brainfs-linux-x86_64-musl --pattern SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
+gh release download --repo BrainGridAI/brainfs --pattern brainfs-linux-x86_64-musl --pattern SHA256SUMS
+grep ' brainfs-linux-x86_64-musl$' SHA256SUMS | sha256sum -c -
 install -m 0755 brainfs-linux-x86_64-musl /usr/local/bin/brainfs
 ```
 
-On macOS, check with `shasum -a 256 --check --ignore-missing SHA256SUMS`.
+The check works with GNU and BusyBox `sha256sum`. On macOS, use `shasum -a 256 -c -` in its place.
+Add a tag such as `v0.1.0` after `download` for a given release. While the repository is private,
+`gh` must be signed in to an account that can read it.
+
+Linux arm64 has no CLI asset yet: build it with
+`cargo zigbuild --release --locked -p brainfs-cli --target aarch64-unknown-linux-musl`.
 
 ## Global options
 

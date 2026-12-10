@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 /**
  * The machines that get a prebuilt native addon. Each target is published as its own npm
  * package (`@braingrid/brainfs-<target>`), which the main package lists as an optional
@@ -18,7 +16,7 @@ export const NATIVE_TARGETS = [
 
 export type NativeTarget = (typeof NATIVE_TARGETS)[number];
 
-export const NATIVE_PACKAGE_SCOPE = "@braingrid";
+const NATIVE_PACKAGE_SCOPE = "@braingrid";
 
 export interface MachineDescription {
   platform: string;
@@ -45,26 +43,44 @@ export function nativePackageName(target: NativeTarget): string {
   return `${NATIVE_PACKAGE_SCOPE}/brainfs-${target}`;
 }
 
-export function nativeFileName(target: NativeTarget): string {
-  return `brainfs.${target}.node`;
+interface NodeReport {
+  excludeNetwork?: boolean;
+  getReport(): unknown;
 }
 
-/** Detects a musl C library. Returns false on any platform other than Linux. */
-export function detectMusl(platform: string = process.platform): boolean {
+/** The glibc version the Node process reports, or `undefined` when it reports none. */
+function reportedGlibc(report: NodeReport | undefined): string | undefined {
+  if (!report) {
+    return undefined;
+  }
+  // The network section is the slow part of a report, and the C library needs none of it.
+  const excludeNetwork = report.excludeNetwork;
+  report.excludeNetwork = true;
+  try {
+    const header = (report.getReport() as { header?: { glibcVersionRuntime?: unknown } }).header;
+    return typeof header?.glibcVersionRuntime === "string" && header.glibcVersionRuntime !== ""
+      ? header.glibcVersionRuntime
+      : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    report.excludeNetwork = excludeNetwork;
+  }
+}
+
+/**
+ * True on a Linux machine whose C library is musl. A Linux process is glibc when Node reports a
+ * glibc runtime, and musl otherwise: the same signal npm's libc filter reads to pick the platform
+ * package it installs. Always false on other platforms.
+ */
+export function detectMusl(
+  platform: string = process.platform,
+  report: NodeReport | undefined = process.report as NodeReport | undefined,
+): boolean {
   if (platform !== "linux") {
     return false;
   }
-  try {
-    if (readFileSync("/usr/bin/ldd", "utf8").includes("musl")) {
-      return true;
-    }
-  } catch {
-    // No ldd script (distroless images): fall back to the process report.
-  }
-  const report = process.report?.getReport() as
-    | { header?: { glibcVersionRuntime?: string } }
-    | undefined;
-  return !report?.header?.glibcVersionRuntime;
+  return reportedGlibc(report) === undefined;
 }
 
 export function currentMachine(): MachineDescription {

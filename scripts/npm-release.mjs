@@ -6,21 +6,21 @@
 //   node scripts/npm-release.mjs stamp                    list the platform packages as optionalDependencies,
 //                                                         and copy README.md, LICENSE and the logo into the package
 //   node scripts/npm-release.mjs plan [--held a,b]        print the packages to publish, platform packages first
-//   node scripts/npm-release.mjs publish                  npm publish each planned package
-//   node scripts/npm-release.mjs publish-args             print the npm publish arguments
-//
-// NPM_PROVENANCE=true adds --provenance. npm refuses provenance from a private repository, so
-// release.yml sets it only while the repository is public.
+//   node scripts/npm-release.mjs publish                  npm publish each package npm does not hold yet
 //   node scripts/npm-release.mjs cli-assets <in> <out>    name the CLI binaries for the release and write SHA256SUMS
+//   node scripts/npm-release.mjs targets                  print the native and CLI target lists as JSON
 //
 // Every command takes --root <dir> (default: the current directory).
+// publish adds --provenance only when NPM_PROVENANCE=true: npm refuses provenance from a private
+// repository, so release.yml sets it only while the repository is public.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** Keep in step with packages/brainfs/src/native-target.ts (tests/unit/npm-release.test.ts). */
-export const NATIVE_TARGETS = [
+const NATIVE_TARGETS = [
   "linux-x64-gnu",
   "linux-arm64-gnu",
   "linux-x64-musl",
@@ -29,7 +29,7 @@ export const NATIVE_TARGETS = [
 ];
 
 /** CLI build target → release asset name. */
-export const CLI_ASSETS = {
+const CLI_ASSETS = {
   "linux-x64-musl": "brainfs-linux-x86_64-musl",
   "darwin-arm64": "brainfs-darwin-arm64",
   "darwin-x64": "brainfs-darwin-x86_64",
@@ -38,7 +38,7 @@ export const CLI_ASSETS = {
 const MAIN_DIR = "packages/brainfs";
 
 /** Files the main package ships from the repository root; the README logo loads from the package (jsDelivr). */
-export const SHIPPED_FROM_ROOT = ["README.md", "LICENSE", "docs/assets/logo.png"];
+const SHIPPED_FROM_ROOT = ["README.md", "LICENSE", "docs/assets/logo.png"];
 
 function fail(message) {
   process.stderr.write(`npm-release: ${message}\n`);
@@ -128,34 +128,44 @@ function stamp(root) {
 }
 
 /** The publish order: platform packages first, then the main package; skip what npm holds. */
-export function publishPlan(root, held) {
+function publishPlan(root, held) {
   const dirs = [...NATIVE_TARGETS.map((t) => join(MAIN_DIR, "npm", t)), MAIN_DIR];
   return dirs
     .map((dir) => ({ dir, name: readJson(join(root, dir, "package.json")).name }))
     .filter((p) => !held.has(p.name));
 }
 
+/**
+ * The packages npm already holds at this version. `npm view` fails with E404 for a package or a
+ * version npm does not have; any other failure (network, auth, registry outage) stops the release,
+ * so a re-run never republishes a held package.
+ */
 function heldOnNpm(root) {
   const version = mainManifest(root).version;
   const held = new Set();
   for (const p of publishPlan(root, new Set())) {
+    let out;
     try {
-      const out = execFileSync("npm", ["view", `${p.name}@${version}`, "version"], {
+      out = execFileSync("npm", ["view", `${p.name}@${version}`, "version"], {
         encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      if (out.trim() === version) {
-        held.add(p.name);
+    } catch (err) {
+      const stderr = String(err.stderr ?? "");
+      if (/\bE404\b/.test(stderr)) {
+        continue;
       }
-    } catch {
-      // E404: not published yet.
+      fail(`npm view ${p.name}@${version} failed, so the publish plan is unknown:\n${stderr}`);
+    }
+    if (out.trim() === version) {
+      held.add(p.name);
     }
   }
   return held;
 }
 
 /** The `npm publish` arguments: provenance only when NPM_PROVENANCE is "true" (a public repository). */
-export function publishArgs(env = process.env) {
+function publishArgs(env = process.env) {
   const args = ["publish", "--access", "public"];
   if (env.NPM_PROVENANCE === "true") {
     args.push("--provenance");
@@ -228,8 +238,8 @@ function main(argv) {
       }
       return;
     }
-    case "publish-args":
-      process.stdout.write(`${publishArgs().join(" ")}\n`);
+    case "targets":
+      process.stdout.write(`${JSON.stringify({ native: NATIVE_TARGETS, cli: CLI_ASSETS })}\n`);
       return;
     case "publish":
       return publish(root);
@@ -241,4 +251,6 @@ function main(argv) {
   }
 }
 
-main(process.argv.slice(2));
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2));
+}

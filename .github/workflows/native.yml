@@ -36,39 +36,48 @@ jobs:
             rust: x86_64-unknown-linux-musl
             zig: x86_64-unknown-linux-musl
             file: ELF 64-bit LSB shared object, x86-64
-            cli: brainfs-linux-x86_64-musl
+            cli: true
           - target: darwin-arm64
             runner: macos-latest
             rust: aarch64-apple-darwin
             file: Mach-O 64-bit dynamically linked shared library arm64
-            cli: brainfs-darwin-arm64
+            cli: true
           - target: darwin-x64
             runner: macos-latest
             rust: x86_64-apple-darwin
             file: Mach-O 64-bit dynamically linked shared library x86_64
-            cli: brainfs-darwin-x86_64
+            cli: true
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       CARGO_TERM_COLOR: never
+      # Smaller packages and downloads; symbols are not needed at run time.
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+          # The musl addon builds in its own target dir (below), so both fingerprint sets stay cached.
+          cache-directories: target-cdylib
       - if: matrix.zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.14.1
       - if: matrix.zig
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-zigbuild
-      - name: Build the addon (Linux, cargo-zigbuild)
-        if: matrix.zig
-        # A musl cdylib must link the C library dynamically; the CLI below stays static.
+      - name: Build the addon (Linux glibc, cargo-zigbuild)
+        if: matrix.zig && !endsWith(matrix.target, 'musl')
+        run: cargo zigbuild --release --locked -p brainfs-napi --target ${{ matrix.zig }}
+      - name: Build the addon (Linux musl, cargo-zigbuild)
+        if: endsWith(matrix.target, 'musl')
+        # A musl cdylib must link the C library dynamically; the CLI below stays static. Its own
+        # target dir keeps the two RUSTFLAGS sets from rebuilding each other.
         env:
-          RUSTFLAGS: ${{ endsWith(matrix.target, 'musl') && '-C target-feature=-crt-static' || '' }}
+          RUSTFLAGS: -C target-feature=-crt-static
+          CARGO_TARGET_DIR: target-cdylib
         run: cargo zigbuild --release --locked -p brainfs-napi --target ${{ matrix.zig }}
       - name: Build the addon (macOS)
         if: ${{ !matrix.zig }}
@@ -76,8 +85,14 @@ jobs:
       - name: Name the addon brainfs.${{ matrix.target }}.node
         run: |
           mkdir -p out
-          lib="target/${{ matrix.rust }}/release/libbrainfs_napi.so"
-          if [ ! -f "$lib" ]; then lib="target/${{ matrix.rust }}/release/libbrainfs_napi.dylib"; fi
+          lib=""
+          for dir in target-cdylib target; do
+            for ext in so dylib; do
+              f="$dir/${{ matrix.rust }}/release/libbrainfs_napi.$ext"
+              if [ -z "$lib" ] && [ -f "$f" ]; then lib="$f"; fi
+            done
+          done
+          echo "addon: $lib"
           cp "$lib" "out/brainfs.${{ matrix.target }}.node"
           file "out/brainfs.${{ matrix.target }}.node" | tee out/file.txt
           grep -q "${{ matrix.file }}" out/file.txt
@@ -114,7 +129,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -164,7 +179,7 @@ jobs:
           name: native-${{ matrix.target }}
           path: native
       - if: matrix.platform == 'linux/arm64'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
       - name: Install the packed packages and run the SDK (on the runner)

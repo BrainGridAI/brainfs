@@ -43,8 +43,12 @@ pnpm add @braingrid/brainfs
 
 npm installs the prebuilt native addon of your machine from its own optional package: Linux x64
 and arm64 with glibc 2.17 or later, Linux x64 with musl (Alpine), and macOS on Apple Silicon or
-Intel. You need no Rust toolchain. The static `brainfs` CLI for Linux x64 and macOS is attached
-to each GitHub release with a `SHA256SUMS` file: see [CLI reference](docs/cli.md#install).
+Intel. You need no Rust toolchain. On any other machine (Windows, or Linux arm64 with musl),
+loading the SDK fails with `native_binary_missing` and the list of supported machines. In a
+bundled app (Next.js, webpack), keep `@braingrid/brainfs` external, for example in Next.js
+`serverExternalPackages`, so the native package is not dropped from the build. Each GitHub
+release attaches the static `brainfs` CLI for Linux x64 and macOS, with a `SHA256SUMS` file: see
+[CLI reference](docs/cli.md#install).
 
 ### 2. Commit an atomic turn and run virtual Bash on the host
 
