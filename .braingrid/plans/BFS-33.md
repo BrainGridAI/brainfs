@@ -374,7 +374,7 @@ Build both macOS targets on `macos-latest` with `MACOSX_DEPLOYMENT_TARGET=11.0`.
 builds with `-C target-feature=-crt-static`.
 
 Planner's call: smoke-test the packed install in CI on all five targets: linux-x64-gnu on
-`ubuntu-latest`, linux-x64-musl in `node:24-alpine`, linux-arm64-gnu in `node:24` under QEMU,
+`ubuntu-latest`, linux-x64-musl in `node:22-alpine`, linux-arm64-gnu in `node:22-bookworm-slim` under QEMU,
 darwin-arm64 on `macos-latest` and darwin-x64 on `macos-15-intel`. The smoke runs
 `scripts/npm-smoke.mjs`, the same steps as AC3.
 
