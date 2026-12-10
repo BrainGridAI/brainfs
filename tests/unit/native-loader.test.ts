@@ -107,7 +107,8 @@ describe("BFS-33 AC1: Each supported machine maps to its own platform package", 
       ["no glibc reported (Alpine)", "linux", report({}), true],
       ["an empty glibc version", "linux", report({ glibcVersionRuntime: "" }), true],
       ["the report throws", "linux", report(new Error("report off")), true],
-      ["no report at all", "linux", undefined, true],
+      // null, not undefined: an undefined argument takes the default, this process's own report.
+      ["no report at all", "linux", null, true],
       ["macOS, whatever the report says", "darwin", report({}), false],
     ] as const)("%s", (_case, platform, r, musl) => {
       expect(detectMusl(platform, r)).toBe(musl);

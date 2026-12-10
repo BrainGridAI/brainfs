@@ -49,7 +49,7 @@ interface NodeReport {
 }
 
 /** The glibc version the Node process reports, or `undefined` when it reports none. */
-function reportedGlibc(report: NodeReport | undefined): string | undefined {
+function reportedGlibc(report: NodeReport | null): string | undefined {
   if (!report) {
     return undefined;
   }
@@ -71,11 +71,12 @@ function reportedGlibc(report: NodeReport | undefined): string | undefined {
 /**
  * True on a Linux machine whose C library is musl. A Linux process is glibc when Node reports a
  * glibc runtime, and musl otherwise: the same signal npm's libc filter reads to pick the platform
- * package it installs. Always false on other platforms.
+ * package it installs. Always false on other platforms. `report` defaults to `process.report`;
+ * `null` stands for a Node process with no report API.
  */
 export function detectMusl(
   platform: string = process.platform,
-  report: NodeReport | undefined = process.report as NodeReport | undefined,
+  report: NodeReport | null = (process.report as NodeReport | undefined) ?? null,
 ): boolean {
   if (platform !== "linux") {
     return false;
