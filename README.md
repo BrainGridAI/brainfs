@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="120" alt="brainfs logo">
+</p>
+
 # brainfs
 
 `brainfs` is a Postgres-backed, content-addressed virtual filesystem, pure-Rust virtual Bash shell, and real OS mount (`FUSE3` on Linux, loopback `NFSv3` on macOS, and unprivileged `sync --watch` fallback) for AI agents and cloud sandboxes.
