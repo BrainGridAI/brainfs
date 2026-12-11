@@ -24,11 +24,14 @@ if (existsSync("tests/integration")) {
   // The same names and sources as tests/integration/helpers/global-setup-postgres.ts: an empty
   // value counts as unset.
   const testEnv = existsSync(".env.test.local") ? readFileSync(".env.test.local", "utf8") : "";
+  const fileValues = {};
+  for (const line of testEnv.split(/\r?\n/)) {
+    const m = /^[ \t]*(?:export[ \t]+)?([A-Z0-9_]+)[ \t]*=[ \t]*(.*?)[ \t]*$/.exec(line);
+    if (m) fileValues[m[1]] = m[2].replace(/^(['"])(.*)\1$/, "$2");
+  }
   const names = ["BRAINFS_TEST_PG_URL", "TEST_DATABASE_URL"];
   const hasExplicitDb = names.some(
-    (name) =>
-      Boolean(process.env[name]?.trim()) ||
-      new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=\\s*['"]?[^\\s'"]`, "m").test(testEnv),
+    (name) => Boolean(process.env[name]?.trim()) || Boolean(fileValues[name]?.trim()),
   );
   if (!hasExplicitDb) {
     try {

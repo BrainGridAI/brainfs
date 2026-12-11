@@ -1,4 +1,14 @@
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +17,7 @@ import {
   externalServerUrl,
   MIGRATIONS_DIR,
   templateNameFor,
+  waitForServer,
 } from "../integration/helpers/global-setup-postgres.js";
 
 // BFS-36: the integration suite shares one Postgres server. These checks need no server.
@@ -25,7 +36,7 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
 }
 
 /** A docker argument list that starts a container of the Postgres image (the literal form). */
-const RUNS_PG_CONTAINER = /\[\s*"run"[^\]]*pgvector\/pgvector/s;
+const RUNS_PG_CONTAINER = /\[\s*(?:"container",\s*)?"run"[^\]]*pgvector\/pgvector/s;
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
   it("BFS-36 AC1: no test file starts its own Postgres container", () => {
@@ -44,6 +55,9 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
     expect(offenders).toEqual([]);
     // The guard sees the form it refuses.
     expect(RUNS_PG_CONTAINER.test(`["run", "-d", "pgvector/pgvector:pg17"]`)).toBe(true);
+    expect(RUNS_PG_CONTAINER.test(`["container", "run", "-d", "pgvector/pgvector:pg17"]`)).toBe(
+      true,
+    );
     expect(RUNS_PG_CONTAINER.test(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(
       false,
     );
@@ -96,6 +110,50 @@ describe("BFS-36 R6: which variable names the server", () => {
       expect(externalServerUrl(env, file)).toBe(result);
     });
   }
+});
+
+describe("BFS-36 R6: release preflight and a stalled server", () => {
+  it("BFS-36 AC12: release preflight counts an empty assignment as unset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "brainfs-preflight-"));
+    try {
+      mkdirSync(join(dir, "tests/integration"), { recursive: true });
+      writeFileSync(join(dir, ".env.test.local"), "BRAINFS_TEST_PG_URL=\n# a comment\n");
+      const run = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/release-preflight.mjs")], {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: process.env.HOME ?? "",
+          DOCKER_HOST: "unix:///nonexistent/brainfs-preflight.sock",
+        },
+      });
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("no BRAINFS_TEST_PG_URL set");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("BFS-36 AC11: a server that accepts and never answers fails within the deadline", async () => {
+    const server = createServer(() => {
+      // accept the socket and say nothing
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    const started = Date.now();
+    try {
+      const err = await waitForServer(
+        `postgres://postgres:s3cret@127.0.0.1:${port}/postgres`,
+        2_000,
+      ).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain(`127.0.0.1:${port}`);
+      expect((err as Error).message).not.toContain("s3cret");
+      expect(Date.now() - started).toBeLessThan(4_000);
+    } finally {
+      server.close();
+    }
+  });
 });
 
 describe("BFS-36 R9: the integration project runs files one at a time", () => {

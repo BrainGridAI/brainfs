@@ -124,20 +124,32 @@ export async function waitForServer(
   const deadline = Date.now() + timeoutMs;
   let last = "";
   while (Date.now() < deadline) {
-    const client = new pg.Client({
-      connectionString: adminUrl,
-      connectionTimeoutMillis: ATTEMPT_TIMEOUT_MS,
-      query_timeout: ATTEMPT_TIMEOUT_MS,
-    });
+    // One bound for the handshake and the query together, and never past the overall deadline.
+    const bound = Math.max(250, Math.min(ATTEMPT_TIMEOUT_MS, deadline - Date.now()));
+    const client = new pg.Client({ connectionString: adminUrl });
     client.on("error", () => {});
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await client.connect();
-      await client.query("SELECT 1");
+      await Promise.race([
+        (async () => {
+          await client.connect();
+          await client.query("SELECT 1");
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`no answer within ${bound} ms`)), bound);
+        }),
+      ]);
+      clearTimeout(timer);
       await client.end();
       return;
     } catch (err) {
+      clearTimeout(timer);
       last = (err as Error).message;
-      await client.end().catch(() => {});
+      // A stalled connection is dropped without waiting for its goodbye.
+      (
+        client as unknown as { connection?: { stream?: { destroy(): void } } }
+      ).connection?.stream?.destroy();
+      void client.end().catch(() => {});
       await new Promise((r) => setTimeout(r, 250));
     }
   }
@@ -310,10 +322,23 @@ export const cliMigrator: TemplateMigrator = async (url) => {
   if (!existsSync(bin)) {
     throw new Error(`Missing ${bin}; run \`node scripts/rust-gate.mjs build\` first`);
   }
-  await execFileAsync(bin, ["migrate", "--with-search", "--database-url", url], {
-    encoding: "utf8",
-    timeout: 120_000,
-  });
+  // The URL goes through the environment, not argv: a failed command's message repeats its
+  // argv, and argv is visible to other users of the machine while it runs.
+  try {
+    await execFileAsync(bin, ["migrate", "--with-search"], {
+      encoding: "utf8",
+      timeout: 120_000,
+      env: { ...process.env, BRAINFS_DATABASE_URL: url, DATABASE_URL: "" },
+    });
+  } catch (err) {
+    const e = err as Error & { stderr?: string; code?: unknown; signal?: unknown };
+    const server = describeServer(url);
+    throw new Error(
+      `brainfs migrate of the test template failed on ${server.redacted} (exit ${String(
+        e.code ?? e.signal ?? "?",
+      )}): ${server.scrub(String(e.stderr || e.message)).trim()}`,
+    );
+  }
 };
 
 /** The migration versions that the files of `migrationsDir` name, in order. */

@@ -173,12 +173,17 @@ describe("BFS-36 R4: an empty database where a test needs one", () => {
   for (const [row, empty, present] of cases) {
     it(`BFS-36 AC8.${row}: empty ${empty} gives fs_blobs ${present ? "present" : "absent"}`, async () => {
       const template1 = withDatabase(shared.adminUrl, "template1");
-      await query(template1, "CREATE TABLE IF NOT EXISTS fs_blobs (probe int)");
+      // Only a table this test creates is removed again: a server may hold its own.
+      const [had] = await query<{ t: string | null }>(
+        template1,
+        "SELECT to_regclass('public.fs_blobs')::text AS t",
+      );
+      if (!had?.t) await query(template1, "CREATE TABLE fs_blobs (probe int)");
       let db: TestDatabase;
       try {
         db = await fileDatabase({ empty });
       } finally {
-        await query(template1, "DROP TABLE IF EXISTS fs_blobs");
+        if (!had?.t) await query(template1, "DROP TABLE IF EXISTS fs_blobs");
       }
       const tables = (
         await query<{ table_name: string }>(
@@ -256,6 +261,20 @@ describe("BFS-36 R6: a server named by the environment", () => {
   }
 });
 
+describe("BFS-36 R6: a failed template migrate", () => {
+  it("BFS-36 AC11: a failed template migrate names the server and holds no password", async () => {
+    const url = new URL(shared.adminUrl);
+    url.username = "postgres";
+    url.password = "s3cret-migrate";
+    url.pathname = "/brainfs_no_such_database";
+    const err = await cliMigrator(url.toString()).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("brainfs migrate of the test template failed on");
+    expect((err as Error).message).toContain(`${url.hostname}:${url.port}`);
+    expect((err as Error).message).not.toContain("s3cret-migrate");
+  });
+});
+
 describe("BFS-36 R7: leftovers of a crashed run", () => {
   it("BFS-36 AC13: only an old file database of the setup's role is swept", async () => {
     const now = Date.now();
@@ -263,8 +282,9 @@ describe("BFS-36 R7: leftovers of a crashed run", () => {
     const youngName = newTestDatabaseName(now - 3600_000);
     const otherRole = `brainfs_probe_${randomBytes(3).toString("hex")}`;
     const otherOld = newTestDatabaseName(now - 7 * 3600_000);
+    // Every name is this run's own, so a run in another worktree never shares a fixture.
     const lookalikes = [
-      "t_1700000000_abcdef12",
+      `t_1700000000_${randomBytes(4).toString("hex")}`,
       `brainfs_t_1700000000_${randomBytes(4).toString("hex")}_extra`,
     ];
     await admin(`CREATE ROLE ${ident(otherRole)}`);
@@ -275,8 +295,8 @@ describe("BFS-36 R7: leftovers of a crashed run", () => {
       await admin(
         `CREATE DATABASE ${ident(otherOld)} OWNER ${ident(otherRole)} TEMPLATE template0`,
       );
-      const dropped = await sweepStaleDatabases(shared.adminUrl, now);
-      expect(dropped).toContain(oldName);
+      // Another run's setup may sweep the old database first: what counts is that it is gone.
+      await sweepStaleDatabases(shared.adminUrl, now);
       expect(await databaseExists(oldName)).toBe(false);
       for (const kept of [youngName, otherOld, ...lookalikes]) {
         expect(await databaseExists(kept), kept).toBe(true);

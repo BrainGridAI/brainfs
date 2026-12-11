@@ -60,10 +60,10 @@ under `crates/`. The 7 files that need a database get it from the helper: `vfs-a
 `blob-pins`, `blob-pins-migrate`, `blob-pins-probes`, `perf-and-battle`, `cloud-sandboxes`
 and `mount-auto-save`. The guard reads the literal forms: a source that holds the image name
 `pgvector/pgvector` and the string `"run"`, and the text `TEST_DATABASE_URL`. Out: a container
-start or a variable read built from constants or a wrapper, which review covers (Q2) · Out: the files of
-`tests/integration/helpers/`, the setup itself (R11)
-`blob-pins-bench.test.ts`, which asks for no database and calls a benchmark script that keeps its
-own server, as the cloud benchmark of `cloud-sandboxes.test.ts` does (D2).
+start or a variable read built from constants or a wrapper, which review covers (D5) · the files
+of `tests/integration/helpers/`, which are the setup itself (R2) · `blob-pins-bench.test.ts`,
+which asks for no database and calls a benchmark script that keeps its own server, as the cloud
+benchmark of `cloud-sandboxes.test.ts` does (D2).
 
 ```gherkin
 @AC1 @unit
@@ -427,7 +427,8 @@ server (`BRAINFS_TEST_PG_URL`).
   (the tests load the addon of the same build, and the battle budgets count round trips, not
   time).
 - **D5** (made): Limits the suite accepts, because the server serves tests only and a failure is
-  loud: a lost answer of `docker run`, `docker start` or `CREATE DATABASE` is reconciled by the
+  loud: an indirect container start or variable read that the AC1 guard cannot see is a review
+  finding, not a guard hit; a lost answer of `docker run`, `docker start` or `CREATE DATABASE` is reconciled by the
   next inspect or by the sweep after K1, not at once; a crash between the migrate and the marker
   migrates the same files again on the next setup; a direct vitest run with a CLI older than the
   migration files is the maintainer's to rebuild (D4); a stalled handshake may pass K6 by one

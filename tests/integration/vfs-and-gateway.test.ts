@@ -40,13 +40,11 @@ class InMemoryTestObjectStore implements BrainFsObjectStore {
 }
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
 let testDb: TestDatabase | null = null;
 
 describe("BrainFS Postgres VFS integration scenarios", () => {
   beforeAll(async () => {
     testDb = await startTestPostgresContainer();
-    managedContainerId = testDb.containerId;
     databaseUrl = testDb.url;
 
     // Apply core + search migrations once before scenarios run.
@@ -1588,9 +1586,9 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
         // 2. dbAdapter: { query } without connectionString executes real SQL against Postgres!
         const wsAdapter = `adv-dbadapter-${randomUUID().slice(0, 6)}`;
-        const cid = managedContainerId;
-        const dbName = testDb?.dbName ?? "";
-        if (cid) {
+        // The file's own database, on the shared container or on a server BRAINFS_TEST_PG_URL names.
+        const db = testDb;
+        if (db) {
           const psqlQuery = async (
             sql: string,
             params?: unknown[],
@@ -1618,52 +1616,11 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
             const trimmed = boundSql.trim().replace(/;$/, "");
             const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
             if (!hasResultRows) {
-              execFileSync(
-                "docker",
-                [
-                  "exec",
-                  "-i",
-                  cid,
-                  "psql",
-                  "-v",
-                  "ON_ERROR_STOP=1",
-                  "-U",
-                  "postgres",
-                  "-d",
-                  dbName,
-                ],
-                {
-                  input: boundSql,
-                  encoding: "utf8",
-                  env: DOCKER_ENV,
-                  stdio: ["pipe", "pipe", "pipe"],
-                },
-              );
+              runTestPsql(db, boundSql);
               return { rows: [] };
             }
             const wrapped = `WITH _q AS (${trimmed}) SELECT COALESCE(json_agg(row_to_json(_q)), '[]'::json)::text FROM _q;`;
-            const out = execFileSync(
-              "docker",
-              [
-                "exec",
-                "-i",
-                cid,
-                "psql",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "postgres",
-                "-d",
-                dbName,
-                "-tAq",
-              ],
-              {
-                input: wrapped,
-                encoding: "utf8",
-                env: DOCKER_ENV,
-                stdio: ["pipe", "pipe", "pipe"],
-              },
-            ).trim();
+            const out = runTestPsql(db, wrapped, ["-tAq"]).trim();
             const parsed = out
               ? (JSON.parse(out.split("\n").pop() ?? "[]") as Record<string, unknown>[])
               : [];
