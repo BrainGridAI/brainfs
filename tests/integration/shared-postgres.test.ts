@@ -21,9 +21,8 @@ import {
   withDatabase,
 } from "./helpers/global-setup-postgres.js";
 import {
-  canConnect,
   dropTestDatabase,
-  runTestPsql,
+  hostPsql,
   splitPassword,
   startTestPostgresContainer,
   type TestDatabase,
@@ -276,55 +275,26 @@ describe("BFS-36 R6: a server named by the environment", () => {
 
 describe("BFS-36 R6: a failed psql on an external server", () => {
   const hasPsql = spawnSync("psql", ["--version"], { env: DOCKER_ENV }).status === 0;
-  // The second row stands for a server that admits only its configured login: the role exists
-  // but may not connect, so there is no echo to check; the probe must report the refusal.
-  const logins: Array<[string, string]> = [
-    ["admitted", ""],
-    ["refused", "CONNECTION LIMIT 0"],
-  ];
-  for (const [login, limit] of logins) {
-    it.skipIf(!hasPsql)(
-      `BFS-36 AC11: a failed host psql holds no password (login ${login})`,
-      async ({ skip }) => {
-        const db = await fileDatabase();
-        // A login role of this test, so psql connects with a password it then echoes in an error.
-        const role = `brainfs_psql_${randomBytes(4).toString("hex")}`;
-        const password = `s3cret-psql-${randomBytes(4).toString("hex")}`;
-        await query(db.url, `CREATE ROLE ${ident(role)} LOGIN ${limit} PASSWORD '${password}'`);
-        try {
-          const url = new URL(db.url);
-          url.username = role;
-          url.password = password;
-          // A server that admits only its configured login cannot show the echo: nothing to prove.
-          const admitted = await canConnect(url.toString());
-          if (login === "refused") {
-            // The probe sees the refusal, so the admitted row skips on such a server, never fails.
-            expect(admitted).toBe(false);
-            return;
-          }
-          if (!admitted) skip();
-          const err = (() => {
-            try {
-              runTestPsql(
-                { ...db, containerId: null, url: url.toString() },
-                `SELECT '${password}'::int`,
-              );
-              return null;
-            } catch (e) {
-              return e as Error & { stderr?: string };
-            }
-          })();
-          expect(err).toBeInstanceOf(Error);
-          expect(err?.stderr).toContain("invalid input syntax");
-          // Every field a reporter may print, not only the message.
-          const fields = JSON.stringify({ ...err, message: err?.message, stack: err?.stack });
-          expect(fields).not.toContain(password);
-        } finally {
-          await query(db.url, `DROP ROLE IF EXISTS ${ident(role)}`);
-        }
-      },
-    );
-  }
+  it.skipIf(!hasPsql)("BFS-36 AC11: a failed host psql holds no password", async () => {
+    // psql rejects an option that carries the password before it connects, so the case needs no
+    // login and holds on any server: the password is in the URL and in psql's own error output.
+    const password = `s3cret-psql-${randomBytes(4).toString("hex")}`;
+    const url = new URL(shared.adminUrl);
+    url.password = password;
+    const err = (() => {
+      try {
+        hostPsql(url.toString(), "SELECT 1", [`--${password}`]);
+        return null;
+      } catch (e) {
+        return e as Error & { stderr?: string };
+      }
+    })();
+    expect(err).toBeInstanceOf(Error);
+    expect(err?.stderr).toMatch(/option/);
+    // Every field a reporter may print, not only the message.
+    const fields = JSON.stringify({ ...err, message: err?.message, stack: err?.stack });
+    expect(fields).not.toContain(password);
+  });
 
   it("BFS-36 AC11: psql gets no password in argv and keeps the other options as written", () => {
     expect(

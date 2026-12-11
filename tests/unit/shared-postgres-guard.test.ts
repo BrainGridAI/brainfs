@@ -37,7 +37,7 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
   it("BFS-36 AC1: no test file starts its own Postgres container", async () => {
-    const { RUNS_PG_CONTAINER } = await import("./helpers/pg-container-guard.js");
+    const { startsPgContainer } = await import("./helpers/pg-container-guard.js");
     const helpers = join(REPO_ROOT, "tests/integration/helpers");
     const files = [
       ...walk(join(REPO_ROOT, "tests/integration"), (p) => p.endsWith(".test.ts")),
@@ -47,43 +47,49 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
     const offenders = files
       .filter((p) => {
         const src = readFileSync(p, "utf8");
-        return RUNS_PG_CONTAINER.test(src) || src.includes("TEST_DATABASE_URL");
+        return startsPgContainer(src) || src.includes("TEST_DATABASE_URL");
       })
       .map((p) => relative(REPO_ROOT, p));
     expect(offenders).toEqual([]);
     // The guard sees the form it refuses.
-    expect(RUNS_PG_CONTAINER.test(`["run", "-d", "pgvector/pgvector:pg17"]`)).toBe(true);
-    expect(RUNS_PG_CONTAINER.test(`["container", "run", "-d", "pgvector/pgvector:pg17"]`)).toBe(
-      true,
-    );
+    expect(startsPgContainer(`["run", "-d", "pgvector/pgvector:pg17"]`)).toBe(true);
+    expect(startsPgContainer(`["container", "run", "-d", "pgvector/pgvector:pg17"]`)).toBe(true);
     expect(
-      RUNS_PG_CONTAINER.test(`["--debug", "container", "run", "-d", "pgvector/pgvector:pg17"]`),
+      startsPgContainer(`["--debug", "container", "run", "-d", "pgvector/pgvector:pg17"]`),
     ).toBe(true);
     expect(
-      RUNS_PG_CONTAINER.test(`["--context", "colima", "run", "-d", "pgvector/pgvector:pg17"]`),
+      startsPgContainer(`["--context", "colima", "run", "-d", "pgvector/pgvector:pg17"]`),
     ).toBe(true);
     expect(
-      RUNS_PG_CONTAINER.test(
+      startsPgContainer(
         `["--host", "tcp://[::1]:2375", "container", "run", "-d", "pgvector/pgvector:pg17"]`,
       ),
     ).toBe(true);
     expect(
-      RUNS_PG_CONTAINER.test(
+      startsPgContainer(
         `[\n  "run",\n  "-d",\n  "--name",\n  name,\n  "pgvector/pgvector:pg17",\n]`,
       ),
     ).toBe(true);
-    expect(RUNS_PG_CONTAINER.test(`["run", /* managed image */ "pgvector/pgvector:pg17"]`)).toBe(
-      true,
-    );
+    expect(startsPgContainer(`["run", /* managed image */ "pgvector/pgvector:pg17"]`)).toBe(true);
     expect(
-      RUNS_PG_CONTAINER.test(`[\n  "run", // start it\n  "-d",\n  "pgvector/pgvector:pg17",\n]`),
+      startsPgContainer(`[\n  "run", // start it\n  "-d",\n  "pgvector/pgvector:pg17",\n]`),
     ).toBe(true);
-    expect(RUNS_PG_CONTAINER.test(`["image", "inspect", "run", "pgvector/pgvector:pg17"]`)).toBe(
-      false,
-    );
-    expect(RUNS_PG_CONTAINER.test(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(
-      false,
-    );
+    expect(startsPgContainer(`["image", "inspect", "run", "pgvector/pgvector:pg17"]`)).toBe(false);
+    expect(
+      startsPgContainer(
+        `[/* first */ "image", "inspect", /* second */ "run", "pgvector/pgvector:pg17"]`,
+      ),
+    ).toBe(false);
+    expect(
+      startsPgContainer(`["run", "--cpus", cpuQuota / cpuPeriod, "pgvector/pgvector:pg17"]`),
+    ).toBe(true);
+    expect(
+      startsPgContainer(`Command::new("docker").args(["run", "-d", "pgvector/pgvector:pg17"])`),
+    ).toBe(true);
+    expect(
+      startsPgContainer(`fn f<'a>(x: &'a str) { let q = '['; ["run", "pgvector/pgvector:pg17"]; }`),
+    ).toBe(true);
+    expect(startsPgContainer(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(false);
   });
 });
 

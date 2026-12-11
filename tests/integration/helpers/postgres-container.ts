@@ -92,8 +92,15 @@ export function runTestPsql(db: TestDatabase, sqlInput: string, extraArgs: strin
       { input: sqlInput, encoding: "utf8", env: DOCKER_ENV, stdio: ["pipe", "pipe", "pipe"] },
     );
   }
-  // The password goes through the environment, never argv, and an error is scrubbed of it.
-  const { target, password } = splitPassword(db.url);
+  return hostPsql(db.url, sqlInput, extraArgs);
+}
+
+/**
+ * Runs the host's psql on a Postgres URL. The password goes through the environment, never argv,
+ * and an error is scrubbed of it.
+ */
+export function hostPsql(url: string, sqlInput: string, extraArgs: string[] = []): string {
+  const { target, password } = splitPassword(url);
   try {
     return execFileSync("psql", [target, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
       input: sqlInput,
@@ -103,7 +110,7 @@ export function runTestPsql(db: TestDatabase, sqlInput: string, extraArgs: strin
     });
   } catch (err) {
     // A fresh error: the child-process error also keeps raw output in fields such as `output`.
-    const { scrub } = describeServer(db.url);
+    const { scrub } = describeServer(url);
     const e = err as Error & { stderr?: unknown; stdout?: unknown; status?: unknown };
     const text = (value: unknown) => scrub(typeof value === "string" ? value : "");
     throw Object.assign(new Error(scrub(e.message)), {
@@ -141,19 +148,6 @@ function formDecode(text: string): string {
     return decodeURIComponent(text.replace(/\+/g, " "));
   } catch {
     return text;
-  }
-}
-
-/** True when a session can log in at `url`; a refused login or an unreachable server is false. */
-export async function canConnect(url: string): Promise<boolean> {
-  const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
-  try {
-    await client.connect();
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await client.end().catch(() => undefined);
   }
 }
 
