@@ -93,27 +93,45 @@ export function runTestPsql(db: TestDatabase, sqlInput: string, extraArgs: strin
     );
   }
   // The password goes through the environment, never argv, and an error is scrubbed of it.
-  const target = new URL(db.url);
-  const password = target.password
-    ? decodeURIComponent(target.password)
-    : (target.searchParams.get("password") ?? "");
-  target.password = "";
-  target.searchParams.delete("password");
+  const { target, password } = splitPassword(db.url);
   try {
-    return execFileSync("psql", [target.toString(), "-v", "ON_ERROR_STOP=1", ...extraArgs], {
+    return execFileSync("psql", [target, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
       input: sqlInput,
       encoding: "utf8",
       env: password ? { ...DOCKER_ENV, PGPASSWORD: password } : DOCKER_ENV,
       stdio: ["pipe", "pipe", "pipe"],
     });
   } catch (err) {
+    // A fresh error: the child-process error also keeps raw output in fields such as `output`.
     const { scrub } = describeServer(db.url);
-    const e = err as Error & { stderr?: unknown; stdout?: unknown };
-    e.message = scrub(e.message);
-    if (typeof e.stderr === "string") e.stderr = scrub(e.stderr);
-    if (typeof e.stdout === "string") e.stdout = scrub(e.stdout);
-    throw e;
+    const e = err as Error & { stderr?: unknown; stdout?: unknown; status?: unknown };
+    const text = (value: unknown) => scrub(typeof value === "string" ? value : "");
+    throw Object.assign(new Error(scrub(e.message)), {
+      status: e.status,
+      stdout: text(e.stdout),
+      stderr: text(e.stderr),
+    });
   }
+}
+
+/**
+ * Splits a Postgres URL into the URL psql gets in argv, with no password in its userinfo or
+ * query, and the password. The other query options keep their bytes as written.
+ */
+export function splitPassword(url: string): { target: string; password: string } {
+  const u = new URL(url);
+  let password = u.password ? decodeURIComponent(u.password) : "";
+  u.password = "";
+  const kept: string[] = [];
+  for (const pair of u.search.replace(/^\?/, "").split("&")) {
+    if (!pair) continue;
+    if (/^password=/i.test(pair)) {
+      if (!password)
+        password = decodeURIComponent(pair.slice("password=".length).replace(/\+/g, " "));
+    } else kept.push(pair);
+  }
+  u.search = kept.length ? `?${kept.join("&")}` : "";
+  return { target: u.toString(), password };
 }
 
 /** Remove a container and ignore errors (it may already be gone). */

@@ -432,8 +432,7 @@ server (`BRAINFS_TEST_PG_URL`).
   next inspect or by the sweep after K1, not at once; a crash between the migrate and the marker
   migrates the same files again on the next setup; a direct vitest run with a CLI older than the
   migration files is the maintainer's to rebuild (D4); a stalled handshake may pass K6 by one
-  attempt bound; `release-preflight.mjs` reads the first assignment of a name where the setup
-  reads the last; the reuse of a stopped container with a setting on has no scenario; the external
+  attempt bound; the reuse of a stopped container with a setting on has no scenario; the external
   server must hold `vector` and `pgcrypto`; the `pgvector/pgvector:pg16` lookups of
   `vfs-and-gateway` stay as they are (outside this goal); `.braingrid/plans/BFS-33.md` stays the
   record of that plan. Decided: planner.

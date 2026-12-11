@@ -23,6 +23,7 @@ import {
 import {
   dropTestDatabase,
   runTestPsql,
+  splitPassword,
   startTestPostgresContainer,
   type TestDatabase,
 } from "./helpers/postgres-container.js";
@@ -276,22 +277,46 @@ describe("BFS-36 R6: a failed psql on an external server", () => {
   const hasPsql = spawnSync("psql", ["--version"], { env: DOCKER_ENV }).status === 0;
   it.skipIf(!hasPsql)("BFS-36 AC11: a failed host psql holds no password", async () => {
     const db = await fileDatabase();
-    const url = new URL(db.url);
-    url.password = "s3cret-psql";
-    const err = (() => {
-      try {
-        runTestPsql(
-          { ...db, containerId: null, url: url.toString() },
-          "SELECT * FROM no_such_table",
-        );
-        return null;
-      } catch (e) {
-        return e as Error & { stderr?: string };
-      }
-    })();
-    expect(err).toBeInstanceOf(Error);
-    expect(err?.message).not.toContain("s3cret-psql");
-    expect(String(err?.stderr ?? "")).not.toContain("s3cret-psql");
+    // A login role of this test, so psql connects with a password it then echoes in an error.
+    const role = `brainfs_psql_${randomBytes(4).toString("hex")}`;
+    const password = `s3cret-psql-${randomBytes(4).toString("hex")}`;
+    await query(db.url, `CREATE ROLE ${ident(role)} LOGIN PASSWORD '${password}'`);
+    try {
+      const url = new URL(db.url);
+      url.username = role;
+      url.password = password;
+      const err = (() => {
+        try {
+          runTestPsql(
+            { ...db, containerId: null, url: url.toString() },
+            `SELECT '${password}'::int`,
+          );
+          return null;
+        } catch (e) {
+          return e as Error & { stderr?: string };
+        }
+      })();
+      expect(err).toBeInstanceOf(Error);
+      expect(err?.stderr).toContain("invalid input syntax");
+      // Every field a reporter may print, not only the message.
+      const fields = JSON.stringify({ ...err, message: err?.message, stack: err?.stack });
+      expect(fields).not.toContain(password);
+    } finally {
+      await query(db.url, `DROP ROLE IF EXISTS ${ident(role)}`);
+    }
+  });
+
+  it("BFS-36 AC11: psql gets no password in argv and keeps the other options as written", () => {
+    expect(
+      splitPassword("postgres://u:p%40ss@h:5432/d?options=-c%20statement_timeout%3D5000"),
+    ).toEqual({
+      target: "postgres://u@h:5432/d?options=-c%20statement_timeout%3D5000",
+      password: "p@ss",
+    });
+    expect(splitPassword("postgres://u@h/d?sslmode=disable&password=q%2Bw")).toEqual({
+      target: "postgres://u@h/d?sslmode=disable",
+      password: "q+w",
+    });
   });
 });
 
@@ -303,10 +328,12 @@ describe("BFS-36 R6: a failed template migrate", () => {
     url.username = "postgres";
     url.password = "s3cret-migrate";
     url.pathname = `/${absent}`;
+    // No query option may name another database (dbname=) in place of the path.
+    url.search = "";
     const err = await cliMigrator(url.toString()).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("brainfs migrate of the test template failed on");
-    expect((err as Error).message).toContain(describeServer(url.toString()).hostPort);
+    expect((err as Error).message).toContain(describeServer(url.toString()).redacted);
     expect((err as Error).message).not.toContain("s3cret-migrate");
     const left = await query(shared.adminUrl, "SELECT 1 FROM pg_database WHERE datname = $1", [
       absent,

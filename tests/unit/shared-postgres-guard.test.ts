@@ -36,10 +36,17 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
 }
 
 /**
- * A docker argument list that starts a container of the Postgres image (the literal form): "run"
- * anywhere in the list, so global options such as "--debug" or "container" before it still count.
+ * A docker argument list that starts a container of the Postgres image (the literal form). Before
+ * "run" come only global options, each with an optional value, and "container"; a command such as
+ * `image inspect run` does not count. The elements are read as strings, so a value that holds a
+ * bracket (an IPv6 host) does not end the list.
  */
-const RUNS_PG_CONTAINER = /\[[^\]]*"run"[^\]]*pgvector\/pgvector/s;
+const ELEMENT = String.raw`(?:"[^"]*"|'[^']*'|\x60[^\x60]*\x60|[^,"'\x60\[\]]+)`;
+const GLOBAL_OPTION = String.raw`"-[^"]*"(?:\s*,\s*"[^"-][^"]*")?`;
+const RUNS_PG_CONTAINER = new RegExp(
+  String.raw`\[\s*(?:${GLOBAL_OPTION}\s*,\s*)*(?:"container"\s*,\s*)?"run"(?:\s*,\s*${ELEMENT})*?\s*,\s*"[^"]*pgvector\/pgvector[^"]*"`,
+  "s",
+);
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
   it("BFS-36 AC1: no test file starts its own Postgres container", () => {
@@ -67,6 +74,19 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
     expect(
       RUNS_PG_CONTAINER.test(`["--context", "colima", "run", "-d", "pgvector/pgvector:pg17"]`),
     ).toBe(true);
+    expect(
+      RUNS_PG_CONTAINER.test(
+        `["--host", "tcp://[::1]:2375", "container", "run", "-d", "pgvector/pgvector:pg17"]`,
+      ),
+    ).toBe(true);
+    expect(
+      RUNS_PG_CONTAINER.test(
+        `[\n  "run",\n  "-d",\n  "--name",\n  name,\n  "pgvector/pgvector:pg17",\n]`,
+      ),
+    ).toBe(true);
+    expect(RUNS_PG_CONTAINER.test(`["image", "inspect", "run", "pgvector/pgvector:pg17"]`)).toBe(
+      false,
+    );
     expect(RUNS_PG_CONTAINER.test(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(
       false,
     );
