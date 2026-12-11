@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainFs } from "@braingrid/brainfs";
@@ -19,6 +19,8 @@ import {
   ident,
   migrationVersions,
   newTestDatabaseName,
+  pendingBarrierVolumes,
+  removeBarrierVolumes,
   setupSharedPostgres,
   sweepStaleDatabases,
   syncStartRecorder,
@@ -461,25 +463,53 @@ describe("BFS-36 R11: one container start per run", () => {
     },
   );
 
-  it("BFS-36 AC18: the barrier's Docker calls are bounded and a failed call fails the count", async () => {
-    // `docker events` with no --until never ends: the bounded runner must stop it.
-    const started = Date.now();
-    expect(() => boundedDocker(500)(["events"])).toThrow();
-    expect(Date.now() - started).toBeLessThan(5_000);
-    const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));
-    try {
-      const recorder = { log: join(dir, "starts.log"), errorLog: join(dir, "starts.err") };
-      writeFileSync(recorder.log, "");
-      writeFileSync(recorder.errorLog, "");
-      const stuck = () => {
-        throw new Error("spawnSync docker ETIMEDOUT");
-      };
-      expect(await syncStartRecorder(recorder, 1_000, stuck)).toBe(false);
-      expect(readFileSync(recorder.errorLog, "utf8")).toMatch(/ETIMEDOUT/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it.skipIf(!ownsContainer)(
+    "BFS-36 AC18: the barrier's Docker calls are bounded and a failed call fails the count",
+    async () => {
+      // `docker events` with no --until never ends: the bounded runner must time it out.
+      const started = Date.now();
+      let timedOut: unknown = null;
+      try {
+        boundedDocker(500)(["events"]);
+      } catch (e) {
+        timedOut = e;
+      }
+      expect((timedOut as { code?: string } | null)?.code).toBe("ETIMEDOUT");
+      expect(Date.now() - started).toBeLessThan(5_000);
+      const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));
+      try {
+        const recorder = { log: join(dir, "starts.log"), errorLog: join(dir, "starts.err") };
+        writeFileSync(recorder.log, "");
+        writeFileSync(recorder.errorLog, "");
+        const stuck = () => {
+          throw Object.assign(new Error("spawnSync docker ETIMEDOUT"), { code: "ETIMEDOUT" });
+        };
+        expect(await syncStartRecorder(recorder, 1_000, stuck)).toBe(false);
+        expect(readFileSync(recorder.errorLog, "utf8")).toMatch(/ETIMEDOUT/);
+        // A barrier the stream saw but Docker would not remove is kept and removed later.
+        const removed: string[] = [];
+        const seenButStuck = (args: string[]) => {
+          const name = args[args.length - 1] as string;
+          if (args[1] === "create")
+            appendFileSync(recorder.log, `volume|${name}||<no value>|create\n`);
+          if (args[1] === "rm") throw new Error("volume rm timed out");
+          return "";
+        };
+        writeFileSync(recorder.errorLog, "");
+        expect(await syncStartRecorder(recorder, 1_000, seenButStuck)).toBe(true);
+        const kept = pendingBarrierVolumes();
+        expect(kept.length).toBeGreaterThan(0);
+        removeBarrierVolumes((args) => {
+          removed.push(args[args.length - 1] as string);
+          return "";
+        });
+        expect(removed).toEqual(expect.arrayContaining(kept));
+        expect(pendingBarrierVolumes()).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("BFS-36 AC18: a failed event stream fails the count instead of passing it", () => {
     const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));

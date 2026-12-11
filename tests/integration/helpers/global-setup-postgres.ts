@@ -374,6 +374,7 @@ export function recordContainerStarts(): StartRecorder {
     stop: () => {
       stopped = true;
       child.kill("SIGTERM");
+      removeBarrierVolumes();
       rmSync(log, { force: true });
       rmSync(errorLog, { force: true });
     },
@@ -409,10 +410,42 @@ export async function syncStartRecorder(
     appendFileSync(recorder.errorLog, `barrier ${barrier} failed: ${(err as Error).message}\n`);
     return false;
   } finally {
+    pendingBarriers.add(barrier);
+    removeBarrierVolumes(docker);
+  }
+}
+
+/** Barrier volumes whose removal has not succeeded yet; each later barrier and stop retries. */
+const pendingBarriers = new Set<string>();
+
+/** The barrier volumes still waiting for removal, for tests. */
+export function pendingBarrierVolumes(): string[] {
+  return [...pendingBarriers];
+}
+
+/**
+ * Removes the barrier volumes of this process, and with `sweep` every labelled barrier volume a
+ * crashed run left. A barrier's event fires at its create, so removing another run's barrier
+ * never hides an event from it.
+ */
+export function removeBarrierVolumes(
+  docker: DockerRunner = boundedDocker(10_000),
+  sweep = false,
+): void {
+  if (sweep) {
     try {
-      docker(["volume", "rm", "-f", barrier]);
+      const left = docker(["volume", "ls", "-q", "--filter", "label=brainfs.test-pg-barrier=1"]);
+      for (const name of left.split("\n").filter(Boolean)) pendingBarriers.add(name.trim());
     } catch {
-      // the volume is already gone
+      // a listing that fails leaves the sweep to the next run
+    }
+  }
+  for (const name of [...pendingBarriers]) {
+    try {
+      docker(["volume", "rm", "-f", name]);
+      pendingBarriers.delete(name);
+    } catch {
+      // kept in pendingBarriers: the next barrier or the stop retries it
     }
   }
 }
@@ -726,6 +759,7 @@ export async function setupSharedPostgres(
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
   // The recorder runs before the setup touches Docker, so it sees the setup's own start live.
   const external = externalServerUrl(process.env, readEnvTestLocal());
+  if (!external) removeBarrierVolumes(boundedDocker(10_000), true);
   const recorder = external ? null : recordContainerStarts();
   let shared: SharedTestPostgres;
   try {
