@@ -239,28 +239,43 @@ describe("BFS-36 R9: the integration project runs files one at a time", () => {
 describe("BFS-36 R6: CI runs the shared Postgres file on a service", () => {
   it("BFS-36 AC17: the verify job runs shared-postgres.test.ts with BRAINFS_TEST_PG_URL on its service", async () => {
     const { verifyJobStep } = await import("./helpers/ci-workflow.js");
+    const { parse, stringify } = await import("yaml");
     const STEP = "integration (shared Postgres)";
+    const URL = "postgres://postgres:postgres@localhost:5432/postgres";
+    const RUN =
+      /^pnpm exec vitest run --project integration tests\/integration\/shared-postgres\.test\.ts(\s|$)/;
     const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/checks.yml"), "utf8");
     const { job, step } = verifyJobStep(workflow, STEP);
-    expect(job).toMatch(/services:\s*\n\s+postgres:\s*\n\s+image: pgvector\/pgvector:pg17/);
-    expect(job).toMatch(/- 5432:5432/);
-    expect(step).toMatch(
-      /BRAINFS_TEST_PG_URL: postgres:\/\/postgres:postgres@localhost:5432\/postgres/,
-    );
-    expect(step).toMatch(
-      /run: pnpm exec vitest run --project integration tests\/integration\/shared-postgres\.test\.ts/,
-    );
+    const services = job?.services as { postgres?: { image?: unknown; ports?: unknown } };
+    expect(services?.postgres?.image).toBe("pgvector/pgvector:pg17");
+    expect(services?.postgres?.ports).toContain("5432:5432");
+    expect(step?.env?.BRAINFS_TEST_PG_URL).toBe(URL);
+    expect(String(step?.run)).toMatch(RUN);
 
     // The same step moved to another job does not count for the verify job.
-    const lines = workflow.split("\n");
-    const stepAt = lines.findIndex((l) => l.trim() === `- name: ${STEP}`);
-    const stepEnd = lines.findIndex((l, i) => i > stepAt && l.trim() !== "" && l.search(/\S/) <= 6);
-    const moved = lines.slice(stepAt, stepEnd);
-    const without = [...lines.slice(0, stepAt), ...lines.slice(stepEnd)];
-    const other = ["  elsewhere:", "    runs-on: ubuntu-latest", "    steps:", ...moved];
-    expect(verifyJobStep([...without, ...other].join("\n"), STEP).step).toBeNull();
+    const moved = parse(workflow);
+    const verifySteps = moved.jobs.verify.steps as Array<{ name?: string }>;
+    const at = verifySteps.findIndex((s) => s.name === STEP);
+    moved.jobs.elsewhere = { "runs-on": "ubuntu-latest", steps: verifySteps.splice(at, 1) };
+    expect(verifyJobStep(stringify(moved), STEP).step).toBeNull();
+
+    // The step's text printed by a run block of the verify job is no step.
+    const printed = parse(workflow);
+    printed.jobs.verify.steps = (printed.jobs.verify.steps as Array<{ name?: string }>).filter(
+      (s) => s.name !== STEP,
+    );
+    printed.jobs.verify.steps.push({
+      run: `cat <<'YAML'\n- name: ${STEP}\n  env:\n    BRAINFS_TEST_PG_URL: ${URL}\n  run: pnpm exec vitest run --project integration tests/integration/shared-postgres.test.ts\nYAML\n`,
+    });
+    expect(verifyJobStep(stringify(printed), STEP).step).toBeNull();
+
+    // A comment at column 0 inside the jobs map changes nothing.
+    const commented = workflow.replace(/^jobs:\n/m, "jobs:\n# a comment at column 0\n");
+    expect(commented).not.toBe(workflow);
+    expect(verifyJobStep(commented, STEP).step?.env?.BRAINFS_TEST_PG_URL).toBe(URL);
+
     // A workflow with no verify job gives neither.
-    expect(verifyJobStep("jobs:\n  native:\n    steps:\n", STEP)).toEqual({
+    expect(verifyJobStep("jobs:\n  native:\n    steps: []\n", STEP)).toEqual({
       job: null,
       step: null,
     });

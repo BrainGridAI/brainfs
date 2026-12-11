@@ -205,6 +205,9 @@ importers:
       vitest:
         specifier: 5.0.2
         version: 5.0.2(@types/node@24.19.0)(vite@8.4.1(@types/node@24.19.0)(jiti@2.7.0)(yaml@2.9.1))
+      yaml:
+        specifier: 2.9.1
+        version: 2.9.1
 
   packages/brainfs:
     dependencies:
@@ -2202,8 +2205,7 @@ snapshots:
 
   y18n@5.0.8: {}
 
-  yaml@2.9.1:
-    optional: true
+  yaml@2.9.1: {}
 
   yargs-parser@21.1.1: {}
 

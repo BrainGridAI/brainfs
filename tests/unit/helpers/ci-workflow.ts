@@ -1,44 +1,37 @@
+import { parse } from "yaml";
+
 /**
- * Reads the CI workflow as text and finds what the verify job runs. A step counts only when it
- * sits inside the verify job's own `steps:` list, never in another job of the same file.
+ * Reads the CI workflow with a YAML parser and finds what the verify job runs. A step counts only
+ * when it is an entry of the verify job's own `steps` list. Comments, block scalars (the text of a
+ * `run:` heredoc) and the steps of other jobs never count.
  */
 
-/** The lines of the YAML block that starts at `start`: that line and every deeper-indented line. */
-function block(lines: string[], start: number): string[] {
-  const first = lines[start] as string;
-  const indent = first.search(/\S/);
-  const out = [first];
-  for (const line of lines.slice(start + 1)) {
-    if (line.trim() && line.search(/\S/) <= indent) break;
-    out.push(line);
-  }
-  return out;
+export interface WorkflowStep {
+  name?: unknown;
+  env?: Record<string, unknown>;
+  run?: unknown;
+  [key: string]: unknown;
 }
 
 export interface VerifyJob {
-  /** The verify job's whole text, or null when the workflow has no `verify:` job. */
-  job: string | null;
-  /** The named step's text inside the verify job's `steps:` list, or null. */
-  step: string | null;
+  /** The verify job's parsed value, or null when the workflow has no `verify` job. */
+  job: Record<string, unknown> | null;
+  /** The entry of the verify job's `steps` list whose name is `stepName`, or null. */
+  step: WorkflowStep | null;
 }
 
-/** Finds the `verify` job of `workflow` and, inside its steps, the step called `stepName`. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Finds the `verify` job of `workflow` and, in its steps, the one step called `stepName`. */
 export function verifyJobStep(workflow: string, stepName: string): VerifyJob {
-  const lines = workflow.split("\n");
-  const jobsAt = lines.findIndex((l) => /^jobs:\s*$/.test(l));
-  if (jobsAt < 0) return { job: null, step: null };
-  const jobs = block(lines, jobsAt);
-  const verifyAt = jobs.findIndex((l) => /^ {2}verify:\s*$/.test(l));
-  if (verifyAt < 0) return { job: null, step: null };
-  const job = block(jobs, verifyAt);
-  const stepsAt = job.findIndex((l) => /^ {4}steps:\s*$/.test(l));
-  if (stepsAt < 0) return { job: job.join("\n"), step: null };
-  const steps = block(job, stepsAt);
-  const escaped = stepName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const named = new RegExp(`^\\s*- name: ${escaped}\\s*$`);
-  const stepAt = steps.findIndex((l) => named.test(l));
-  return {
-    job: job.join("\n"),
-    step: stepAt < 0 ? null : block(steps, stepAt).join("\n"),
-  };
+  const doc: unknown = parse(workflow);
+  const jobs = isRecord(doc) ? doc.jobs : undefined;
+  const job = isRecord(jobs) && isRecord(jobs.verify) ? jobs.verify : null;
+  if (!job) return { job: null, step: null };
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  const named = steps.filter((s): s is WorkflowStep => isRecord(s) && s.name === stepName);
+  // Two steps of one name are no single answer.
+  return { job, step: named.length === 1 ? (named[0] as WorkflowStep) : null };
 }
