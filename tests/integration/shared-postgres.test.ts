@@ -275,7 +275,7 @@ describe("BFS-36 R6: a server named by the environment", () => {
 
 describe("BFS-36 R6: a failed psql on an external server", () => {
   const hasPsql = spawnSync("psql", ["--version"], { env: DOCKER_ENV }).status === 0;
-  it.skipIf(!hasPsql)("BFS-36 AC11: a failed host psql holds no password", async () => {
+  it.skipIf(!hasPsql)("BFS-36 AC11: a failed host psql holds no password", async ({ skip }) => {
     const db = await fileDatabase();
     // A login role of this test, so psql connects with a password it then echoes in an error.
     const role = `brainfs_psql_${randomBytes(4).toString("hex")}`;
@@ -285,6 +285,14 @@ describe("BFS-36 R6: a failed psql on an external server", () => {
       const url = new URL(db.url);
       url.username = role;
       url.password = password;
+      // A server that admits only its configured login cannot show the echo: nothing to prove.
+      const probe = new pg.Client({ connectionString: url.toString() });
+      const admitted = await probe.connect().then(
+        () => true,
+        () => false,
+      );
+      await probe.end().catch(() => undefined);
+      if (!admitted) skip();
       const err = (() => {
         try {
           runTestPsql(
@@ -316,6 +324,10 @@ describe("BFS-36 R6: a failed psql on an external server", () => {
     expect(splitPassword("postgres://u@h/d?sslmode=disable&password=q%2Bw")).toEqual({
       target: "postgres://u@h/d?sslmode=disable",
       password: "q+w",
+    });
+    expect(splitPassword("postgres://u@h/d?%70assword=fake&sslmode=disable")).toEqual({
+      target: "postgres://u@h/d?sslmode=disable",
+      password: "fake",
     });
   });
 });

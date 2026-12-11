@@ -6,9 +6,11 @@
  * `image inspect run` does not count. The elements are read as strings, so a value that holds a
  * bracket (an IPv6 host) does not end the list.
  */
-const ELEMENT = String.raw`(?:"[^"]*"|'[^']*'|\x60[^\x60]*\x60|[^,"'\x60\[\]]+)`;
-const GLOBAL_OPTION = String.raw`"-[^"]*"(?:\s*,\s*"[^"-][^"]*")?`;
+// Whitespace and source comments between elements: a comment leaves the argument list unchanged.
+const GAP = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
+const ELEMENT = String.raw`(?:"[^"]*"|'[^']*'|\x60[^\x60]*\x60|[^,"'\x60\[\]\/\s][^,"'\x60\[\]\/]*)`;
+const GLOBAL_OPTION = `"-[^"]*"(?:${GAP},${GAP}"[^"-][^"]*")?`;
 export const RUNS_PG_CONTAINER = new RegExp(
-  String.raw`\[\s*(?:${GLOBAL_OPTION}\s*,\s*)*(?:"container"\s*,\s*)?"run"(?:\s*,\s*${ELEMENT})*?\s*,\s*"[^"]*pgvector\/pgvector[^"]*"`,
+  String.raw`\[${GAP}(?:${GLOBAL_OPTION}${GAP},${GAP})*(?:"container"${GAP},${GAP})?"run"(?:${GAP},${GAP}${ELEMENT})*?${GAP},${GAP}"[^"]*pgvector\/pgvector[^"]*"`,
   "s",
 );

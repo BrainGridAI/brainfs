@@ -125,13 +125,23 @@ export function splitPassword(url: string): { target: string; password: string }
   const kept: string[] = [];
   for (const pair of u.search.replace(/^\?/, "").split("&")) {
     if (!pair) continue;
-    if (/^password=/i.test(pair)) {
-      if (!password)
-        password = decodeURIComponent(pair.slice("password=".length).replace(/\+/g, " "));
+    // libpq decodes the key too, so an encoded key such as %70assword is the password as well.
+    const eq = pair.indexOf("=");
+    const rawKey = eq < 0 ? pair : pair.slice(0, eq);
+    if (formDecode(rawKey).toLowerCase() === "password") {
+      if (!password && eq >= 0) password = formDecode(pair.slice(eq + 1));
     } else kept.push(pair);
   }
   u.search = kept.length ? `?${kept.join("&")}` : "";
   return { target: u.toString(), password };
+}
+
+function formDecode(text: string): string {
+  try {
+    return decodeURIComponent(text.replace(/\+/g, " "));
+  } catch {
+    return text;
+  }
 }
 
 /** Remove a container and ignore errors (it may already be gone). */

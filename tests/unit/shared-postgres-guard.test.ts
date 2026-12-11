@@ -72,6 +72,12 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
         `[\n  "run",\n  "-d",\n  "--name",\n  name,\n  "pgvector/pgvector:pg17",\n]`,
       ),
     ).toBe(true);
+    expect(RUNS_PG_CONTAINER.test(`["run", /* managed image */ "pgvector/pgvector:pg17"]`)).toBe(
+      true,
+    );
+    expect(
+      RUNS_PG_CONTAINER.test(`[\n  "run", // start it\n  "-d",\n  "pgvector/pgvector:pg17",\n]`),
+    ).toBe(true);
     expect(RUNS_PG_CONTAINER.test(`["image", "inspect", "run", "pgvector/pgvector:pg17"]`)).toBe(
       false,
     );
