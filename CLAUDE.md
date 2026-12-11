@@ -14,7 +14,8 @@ this file with it.
 | Packages | npm `@braingrid/brainfs` · crates `brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs` |
 
 Root `orca.yaml` calls the shared kit for setup/archive and waits for setup before agent startup.
-Provisioning runs through `.kit/kit.sh` and `.kit/kit.env`; read failures in `.context/kit-errors.log`.
+Provisioning runs through `.kit/kit.sh` and `.kit/kit.env`; read failures in `.kit/state/kit-errors.log`, or in `.context/kit-errors.log` when the checkout
+has `.context/` and no `.kit/state/`.
 
 ## The product
 
