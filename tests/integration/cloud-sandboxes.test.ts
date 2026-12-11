@@ -31,8 +31,10 @@ import { modalSandboxBackend } from "./helpers/modal-sandbox-backend.js";
 import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
 import {
   DOCKER_ENV,
+  dropTestDatabase,
   removeContainer,
   startTestPostgresContainer,
+  type TestDatabase,
 } from "./helpers/postgres-container.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
@@ -311,19 +313,16 @@ async function startNgrokHttpsTunnel(localPort: number): Promise<{
 }
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
+let testDb: TestDatabase | null = null;
 
 beforeAll(async () => {
-  const pg = startTestPostgresContainer();
-  managedContainerId = pg.containerId;
-  databaseUrl = pg.url;
+  testDb = await startTestPostgresContainer();
+  databaseUrl = testDb.url;
   runCli(["migrate", "--with-search", "--database-url", databaseUrl]);
 });
 
-afterAll(() => {
-  if (managedContainerId) {
-    removeContainer(managedContainerId);
-  }
+afterAll(async () => {
+  await dropTestDatabase(testDb);
 });
 
 describe("BrainFS CLI, POSIX mounts, sync fallback, and live cloud sandboxes", () => {

@@ -1,0 +1,498 @@
+// One Postgres server for the whole integration run (BFS shared test Postgres).
+//
+// Local run: the setup starts the container `brainfs-test-pg` from pgvector/pgvector:pg17 with
+// test-only settings (fsync, synchronous_commit and full_page_writes off), or reuses it when it
+// already runs. It never removes it: a run in another worktree may use it at the same time.
+// Reset it with `docker rm -f -v brainfs-test-pg`.
+//
+// Other server: set BRAINFS_TEST_PG_URL (older name: TEST_DATABASE_URL) to a Postgres URL whose
+// role may CREATE DATABASE, for example a CI service. The setup then calls no Docker.
+//
+// The setup migrates one template database for the current migration files with the built CLI
+// (`brainfs migrate --with-search`), and each test file clones it into its own database through
+// startTestPostgresContainer (helpers/postgres-container.ts).
+
+import { execFile, execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import pg from "pg";
+import type { TestProject } from "vitest/node";
+
+const execFileAsync = promisify(execFile);
+
+export const REPO_ROOT = resolve(import.meta.dirname, "../../..");
+export const MIGRATIONS_DIR = join(REPO_ROOT, "migrations");
+export const CONTAINER_NAME = "brainfs-test-pg";
+export const IMAGE = "pgvector/pgvector:pg17";
+/** A file database older than this belongs to a run that crashed (K1). */
+export const STALE_DB_MS = 6 * 60 * 60 * 1000;
+/** How long the setup waits for the server to answer (K6). */
+export const READY_TIMEOUT_MS = 60_000;
+/** The bound of one connection attempt, so a stalled handshake cannot pass K6. */
+export const ATTEMPT_TIMEOUT_MS = 5_000;
+export const TEST_SERVER_SETTINGS = [
+  "fsync=off",
+  "synchronous_commit=off",
+  "full_page_writes=off",
+  // A BrainFs handle keeps its pool until it is collected, so one file can hold many clients.
+  "max_connections=500",
+  "track_activity_query_size=8192",
+];
+
+export const DOCKER_ENV = {
+  ...process.env,
+  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+};
+
+export interface SharedTestPostgres {
+  /** A URL of the server's `postgres` database (or the URL the environment named). */
+  adminUrl: string;
+  /** The container this setup owns, or null for a server named by the environment. */
+  containerId: string | null;
+  /** The template database of the current migration files. */
+  template: string;
+}
+
+declare module "vitest" {
+  export interface ProvidedContext {
+    brainfsTestPg: SharedTestPostgres;
+  }
+}
+
+/** Runs a command, as the setup's only way into Docker (a test replaces it to watch the calls). */
+export type DockerRunner = (args: string[]) => string;
+
+export const realDocker: DockerRunner = (args) =>
+  execFileSync("docker", args, { encoding: "utf8", env: DOCKER_ENV, stdio: "pipe" }).trim();
+
+/** The URL with its password removed, also a `password` query parameter, for messages. */
+export function redactUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    if (u.password) u.password = "***";
+    if (u.searchParams.has("password")) u.searchParams.set("password", "***");
+    return u.toString();
+  } catch {
+    return "<unparseable Postgres URL>";
+  }
+}
+
+/** The URL of another database on the same server. */
+export function withDatabase(url: string, dbName: string): string {
+  const u = new URL(url);
+  u.pathname = `/${dbName}`;
+  return u.toString();
+}
+
+/** The template name for these migration files: it changes when any byte of any file does. */
+export function templateNameFor(migrationsDir: string = MIGRATIONS_DIR): string {
+  const hash = createHash("sha256");
+  for (const file of readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()) {
+    hash.update(file);
+    hash.update("\0");
+    hash.update(readFileSync(join(migrationsDir, file)));
+    hash.update("\0");
+  }
+  return `brainfs_tpl_${hash.digest("hex").slice(0, 12)}`;
+}
+
+/** A new file database name: `brainfs_t_<epoch seconds>_<8 hex>`, so the sweep reads its age. */
+export function newTestDatabaseName(now: number = Date.now()): string {
+  return `brainfs_t_${Math.floor(now / 1000)}_${randomBytes(4).toString("hex")}`;
+}
+
+export const TEST_DB_PATTERN = /^brainfs_t_(\d{10})_[0-9a-f]{8}$/;
+
+/** The quoted identifier of a database name made by this module. */
+export function ident(name: string): string {
+  if (!/^[a-z0-9_]+$/.test(name)) {
+    throw new Error(`refusing an unexpected database name: ${name}`);
+  }
+  return `"${name}"`;
+}
+
+/** Waits until the server answers `SELECT 1`, or fails with a message that holds no password. */
+export async function waitForServer(
+  adminUrl: string,
+  timeoutMs: number = READY_TIMEOUT_MS,
+): Promise<void> {
+  const target = describeServer(adminUrl);
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    const client = new pg.Client({
+      connectionString: adminUrl,
+      connectionTimeoutMillis: ATTEMPT_TIMEOUT_MS,
+      query_timeout: ATTEMPT_TIMEOUT_MS,
+    });
+    client.on("error", () => {});
+    try {
+      await client.connect();
+      await client.query("SELECT 1");
+      await client.end();
+      return;
+    } catch (err) {
+      last = (err as Error).message;
+      await client.end().catch(() => {});
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw new Error(
+    `test Postgres at ${target.hostPort} did not answer within ${Math.round(timeoutMs / 1000)}s (${
+      target.redacted
+    }): ${target.scrub(last)}`,
+  );
+}
+
+/** Host and port of a server URL for messages, or a parse failure that holds no password. */
+export function describeServer(url: string): {
+  hostPort: string;
+  redacted: string;
+  scrub: (text: string) => string;
+} {
+  let u: URL;
+  try {
+    u = new URL(url);
+    if (!/^postgres(ql)?:$/.test(u.protocol) || !u.hostname) throw new Error("not a Postgres URL");
+  } catch {
+    throw new Error(
+      "BRAINFS_TEST_PG_URL (or TEST_DATABASE_URL) is not a Postgres URL such as postgres://user:password@host:5432/postgres",
+    );
+  }
+  const secrets = [
+    u.password ? decodeURIComponent(u.password) : "",
+    u.searchParams.get("password") ?? "",
+  ].filter(Boolean);
+  return {
+    hostPort: `${u.hostname}:${u.port || "5432"}`,
+    redacted: redactUrl(url),
+    scrub: (text) => secrets.reduce((t, secret) => t.replaceAll(secret, "***"), text),
+  };
+}
+
+/** Refuses a container of the same name that this setup did not create. */
+function assertOwnLabel(docker: DockerRunner): void {
+  const label = docker([
+    "inspect",
+    "-f",
+    '{{index .Config.Labels "brainfs.test-pg"}}',
+    CONTAINER_NAME,
+  ]);
+  if (label !== "1") {
+    throw new Error(
+      `a container named ${CONTAINER_NAME} exists that the test setup did not create; reset it with \`docker rm -f -v ${CONTAINER_NAME}\` and run again`,
+    );
+  }
+}
+
+/** Starts the stopped container; a failed start is fine when another run started it meanwhile. */
+function startOrJoin(docker: DockerRunner): void {
+  try {
+    docker(["start", CONTAINER_NAME]);
+  } catch (err) {
+    if (docker(["inspect", "-f", "{{.State.Running}}", CONTAINER_NAME]) !== "true") throw err;
+  }
+}
+
+/** Starts `brainfs-test-pg`, or reuses it, and returns its id and admin URL. */
+export function ensureContainer(docker: DockerRunner = realDocker): {
+  containerId: string;
+  adminUrl: string;
+} {
+  let running: string | null = null;
+  try {
+    running = docker(["inspect", "-f", "{{.State.Running}}", CONTAINER_NAME]);
+  } catch {
+    running = null;
+  }
+  if (running !== null) assertOwnLabel(docker);
+  if (running === "false") {
+    startOrJoin(docker);
+  } else if (running === null) {
+    try {
+      docker([
+        "run",
+        "-d",
+        "--name",
+        CONTAINER_NAME,
+        "--label",
+        "brainfs.test-pg=1",
+        "-e",
+        "POSTGRES_USER=postgres",
+        "-e",
+        "POSTGRES_PASSWORD=postgres",
+        "-e",
+        "POSTGRES_DB=postgres",
+        "-p",
+        "127.0.0.1::5432",
+        IMAGE,
+        ...TEST_SERVER_SETTINGS.flatMap((s) => ["-c", s]),
+      ]);
+    } catch (err) {
+      // Another run created it between our inspect and our run: use theirs.
+      if (!/already in use|Conflict/i.test(String((err as { stderr?: unknown }).stderr ?? err))) {
+        throw err;
+      }
+      if (docker(["inspect", "-f", "{{.State.Running}}", CONTAINER_NAME]) === "false") {
+        startOrJoin(docker);
+      }
+    }
+  }
+  const containerId = docker(["inspect", "-f", "{{.Id}}", CONTAINER_NAME]);
+  // A run that lost the name race may get here before the winner's container publishes its port.
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  let hostPort: string | undefined;
+  let portLine = "";
+  while (!hostPort) {
+    try {
+      portLine = docker(["port", CONTAINER_NAME, "5432/tcp"]).split("\n")[0] ?? "";
+      hostPort = portLine.split(":").pop()?.trim() || undefined;
+    } catch (err) {
+      portLine = String((err as Error).message);
+    }
+    if (!hostPort) {
+      if (Date.now() > deadline) {
+        throw new Error(`failed to resolve the mapped port of ${CONTAINER_NAME}: ${portLine}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+  return {
+    containerId,
+    adminUrl: `postgres://postgres:postgres@127.0.0.1:${hostPort}/postgres`,
+  };
+}
+
+/** Drops each file database older than `maxAgeMs`; a younger one may belong to a running file. */
+export async function sweepStaleDatabases(
+  adminUrl: string,
+  now: number = Date.now(),
+  maxAgeMs: number = STALE_DB_MS,
+): Promise<string[]> {
+  const client = new pg.Client({ connectionString: adminUrl });
+  client.on("error", () => {});
+  await client.connect();
+  const dropped: string[] = [];
+  try {
+    const { rows } = await client.query<{ datname: string }>(
+      `SELECT datname FROM pg_database
+        WHERE datname LIKE 'brainfs\\_t\\_%'
+          AND datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user)`,
+    );
+    for (const { datname } of rows) {
+      const m = TEST_DB_PATTERN.exec(datname);
+      if (!m) continue;
+      if (now - Number(m[1]) * 1000 <= maxAgeMs) continue;
+      await client.query(`DROP DATABASE IF EXISTS ${ident(datname)} WITH (FORCE)`);
+      dropped.push(datname);
+    }
+  } finally {
+    await client.end();
+  }
+  return dropped;
+}
+
+/** The built CLI that migrates the template. */
+export function brainfsCliPath(): string {
+  const targetDir = process.env.BRAINFS_TEST_TARGET_DIR ?? join(REPO_ROOT, "target");
+  return join(targetDir, "debug/brainfs");
+}
+
+/** Applies every migration, with search, to the database at `url`. */
+export type TemplateMigrator = (url: string) => Promise<void>;
+
+export const cliMigrator: TemplateMigrator = async (url) => {
+  const bin = brainfsCliPath();
+  if (!existsSync(bin)) {
+    throw new Error(`Missing ${bin}; run \`node scripts/rust-gate.mjs build\` first`);
+  }
+  await execFileAsync(bin, ["migrate", "--with-search", "--database-url", url], {
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+};
+
+/** The migration versions that the files of `migrationsDir` name, in order. */
+export function migrationVersions(migrationsDir: string = MIGRATIONS_DIR): string[] {
+  return readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()
+    .map((f) => f.replace(/\.sql$/, ""));
+}
+
+/** The comment a complete template carries: the versions its migration read back. */
+export function templateComment(versions: string[]): string {
+  return `brainfs test template: ${versions.join(",")}`;
+}
+
+async function withClient<T>(url: string, fn: (client: pg.Client) => Promise<T>): Promise<T> {
+  const client = new pg.Client({ connectionString: url });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+/**
+ * Builds the template `name` once. The advisory lock is taken in the server's `postgres` database,
+ * because advisory locks are local to a database and two runs may name different databases. A
+ * template is complete only when it is marked, refuses connections and holds every version, so a
+ * build that stopped half way is built again.
+ */
+export async function ensureTemplate(
+  adminUrl: string,
+  name: string,
+  migrate: TemplateMigrator = cliMigrator,
+  expected: string[] = migrationVersions(),
+): Promise<{ built: boolean }> {
+  return withClient(withDatabase(adminUrl, "postgres"), async (client) => {
+    await client.query("SELECT pg_advisory_lock(hashtext($1))", [name]);
+    try {
+      const { rows } = await client.query<{
+        datistemplate: boolean;
+        datallowconn: boolean;
+        comment: string | null;
+      }>(
+        `SELECT datistemplate, datallowconn, shobj_description(oid, 'pg_database') AS comment
+           FROM pg_database WHERE datname = $1`,
+        [name],
+      );
+      const row = rows[0];
+      if (row?.datistemplate && !row.datallowconn && row.comment === templateComment(expected)) {
+        return { built: false };
+      }
+      if (row) {
+        await client.query(`ALTER DATABASE ${ident(name)} WITH IS_TEMPLATE false`);
+        await client.query(`DROP DATABASE ${ident(name)} WITH (FORCE)`);
+      }
+      await client.query(`CREATE DATABASE ${ident(name)} TEMPLATE template0`);
+      const templateUrl = withDatabase(adminUrl, name);
+      await migrate(templateUrl);
+      const installed = await withClient(templateUrl, async (t) => {
+        try {
+          return (
+            await t.query<{ version: string }>("SELECT version FROM fs_schema_migrations")
+          ).rows.map((r) => r.version);
+        } catch {
+          return []; // no ledger at all: every version is missing
+        }
+      });
+      const missing = expected.filter((v) => !installed.includes(v));
+      if (missing.length > 0) {
+        throw new Error(
+          `the migrated template ${name} lacks ${missing.join(", ")}: the built CLI is older than migrations/; rebuild it with \`node scripts/rust-gate.mjs build\``,
+        );
+      }
+      await client.query(
+        `ALTER DATABASE ${ident(name)} WITH IS_TEMPLATE true ALLOW_CONNECTIONS false`,
+      );
+      await client.query(
+        `COMMENT ON DATABASE ${ident(name)} IS '${templateComment(expected).replaceAll("'", "''")}'`,
+      );
+      // End any connection the migration left, so a clone never meets "being accessed by others".
+      await client.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+        [name],
+      );
+      return { built: true };
+    } finally {
+      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [name]).catch(() => {});
+    }
+  });
+}
+
+/** Reads `KEY=value` lines; an empty value counts as unset. */
+export function parseEnvFile(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!m?.[1]) continue;
+    out[m[1]] = (m[2] ?? "").replace(/^(['"])(.*)\1$/, "$2");
+  }
+  return out;
+}
+
+/**
+ * The server URL that the environment names (R6): BRAINFS_TEST_PG_URL, then its older name
+ * TEST_DATABASE_URL, from the process environment and then `.env.test.local`. Null means Docker.
+ */
+export function externalServerUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  envFileText: string | null = readEnvTestLocal(),
+): string | null {
+  const file = envFileText ? parseEnvFile(envFileText) : {};
+  for (const source of [env, file]) {
+    for (const key of ["BRAINFS_TEST_PG_URL", "TEST_DATABASE_URL"]) {
+      const value = source[key]?.trim();
+      if (value) return value;
+    }
+  }
+  return null;
+}
+
+function readEnvTestLocal(): string | null {
+  const path = join(REPO_ROOT, ".env.test.local");
+  return existsSync(path) ? readFileSync(path, "utf8") : null;
+}
+
+/** Fails when a server this setup owns runs with a test-only setting on (R5). */
+export async function assertTestSettings(adminUrl: string): Promise<void> {
+  const on = await withClient(adminUrl, async (client) => {
+    const bad: string[] = [];
+    for (const name of ["fsync", "synchronous_commit", "full_page_writes"]) {
+      const { rows } = await client.query<Record<string, string>>(`SHOW ${name}`);
+      if (rows[0]?.[name] !== "off") bad.push(`${name}=${rows[0]?.[name]}`);
+    }
+    return bad;
+  });
+  if (on.length > 0) {
+    throw new Error(
+      `${CONTAINER_NAME} runs with ${on.join(", ")}; reset it with \`docker rm -f -v ${CONTAINER_NAME}\` and run again`,
+    );
+  }
+}
+
+/** Resolves the server, sweeps leftovers and builds the template: one call for each run. */
+export async function setupSharedPostgres(
+  opts: {
+    env?: NodeJS.ProcessEnv;
+    envFileText?: string | null;
+    docker?: DockerRunner;
+    migrate?: TemplateMigrator;
+    template?: string;
+    expectedVersions?: string[];
+    readyTimeoutMs?: number;
+  } = {},
+): Promise<SharedTestPostgres> {
+  const external = externalServerUrl(
+    opts.env ?? process.env,
+    opts.envFileText === undefined ? readEnvTestLocal() : opts.envFileText,
+  );
+  let adminUrl: string;
+  let containerId: string | null = null;
+  if (external) {
+    adminUrl = external;
+    describeServer(adminUrl);
+  } else {
+    const started = ensureContainer(opts.docker ?? realDocker);
+    adminUrl = started.adminUrl;
+    containerId = started.containerId;
+  }
+  await waitForServer(adminUrl, opts.readyTimeoutMs);
+  if (containerId) await assertTestSettings(adminUrl);
+  await sweepStaleDatabases(adminUrl);
+  const template = opts.template ?? templateNameFor();
+  await ensureTemplate(adminUrl, template, opts.migrate ?? cliMigrator, opts.expectedVersions);
+  return { adminUrl, containerId, template };
+}
+
+export default async function setup(project: TestProject): Promise<void> {
+  project.provide("brainfsTestPg", await setupSharedPostgres());
+}

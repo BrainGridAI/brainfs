@@ -47,3 +47,21 @@ Cannot:
 
 - Write outside the token's allowed write rules or read outside its `read_roots`.
 - Access another `workspace_id` or exceed the mount's configured handle, RAM snapshot, or local disk cache budgets without receiving deterministic POSIX errnos (`EMFILE`, `ENOSPC`, `EAGAIN`).
+
+## Maintainer
+
+ID: `maintainer`
+
+Works on the `brainfs` repository itself: runs the check run (`pnpm verify`, `pnpm test:all`)
+and the release cut on a development machine with Docker, and reads the CI checks of a pull
+request.
+
+Can:
+
+- Run the unit and integration suites locally against Docker or against a Postgres server named
+  by `BRAINFS_TEST_PG_URL`.
+- Reset the local test Postgres server (`docker rm -f -v brainfs-test-pg`).
+
+Cannot:
+
+- Change a kit guard or hook to make a check pass.

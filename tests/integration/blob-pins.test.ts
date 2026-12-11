@@ -12,16 +12,17 @@ import {
 import { createGatewayHandler, type GatewayFetchHandler } from "@braingrid/brainfs/gateway";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  dropTestDatabase,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
 
-// BFS-15: blob pins on the Postgres stores. Every scenario runs against a Docker Postgres
-// container (or TEST_DATABASE_URL). The `dbAdapter` rows use an async adapter over `pg` that
+// BFS-15: blob pins on the Postgres stores. Every scenario runs against this file's own database
+// on the run's shared test Postgres server (helpers/global-setup-postgres.ts). The `dbAdapter` rows use an async adapter over `pg` that
 // runs queries concurrently and passes DDL through unwrapped.
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
 const GW_SECRET = "brainfs-bfs15-gateway-hmac-secret-32b";
 const OBJECT_SIZE = 300_000;
 const BIG_SIZE = 52_428_800;
@@ -67,59 +68,9 @@ class CountingObjectStore implements BrainFsObjectStore {
 }
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
+let testDb: TestDatabase | null = null;
 let pool: pg.Pool;
 const objectStore = new CountingObjectStore();
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      `brainfs-pins-${uid()}`,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      "-c",
-      "max_connections=300",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_test", "-tAc", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_test`,
-      };
-    } catch {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-  throw new Error(`Postgres test container ${cid} did not become ready within 30s`);
-}
 
 /** The async test adapter: one pool query per call, concurrent, DDL passed through. */
 function poolAdapter(p: pg.Pool, onSql?: (sql: string) => void): BrainFsDbAdapter {
@@ -334,29 +285,15 @@ async function commitByDigest(
 
 describe("BFS-15 blob pins on the Postgres stores", () => {
   beforeAll(async () => {
-    if (process.env.TEST_DATABASE_URL) {
-      databaseUrl = process.env.TEST_DATABASE_URL;
-    } else {
-      const started = startTestPostgresContainer();
-      managedContainerId = started.containerId;
-      databaseUrl = started.url;
-    }
+    testDb = await startTestPostgresContainer();
+    databaseUrl = testDb.url;
     pool = new pg.Pool({ connectionString: databaseUrl, max: 40 });
     await BrainFs.open({ workspaceId: "bootstrap-pins", databaseUrl, migrate: true });
   });
 
   afterAll(async () => {
     await pool?.end();
-    if (managedContainerId) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        });
-      } catch {
-        // container already removed
-      }
-    }
+    await dropTestDatabase(testDb);
   });
 
   describe("J1 Keep shared blobs alive", () => {

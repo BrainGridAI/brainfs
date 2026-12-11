@@ -1,74 +1,102 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import pg from "pg";
+import { inject } from "vitest";
+import {
+  DOCKER_ENV,
+  ident,
+  newTestDatabaseName,
+  type SharedTestPostgres,
+  withDatabase,
+} from "./global-setup-postgres.js";
 
-export const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
+export { DOCKER_ENV };
 
-/** Start a throwaway `pgvector/pgvector:pg17` container and wait until it accepts queries. */
-export function startTestPostgresContainer(namePrefix = "brainfs-cli-it"): {
-  containerId: string;
+/** One test file's own database on the run's shared Postgres server. */
+export interface TestDatabase {
+  /** The shared container, or null when BRAINFS_TEST_PG_URL names the server. */
+  containerId: string | null;
   url: string;
-} {
-  const name = `${namePrefix}-${randomUUID().slice(0, 8)}`;
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      name,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_cli_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      // One container serves a whole test file. A BrainFs handle keeps its pool until it is
-      // collected, so ~100 mounts in mount-auto-save pass the default limit of 100 clients.
-      "-c",
-      "max_connections=300",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
+  dbName: string;
+}
 
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
+async function adminQuery(shared: SharedTestPostgres, sql: string): Promise<void> {
+  const client = new pg.Client({ connectionString: shared.adminUrl });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    await client.query(sql);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * Gives the calling test file its own database on the run's shared server
+ * (helpers/global-setup-postgres.ts). It is a clone of the migrated template, or an empty
+ * database with `empty: true`. The name is kept from when each file started its own container.
+ */
+export async function startTestPostgresContainer(
+  opts: { empty?: boolean; shared?: SharedTestPostgres } = {},
+): Promise<TestDatabase> {
+  const shared = opts.shared ?? inject("brainfsTestPg");
+  if (!shared) {
+    throw new Error(
+      "no shared test Postgres: run this file in the vitest integration project, whose globalSetup provides it",
+    );
+  }
+  const dbName = newTestDatabaseName();
+  await adminQuery(
+    shared,
+    opts.empty
+      ? `CREATE DATABASE ${ident(dbName)} TEMPLATE template0`
+      : `CREATE DATABASE ${ident(dbName)} TEMPLATE ${ident(shared.template)}`,
+  );
+  return {
+    containerId: shared.containerId,
+    url: withDatabase(shared.adminUrl, dbName),
+    dbName,
+  };
+}
+
+/** Drops a test file's database, ending any connection that a handle still holds. */
+export async function dropTestDatabase(
+  db: TestDatabase | null | undefined,
+  shared: SharedTestPostgres = inject("brainfsTestPg"),
+): Promise<void> {
+  if (!db) return;
+  await adminQuery(shared, `DROP DATABASE IF EXISTS ${ident(db.dbName)} WITH (FORCE)`);
+}
+
+/**
+ * Runs psql on a test file's database: inside the shared container when the run owns it, with the
+ * host's psql otherwise.
+ */
+export function runTestPsql(db: TestDatabase, sqlInput: string, extraArgs: string[] = []): string {
+  if (db.containerId) {
+    return execFileSync(
+      "docker",
+      [
+        "exec",
+        "-i",
+        db.containerId,
+        "psql",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        "postgres",
+        "-d",
+        db.dbName,
+        ...extraArgs,
+      ],
+      { input: sqlInput, encoding: "utf8", env: DOCKER_ENV, stdio: ["pipe", "pipe", "pipe"] },
+    );
+  }
+  return execFileSync("psql", [db.url, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
+    input: sqlInput,
     encoding: "utf8",
     env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-
-  const deadline = Date.now() + 25_000;
-  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_cli_test"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_cli_test", "-c", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgres://postgres:postgres@127.0.0.1:${hostPort}/brainfs_cli_test`,
-      };
-    } catch {
-      Atomics.wait(sleepBuf, 0, 0, 200);
-    }
-  }
-  throw new Error("Timed out waiting for pgvector/pgvector:pg17 container");
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 /** Remove a container and ignore errors (it may already be gone). */

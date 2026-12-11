@@ -1,0 +1,349 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { BrainFs } from "@braingrid/brainfs";
+import pg from "pg";
+import { afterAll, describe, expect, inject, it } from "vitest";
+import {
+  assertTestSettings,
+  CONTAINER_NAME,
+  cliMigrator,
+  DOCKER_ENV,
+  ensureContainer,
+  ensureTemplate,
+  ident,
+  migrationVersions,
+  newTestDatabaseName,
+  setupSharedPostgres,
+  sweepStaleDatabases,
+  type TemplateMigrator,
+  templateComment,
+  withDatabase,
+} from "./helpers/global-setup-postgres.js";
+import {
+  dropTestDatabase,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
+
+// BFS-36: one Postgres server for the whole integration run. In CI the server is a service
+// named by BRAINFS_TEST_PG_URL, so the scenarios that need the container the setup owns skip.
+// Each scenario that builds a template uses its own name and drops it, so none changes the
+// template of the run.
+
+const shared = inject("brainfsTestPg");
+const ownsContainer = shared.containerId !== null;
+const EXPECTED = migrationVersions();
+
+async function query<T extends pg.QueryResultRow = Record<string, unknown>>(
+  url: string,
+  sql: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  const client = new pg.Client({ connectionString: url });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    return (await client.query<T>(sql, params)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
+const admin = (sql: string, params: unknown[] = []) => query(shared.adminUrl, sql, params);
+
+async function databaseExists(name: string): Promise<boolean> {
+  return (await admin("SELECT 1 FROM pg_database WHERE datname = $1", [name])).length === 1;
+}
+
+async function dropTemplate(name: string): Promise<void> {
+  if (!(await databaseExists(name))) return;
+  await admin(`ALTER DATABASE ${ident(name)} WITH IS_TEMPLATE false`);
+  await admin(`DROP DATABASE IF EXISTS ${ident(name)} WITH (FORCE)`);
+}
+
+function scratchTemplateName(): string {
+  return `brainfs_tpl_test_${randomBytes(4).toString("hex")}`;
+}
+
+async function versionsOf(url: string): Promise<string[]> {
+  return (
+    await query<{ version: string }>(url, "SELECT version FROM fs_schema_migrations ORDER BY 1")
+  ).map((r) => r.version);
+}
+
+const created: TestDatabase[] = [];
+const templates: string[] = [];
+
+async function fileDatabase(opts: { empty?: boolean } = {}): Promise<TestDatabase> {
+  const db = await startTestPostgresContainer(opts);
+  created.push(db);
+  return db;
+}
+
+afterAll(async () => {
+  for (const db of created) await dropTestDatabase(db);
+  for (const name of templates) await dropTemplate(name);
+});
+
+describe("BFS-36 R1: one server for each run", () => {
+  it.skipIf(!ownsContainer)("BFS-36 AC2: a second setup reuses the running server", () => {
+    const startedAt = () =>
+      execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", CONTAINER_NAME], {
+        encoding: "utf8",
+        env: DOCKER_ENV,
+      }).trim();
+    const before = startedAt();
+    const again = ensureContainer();
+    expect(again.containerId).toBe(shared.containerId);
+    expect(again.adminUrl).toBe(shared.adminUrl);
+    expect(startedAt()).toBe(before);
+  });
+});
+
+describe("BFS-36 R2: migrate once into a template", () => {
+  it("BFS-36 AC4: a file database holds every migration", async () => {
+    const db = await fileDatabase();
+    expect(db.dbName).toMatch(/^brainfs_t_\d{10}_[0-9a-f]{8}$/);
+    expect(await versionsOf(db.url)).toEqual([
+      "20261206060000_brainfs_core",
+      "20261206060001_brainfs_search",
+      "20261206221023_perf_bulk_ops",
+      "20261207101551_blob_pins",
+    ]);
+  });
+
+  it("BFS-36 AC5: a CLI older than the migration files fails the setup", async () => {
+    const name = scratchTemplateName();
+    templates.push(name);
+    const olderCli: TemplateMigrator = async (url) => {
+      await cliMigrator(url);
+      await query(url, "DELETE FROM fs_schema_migrations WHERE version = $1", [
+        "20261207101551_blob_pins",
+      ]);
+    };
+    await expect(ensureTemplate(shared.adminUrl, name, olderCli, EXPECTED)).rejects.toThrow(
+      /20261207101551_blob_pins.*rebuild/,
+    );
+    const [row] = await admin("SELECT datistemplate FROM pg_database WHERE datname = $1", [name]);
+    expect(row?.datistemplate).toBe(false);
+  });
+});
+
+describe("BFS-36 R3: each file gets its own database", () => {
+  it("BFS-36 AC6: two files never see each other's rows", async () => {
+    const a = await fileDatabase();
+    const b = await fileDatabase();
+    expect(a.url).not.toBe(b.url);
+    expect(a.dbName).not.toBe(b.dbName);
+    const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: a.url });
+    const turn = fs.beginTurn({ sessionId: "s1", turnId: "t1" });
+    await turn.writeFile("notes.md", "kernos notes\n");
+    await turn.commit("write notes");
+    expect(
+      await query(a.url, "SELECT 1 FROM fs_files WHERE workspace_id = 'kernos' AND path = $1", [
+        "notes.md",
+      ]),
+    ).toHaveLength(1);
+    expect(await query(b.url, "SELECT 1 FROM fs_workspaces WHERE workspace_id = 'kernos'")).toEqual(
+      [],
+    );
+  });
+
+  it("BFS-36 AC7.1: the database goes away with its file, with an open handle on it", async () => {
+    const db = await startTestPostgresContainer();
+    const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: db.url });
+    await fs.statFile("notes.md"); // the handle now holds a pooled connection
+    await dropTestDatabase(db);
+    expect(await databaseExists(db.dbName)).toBe(false);
+  });
+
+  it("BFS-36 AC7.2: the database goes away with its file, after another drop removed it", async () => {
+    const db = await startTestPostgresContainer();
+    await dropTestDatabase(db);
+    await expect(dropTestDatabase(db)).resolves.toBeUndefined();
+    expect(await databaseExists(db.dbName)).toBe(false);
+  });
+});
+
+describe("BFS-36 R4: an empty database where a test needs one", () => {
+  const cases: Array<[string, boolean, boolean]> = [
+    ["1", false, true],
+    ["2", true, false],
+  ];
+  for (const [row, empty, present] of cases) {
+    it(`BFS-36 AC8.${row}: empty ${empty} gives fs_blobs ${present ? "present" : "absent"}`, async () => {
+      const template1 = withDatabase(shared.adminUrl, "template1");
+      await query(template1, "CREATE TABLE IF NOT EXISTS fs_blobs (probe int)");
+      let db: TestDatabase;
+      try {
+        db = await fileDatabase({ empty });
+      } finally {
+        await query(template1, "DROP TABLE IF EXISTS fs_blobs");
+      }
+      const tables = (
+        await query<{ table_name: string }>(
+          db.url,
+          "SELECT table_name FROM information_schema.tables WHERE table_name IN ('fs_blobs', 'fs_schema_migrations')",
+        )
+      ).map((r) => r.table_name);
+      expect(tables.includes("fs_blobs")).toBe(present);
+      expect(tables.includes("fs_schema_migrations")).toBe(present);
+    });
+  }
+});
+
+describe("BFS-36 R5: test-only server settings", () => {
+  for (const [row, name] of [
+    ["1", "fsync"],
+    ["2", "synchronous_commit"],
+    ["3", "full_page_writes"],
+  ] as const) {
+    it.skipIf(!ownsContainer)(`BFS-36 AC9.${row}: ${name} is off`, async () => {
+      const db = await fileDatabase();
+      const [row0] = await query<Record<string, string>>(db.url, `SHOW ${name}`);
+      expect(row0?.[name]).toBe("off");
+    });
+  }
+
+  it("BFS-36 AC19: a reused server with a setting on fails the setup", async () => {
+    const url = new URL(shared.adminUrl);
+    url.searchParams.set("options", "-c synchronous_commit=on");
+    await expect(assertTestSettings(url.toString())).rejects.toThrow(
+      /synchronous_commit=on.*docker rm -f -v brainfs-test-pg/,
+    );
+  });
+});
+
+describe("BFS-36 R6: a server named by the environment", () => {
+  it("BFS-36 AC10: the setup uses a server it did not start", async () => {
+    const name = scratchTemplateName();
+    templates.push(name);
+    const calls: string[][] = [];
+    const result = await setupSharedPostgres({
+      env: { BRAINFS_TEST_PG_URL: shared.adminUrl },
+      envFileText: null,
+      docker: (args) => {
+        calls.push(args);
+        return "";
+      },
+      template: name,
+    });
+    expect(result).toEqual({ adminUrl: shared.adminUrl, containerId: null, template: name });
+    const db = await startTestPostgresContainer({ shared: result });
+    created.push(db);
+    expect(await versionsOf(db.url)).toEqual(EXPECTED);
+    expect(calls).toEqual([]);
+  });
+
+  const unreachable: Array<[string, string, string]> = [
+    ["1", "postgres://postgres:s3cret@127.0.0.1:1/postgres", "127.0.0.1:1"],
+    ["2", "postgres://postgres:s3cret@[bad/postgres", "BRAINFS_TEST_PG_URL"],
+  ];
+  for (const [row, url, shown] of unreachable) {
+    it(`BFS-36 AC11.${row}: a server that does not answer fails with a safe message`, async () => {
+      const err = await setupSharedPostgres({
+        env: { BRAINFS_TEST_PG_URL: url },
+        envFileText: null,
+        docker: () => {
+          throw new Error("docker must not run");
+        },
+        readyTimeoutMs: 1_500,
+      }).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain(shown);
+      expect((err as Error).message).not.toContain("s3cret");
+    });
+  }
+});
+
+describe("BFS-36 R7: leftovers of a crashed run", () => {
+  it("BFS-36 AC13: only an old file database of the setup's role is swept", async () => {
+    const now = Date.now();
+    const oldName = newTestDatabaseName(now - 7 * 3600_000);
+    const youngName = newTestDatabaseName(now - 3600_000);
+    const otherRole = `brainfs_probe_${randomBytes(3).toString("hex")}`;
+    const otherOld = newTestDatabaseName(now - 7 * 3600_000);
+    const lookalikes = [
+      "t_1700000000_abcdef12",
+      `brainfs_t_1700000000_${randomBytes(4).toString("hex")}_extra`,
+    ];
+    await admin(`CREATE ROLE ${ident(otherRole)}`);
+    try {
+      for (const name of [oldName, youngName, ...lookalikes]) {
+        await admin(`CREATE DATABASE ${ident(name)} TEMPLATE template0`);
+      }
+      await admin(
+        `CREATE DATABASE ${ident(otherOld)} OWNER ${ident(otherRole)} TEMPLATE template0`,
+      );
+      const dropped = await sweepStaleDatabases(shared.adminUrl, now);
+      expect(dropped).toContain(oldName);
+      expect(await databaseExists(oldName)).toBe(false);
+      for (const kept of [youngName, otherOld, ...lookalikes]) {
+        expect(await databaseExists(kept), kept).toBe(true);
+      }
+    } finally {
+      for (const name of [oldName, youngName, otherOld, ...lookalikes]) {
+        await admin(`DROP DATABASE IF EXISTS ${ident(name)} WITH (FORCE)`);
+      }
+      await admin(`DROP ROLE IF EXISTS ${ident(otherRole)}`);
+    }
+  });
+
+  const states: Array<[string, string, (name: string) => Promise<void>]> = [
+    ["1", "is not marked as a template", async () => {}],
+    [
+      "2",
+      "is marked as a template and allows connections",
+      async (name) => {
+        await admin(`ALTER DATABASE ${ident(name)} WITH IS_TEMPLATE true`);
+      },
+    ],
+    [
+      "3",
+      "is marked, refuses connections and its comment lacks a version",
+      async (name) => {
+        await admin(`ALTER DATABASE ${ident(name)} WITH IS_TEMPLATE true ALLOW_CONNECTIONS false`);
+        const partial = templateComment(EXPECTED.filter((v) => v !== "20261207101551_blob_pins"));
+        await admin(`COMMENT ON DATABASE ${ident(name)} IS '${partial}'`);
+      },
+    ],
+  ];
+  for (const [row, state, arrange] of states) {
+    it(`BFS-36 AC14.${row}: a template that ${state} is built again`, async () => {
+      const name = scratchTemplateName();
+      templates.push(name);
+      await admin(`CREATE DATABASE ${ident(name)} TEMPLATE template0`);
+      await arrange(name);
+      expect(await ensureTemplate(shared.adminUrl, name, cliMigrator, EXPECTED)).toEqual({
+        built: true,
+      });
+      const [flags] = await admin(
+        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1",
+        [name],
+      );
+      expect(flags).toEqual({ datistemplate: true, datallowconn: false });
+      const db = await startTestPostgresContainer({ shared: { ...shared, template: name } });
+      created.push(db);
+      expect(await versionsOf(db.url)).toEqual(EXPECTED);
+    });
+  }
+});
+
+describe("BFS-36 R8: two runs at once", () => {
+  it("BFS-36 AC15: two setups at once build one template", async () => {
+    const name = scratchTemplateName();
+    templates.push(name);
+    const viaFile = await fileDatabase();
+    let runs = 0;
+    const counting: TemplateMigrator = async (url) => {
+      runs += 1;
+      await cliMigrator(url);
+    };
+    const results = await Promise.all([
+      ensureTemplate(shared.adminUrl, name, counting, EXPECTED),
+      ensureTemplate(viaFile.url, name, counting, EXPECTED),
+    ]);
+    expect(runs).toBe(1);
+    expect(results.map((r) => r.built).sort()).toEqual([false, true]);
+  });
+});

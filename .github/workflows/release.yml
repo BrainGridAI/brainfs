@@ -12,8 +12,9 @@
 # when the publish job ends; there is no approval step.
 #
 # Order: the tag check (the tag is v<version> of every manifest, on main), then checks.yml (lint,
-# type-check, Rust check, unit tests, and native.yml: the addon and CLI of every target, built
-# from the tag's commit and install-tested), then the platform packages, then @braingrid/brainfs.
+# type-check, Rust check, unit tests, the shared test Postgres check, and native.yml: the addon
+# and CLI of every target, built from the tag's commit and install-tested), then the platform
+# packages, then @braingrid/brainfs.
 # A re-run skips each package npm already holds.
 name: release
 

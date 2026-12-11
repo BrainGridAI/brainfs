@@ -1,75 +1,24 @@
-import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  dropTestDatabase,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
 
 // BFS-15 R9 and R12: a pin authorizes each digest with EXISTS probes on fs_files and
 // fs_commit_changes for (workspace_id, sha256), as a commit does. Each probe must seek an index
 // on both columns, so a digest that many other workspaces hold costs one index lookup, not a
 // read of every row that names it. The scope rule in SQL matches the Rust rule (K5).
 
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
-
 const MIGRATIONS = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../migrations");
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
+let testDb: TestDatabase | null = null;
 let pool: pg.Pool;
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      `brainfs-probes-${process.pid}`,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      "-c",
-      "max_connections=300",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_test", "-tAc", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_test`,
-      };
-    } catch {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-  throw new Error(`Postgres test container ${cid} did not become ready within 30s`);
-}
 
 type PlanNode = { [key: string]: unknown; Plans?: PlanNode[] };
 
@@ -81,13 +30,8 @@ const D = "d".repeat(64);
 
 describe("BFS-15 pin authorization probes", () => {
   beforeAll(async () => {
-    if (process.env.TEST_DATABASE_URL) {
-      databaseUrl = process.env.TEST_DATABASE_URL;
-    } else {
-      const started = startTestPostgresContainer();
-      managedContainerId = started.containerId;
-      databaseUrl = started.url;
-    }
+    testDb = await startTestPostgresContainer({ empty: true });
+    databaseUrl = testDb.url;
     pool = new pg.Pool({ connectionString: databaseUrl, max: 4 });
     // Apply this tree's migration files in order, so the test reads the indexes of the SQL
     // under test and needs no built addon.
@@ -133,16 +77,7 @@ describe("BFS-15 pin authorization probes", () => {
 
   afterAll(async () => {
     await pool?.end();
-    if (managedContainerId) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        });
-      } catch {
-        // container already removed
-      }
-    }
+    await dropTestDatabase(testDb);
   });
 
   const probes: Array<[string, string, string]> = [
