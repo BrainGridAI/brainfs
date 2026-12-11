@@ -23,3 +23,7 @@ supabase/.temp/
 packages/brainfs/README.md
 packages/brainfs/LICENSE
 packages/brainfs/docs/
+
+# The changelog index: scripts/gen-changelog-index.mjs writes it from changelog/entries/
+changelog/index.generated.ts
+changelog/index.generated.ts.*.tmp

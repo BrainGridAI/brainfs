@@ -1,0 +1,191 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { CHANGELOG, CHANGELOG_FILES } from "../../changelog/changelog-data.ts";
+import { GENERATED_CHANGELOG, GENERATED_CHANGELOG_FILES } from "../../changelog/index.generated.ts";
+import {
+  byChars,
+  checkIndex,
+  ENTRIES_DIR,
+  generateChangelogIndex,
+  INDEX_PATH,
+  REGENERATE_HINT,
+  readEntryFileNames,
+  renderIndex,
+  sortEntryFiles,
+} from "../../scripts/gen-changelog-index.mjs";
+
+/**
+ * Each changelog entry is its own file and the list of them is GENERATED (gitignored), as in
+ * Plansmith. These tests pin the contract between the entries folder, that list and
+ * `changelog/changelog-data.ts`. The contract checks run on the index's TEXT, never by importing a
+ * possibly stale index.
+ */
+
+const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
+const A = "2026-12-10-01-b.ts";
+const B = "2026-12-06-01-a.ts";
+
+function scratch() {
+  const dir = mkdtempSync(join(tmpdir(), "brainfs-changelog-index-"));
+  const entriesDir = join(dir, "entries");
+  mkdirSync(entriesDir);
+  return { entriesDir, indexPath: join(dir, "index.generated.ts") };
+}
+
+const entry = (slug: string) =>
+  `import type { ChangelogEntry } from "../changelog-data.ts";\n\nexport default { slug: "${slug}" } satisfies ChangelogEntry;\n`;
+
+/** The order the index exports, as entry ids, after a generator run over these file names. */
+function orderOf(files: string[]): string[] {
+  const paths = scratch();
+  for (const f of files) {
+    if (f.endsWith("/")) mkdirSync(join(paths.entriesDir, f));
+    else writeFileSync(join(paths.entriesDir, f), entry(f));
+  }
+  generateChangelogIndex(paths);
+  const text = readFileSync(paths.indexPath, "utf8");
+  return [...text.matchAll(/^ {2}"([^"]+)\.ts",$/gm)].map((m) => m[1]);
+}
+
+describe("the generated list of entries", () => {
+  it.each([
+    [
+      ["2026-12-06-01-a.ts", "2026-12-10-01-b.ts"],
+      ["2026-12-10-01-b", "2026-12-06-01-a"],
+    ],
+    [
+      ["2026-12-07-01-a.ts", "2026-12-07-03-c.ts", "2026-12-07-02-b.ts"],
+      ["2026-12-07-03-c", "2026-12-07-02-b", "2026-12-07-01-a"],
+    ],
+    [
+      ["2026-12-07-01-beta.ts", "2026-12-07-01-alpha.ts"],
+      ["2026-12-07-01-alpha", "2026-12-07-01-beta"],
+    ],
+    [[], []],
+  ])("BFS-38 AC2: %j is listed in the order %j", (files, order) => {
+    expect(orderOf(files)).toEqual(order);
+  });
+
+  it.each([
+    ["2026-12-07-01-Alpha-wrong.ts"],
+    ["2026-12-07-01-notes.md"],
+    ["2026-12-07-02-nested/"],
+    ["2026-12-07-02-nested.ts/"],
+  ])("BFS-38 AC2: a strict run refuses %s and names it", (bad) => {
+    const name = bad.replace(/\/$/, "");
+    expect(() => orderOf(["2026-12-07-01-zeta.ts", bad])).toThrow(name);
+  });
+
+  it("BFS-38 AC2: a link in the entries folder is refused, even under an entry name", () => {
+    const paths = scratch();
+    writeFileSync(join(paths.entriesDir, "2026-12-07-01-zeta.ts"), entry("zeta"));
+    symlinkSync(
+      join(paths.entriesDir, "2026-12-07-01-zeta.ts"),
+      join(paths.entriesDir, "2026-12-07-02-link.ts"),
+    );
+    expect(() => generateChangelogIndex(paths)).toThrow("2026-12-07-02-link.ts");
+  });
+
+  it("BFS-38 AC2: a lenient run skips a misnamed file and warns with its name", () => {
+    const paths = scratch();
+    writeFileSync(join(paths.entriesDir, "2026-12-07-01-one.ts"), entry("one"));
+    writeFileSync(join(paths.entriesDir, "bad_name.ts"), entry("bad"));
+    writeFileSync(join(paths.entriesDir, ".DS_Store"), "");
+    const warnings: string[] = [];
+    generateChangelogIndex({ ...paths, lenient: true, warn: (m: string) => warnings.push(m) });
+    expect(warnings).toEqual([expect.stringContaining("bad_name.ts")]);
+    const text = readFileSync(paths.indexPath, "utf8");
+    expect(text).toContain("2026-12-07-01-one");
+    expect(text).not.toContain("bad_name");
+    expect(text).not.toContain("DS_Store");
+  });
+
+  it("BFS-38 AC2: a slug tie breaks in plain character order, the same on every machine", () => {
+    expect(sortEntryFiles(["2026-12-07-01-ab.ts", "2026-12-07-01-a-z.ts"])).toEqual([
+      "2026-12-07-01-a-z.ts",
+      "2026-12-07-01-ab.ts",
+    ]);
+    expect(["a", "B"].sort(byChars)).toEqual(["B", "a"]);
+  });
+});
+
+describe("checkIndex", () => {
+  it.each([
+    ["none: the generator's own text", renderIndex([A, B]), []],
+    ["omits 2026-12-06-01-a", renderIndex([A]), [`entry file ${B} is missing from the index`]],
+    [
+      "lists 2026-12-01-01-gone",
+      renderIndex([A, B, "2026-12-01-01-gone.ts"]),
+      ["lists 2026-12-01-01-gone.ts, which no longer exists"],
+    ],
+    ["lists 2026-12-10-01-b twice", renderIndex([A, A, B]), [`lists ${A} more than once`]],
+    ["lists 2026-12-06-01-a first", renderIndex([B, A]), ["not in newest-first order"]],
+  ])("BFS-38 AC3: an index that %s", (_defect, text, problems) => {
+    const found = checkIndex([A, B], text);
+    expect(found).toEqual(problems.map((p) => expect.stringContaining(p)));
+    for (const p of found) expect(p).toContain(REGENERATE_HINT);
+  });
+
+  it("BFS-38 AC3: reads the EXPORTED array: a dropped or reordered element is refused", () => {
+    const good = renderIndex([A, B]);
+    const truncated = good.replace("  e0,\n  e1,\n", "  e0,\n");
+    const reordered = good.replace("  e0,\n  e1,\n", "  e1,\n  e0,\n");
+    expect(truncated).not.toBe(good);
+    expect(checkIndex([A, B], truncated)).toEqual([
+      expect.stringContaining(`${B} is missing from the index`),
+    ]);
+    expect(checkIndex([A, B], reordered)).toEqual([
+      expect.stringContaining("not in newest-first order"),
+    ]);
+  });
+
+  it("BFS-38 AC3: the index on disk is current (vitest.config.ts regenerates it)", () => {
+    expect(checkIndex(readEntryFileNames(), readFileSync(INDEX_PATH, "utf8"))).toEqual([]);
+  });
+});
+
+describe("where the generator runs", () => {
+  it("BFS-38 AC4: every entry point regenerates the gitignored index, and changelog-data holds no entry", () => {
+    const gitignore = readFileSync(join(REPO_ROOT, ".gitignore"), "utf8").split("\n");
+    expect(gitignore).toContain("changelog/index.generated.ts");
+    expect(gitignore).toContain("changelog/index.generated.ts.*.tmp");
+
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+    expect(pkg.scripts["gen:changelog"]).toBe("node scripts/gen-changelog-index.mjs");
+    expect(pkg.scripts["type-check"]).toMatch(/^node scripts\/gen-changelog-index\.mjs && /);
+    expect(pkg.scripts.changelog).toBe("node scripts/changelog.mjs");
+
+    const config = readFileSync(join(REPO_ROOT, "vitest.config.ts"), "utf8");
+    expect(config).toContain("generateChangelogIndex({ lenient: true });");
+
+    const data = readFileSync(join(REPO_ROOT, "changelog/changelog-data.ts"), "utf8");
+    expect(data).toContain(
+      "export const CHANGELOG: readonly ChangelogEntry[] = GENERATED_CHANGELOG;",
+    );
+    expect(data).not.toMatch(/\} satisfies ChangelogEntry/);
+    expect(CHANGELOG).toBe(GENERATED_CHANGELOG);
+    expect(CHANGELOG_FILES).toBe(GENERATED_CHANGELOG_FILES);
+    expect([...CHANGELOG_FILES]).toEqual(sortEntryFiles(readEntryFileNames(ENTRIES_DIR)));
+  });
+
+  it("BFS-38 AC4: a second run over an unchanged folder does not write the index", () => {
+    const paths = scratch();
+    writeFileSync(join(paths.entriesDir, "2026-12-07-01-one.ts"), entry("one"));
+    expect(generateChangelogIndex(paths)).toBe(true);
+    const mtime = statSync(paths.indexPath).mtimeMs;
+    expect(generateChangelogIndex(paths)).toBe(false);
+    expect(statSync(paths.indexPath).mtimeMs).toBe(mtime);
+    writeFileSync(join(paths.entriesDir, "2026-12-08-01-two.ts"), entry("two"));
+    expect(generateChangelogIndex(paths)).toBe(true);
+  });
+});

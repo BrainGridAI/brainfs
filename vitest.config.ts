@@ -1,4 +1,13 @@
 import { defineConfig } from "vitest/config";
+import { generateChangelogIndex } from "./scripts/gen-changelog-index.mjs";
+
+/**
+ * The changelog's entry list is GENERATED and gitignored. `pnpm verify`, `pnpm test:*` and a bare
+ * `vitest run` start vitest directly, so the list is written here on every load; it is skipped
+ * when unchanged. Lenient: a misnamed entry file is skipped with a warning, so the index test
+ * fails on it instead of the whole run dying at config load.
+ */
+generateChangelogIndex({ lenient: true });
 
 export default defineConfig({
   test: {
