@@ -19,7 +19,6 @@ import {
   templateNameFor,
   waitForServer,
 } from "../integration/helpers/global-setup-postgres.js";
-import { RUNS_PG_CONTAINER } from "./helpers/pg-container-guard.js";
 
 // BFS-36: the integration suite shares one Postgres server. These checks need no server.
 
@@ -37,7 +36,8 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
 }
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
-  it("BFS-36 AC1: no test file starts its own Postgres container", () => {
+  it("BFS-36 AC1: no test file starts its own Postgres container", async () => {
+    const { RUNS_PG_CONTAINER } = await import("./helpers/pg-container-guard.js");
     const helpers = join(REPO_ROOT, "tests/integration/helpers");
     const files = [
       ...walk(join(REPO_ROOT, "tests/integration"), (p) => p.endsWith(".test.ts")),
