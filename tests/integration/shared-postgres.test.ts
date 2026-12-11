@@ -478,9 +478,15 @@ describe("BFS-36 R11: one container start per run", () => {
       writeFileSync(startErrorLog, "");
       expect(containerStartViolation(fake, () => "t0")).toBeNull();
       expect(containerStartViolation(fake, () => "t1")).toMatch(/started again/);
-      writeFileSync(startLog, `${CONTAINER_NAME}\nbrainfs-cloud-bench-1a2b3c4d\n`);
+      writeFileSync(
+        startLog,
+        `container|a|${CONTAINER_NAME}|pgvector/pgvector:pg17|start\ncontainer|b|brainfs-cloud-bench-1a2b3c4d|pgvector/pgvector:pg17|start\ncontainer|c|brainfs-bfs17-fuse-1a2b3c4d|ubuntu:24.04|start\nvolume|brainfs-test-pg-barrier-1||<no value>|create\n`,
+      );
       expect(containerStartViolation({ ...fake, containerWasRunning: false })).toBeNull();
-      writeFileSync(startLog, `${CONTAINER_NAME}\nbrainfs-pins-1a2b3c4d\n`);
+      writeFileSync(
+        startLog,
+        `container|a|${CONTAINER_NAME}|pgvector/pgvector:pg17|start\ncontainer|d|brainfs-pins-1a2b3c4d|pgvector/pgvector:pg17|start\n`,
+      );
       expect(containerStartViolation({ ...fake, containerWasRunning: false })).toMatch(
         /brainfs-pins-1a2b3c4d/,
       );

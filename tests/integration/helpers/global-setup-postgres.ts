@@ -301,7 +301,7 @@ export function ensureContainer(docker: DockerRunner = realDocker): {
 
 /** A live `docker events` stream of the Postgres image's container starts, for R11 (AC18). */
 export interface StartRecorder {
-  /** The file that receives one container name per start. */
+  /** The file that receives one line per event: type|id|name|image|action. */
   log: string;
   /** The file that receives the stream's own errors; empty while the stream is healthy. */
   errorLog: string;
@@ -310,10 +310,10 @@ export interface StartRecorder {
 }
 
 /**
- * Streams the start events of Postgres image containers into a file. The caller starts it before
- * the setup touches Docker, so every start of the run arrives live and none depends on Docker's
- * short event history; `--since` covers the moment between spawn and subscription, and `--until`
- * ends a stream that a crashed run never stopped.
+ * Streams container starts (and volume creates, for the barrier of `syncStartRecorder`) into a
+ * file. The setup syncs it before it touches Docker, so every start of the run arrives live and
+ * none depends on Docker's short event history; `--until` ends a stream that a crashed run never
+ * stopped.
  */
 export function recordContainerStarts(): StartRecorder {
   const since = Date.now() / 1000;
@@ -333,11 +333,14 @@ export function recordContainerStarts(): StartRecorder {
       "--filter",
       "type=container",
       "--filter",
+      "type=volume",
+      "--filter",
       "event=start",
       "--filter",
-      `image=${IMAGE}`,
+      "event=create",
       "--format",
-      "{{.Actor.Attributes.name}}",
+      // The action goes last: only it may hold a separator.
+      "{{.Type}}|{{.Actor.ID}}|{{.Actor.Attributes.name}}|{{.Actor.Attributes.image}}|{{.Action}}",
     ],
     { env: DOCKER_ENV, stdio: ["ignore", out, err] },
   );
@@ -366,6 +369,54 @@ export function recordContainerStarts(): StartRecorder {
 }
 
 /**
+ * Waits until the stream has caught up with Docker: it creates a throwaway volume and waits for
+ * its event in the log. Each event Docker recorded before that create is then in the log. A
+ * stream that does not see its barrier in time writes that to its error log.
+ */
+export async function syncStartRecorder(
+  recorder: Pick<StartRecorder, "log" | "errorLog">,
+  timeoutMs = 15_000,
+  docker: DockerRunner = realDocker,
+): Promise<boolean> {
+  const barrier = `brainfs-test-pg-barrier-${randomBytes(6).toString("hex")}`;
+  try {
+    docker(["volume", "create", "--label", "brainfs.test-pg-barrier=1", barrier]);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const text = existsSync(recorder.log) ? readFileSync(recorder.log, "utf8") : "";
+      if (text.includes(`volume|${barrier}|`)) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    appendFileSync(
+      recorder.errorLog,
+      `the stream did not record barrier ${barrier} in ${timeoutMs} ms\n`,
+    );
+    return false;
+  } catch (err) {
+    appendFileSync(recorder.errorLog, `barrier ${barrier} failed: ${(err as Error).message}\n`);
+    return false;
+  } finally {
+    try {
+      docker(["volume", "rm", "-f", barrier]);
+    } catch {
+      // the volume is already gone
+    }
+  }
+}
+
+/** The names of the Postgres image containers that started, from a recorder log. */
+export function recordedStarts(logText: string): string[] {
+  const names: string[] = [];
+  for (const line of logText.split("\n")) {
+    const [type, , name, image, ...action] = line.trim().split("|");
+    if (type === "container" && image === IMAGE && action.join("|") === "start" && name) {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/**
  * Why the run broke R11 so far, or null. Another `brainfs-` container of the image never may
  * start (the cloud benchmark's own `brainfs-cloud-bench-` container is out, D2). The shared
  * container may start once when the setup found it absent or stopped; when the setup found it
@@ -382,10 +433,9 @@ export function containerStartViolation(
     ? readFileSync(shared.startErrorLog, "utf8").trim()
     : "the error log is gone";
   if (streamError) return `the docker events stream failed, so no count holds: ${streamError}`;
-  const starts = (existsSync(shared.startLog) ? readFileSync(shared.startLog, "utf8") : "")
-    .split("\n")
-    .map((name) => name.trim())
-    .filter((name) => name.startsWith("brainfs-") && !name.startsWith("brainfs-cloud-bench-"));
+  const starts = recordedStarts(
+    existsSync(shared.startLog) ? readFileSync(shared.startLog, "utf8") : "",
+  ).filter((name) => name.startsWith("brainfs-") && !name.startsWith("brainfs-cloud-bench-"));
   const others = starts.filter((name) => name !== CONTAINER_NAME);
   if (others.length > 0) {
     return `a test started its own Postgres container (${others.join(", ")}); if another brainfs run on an older branch was active, run again when it ends`;
@@ -660,12 +710,13 @@ export async function setupSharedPostgres(
   };
 }
 
-export default async function setup(project: TestProject): Promise<() => void> {
+export default async function setup(project: TestProject): Promise<() => Promise<void>> {
   // The recorder runs before the setup touches Docker, so it sees the setup's own start live.
   const external = externalServerUrl(process.env, readEnvTestLocal());
   const recorder = external ? null : recordContainerStarts();
   let shared: SharedTestPostgres;
   try {
+    if (recorder) await syncStartRecorder(recorder);
     shared = await setupSharedPostgres();
   } catch (err) {
     recorder?.stop();
@@ -678,7 +729,9 @@ export default async function setup(project: TestProject): Promise<() => void> {
   };
   project.provide("brainfsTestPg", shared);
   // R11 over the whole run: a file after the AC18 test may still start a container.
-  return () => {
+  return async () => {
+    // Every start Docker recorded before this point is then in the log.
+    if (recorder) await syncStartRecorder(recorder);
     const violation = containerStartViolation(shared);
     recorder?.stop();
     if (violation) throw new Error(`BFS-36 R11: ${violation}`);
