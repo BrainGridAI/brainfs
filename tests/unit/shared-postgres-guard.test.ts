@@ -47,7 +47,8 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
     const offenders = files
       .filter((p) => {
         const src = readFileSync(p, "utf8");
-        return startsPgContainer(src) || src.includes("TEST_DATABASE_URL");
+        const language = p.endsWith(".rs") ? "rs" : "ts";
+        return startsPgContainer(src, language) || src.includes("TEST_DATABASE_URL");
       })
       .map((p) => relative(REPO_ROOT, p));
     expect(offenders).toEqual([]);
@@ -84,10 +85,28 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
       startsPgContainer(`["run", "--cpus", cpuQuota / cpuPeriod, "pgvector/pgvector:pg17"]`),
     ).toBe(true);
     expect(
-      startsPgContainer(`Command::new("docker").args(["run", "-d", "pgvector/pgvector:pg17"])`),
+      startsPgContainer(
+        `Command::new("docker").args(["run", "-d", "pgvector/pgvector:pg17"])`,
+        "rs",
+      ),
     ).toBe(true);
     expect(
-      startsPgContainer(`fn f<'a>(x: &'a str) { let q = '['; ["run", "pgvector/pgvector:pg17"]; }`),
+      startsPgContainer(
+        `fn f<'a>(x: &'a str) { let q = '['; let r = r#"a "]" b"#; ["run", "pgvector/pgvector:pg17"]; }`,
+        "rs",
+      ),
+    ).toBe(true);
+    expect(startsPgContainer(`// note\r["run", "pgvector/pgvector:pg17"]`, "rs")).toBe(true);
+    // TypeScript is read by its own parser: a quote in a regex literal and any line terminator.
+    expect(
+      startsPgContainer(
+        `const quoted = /"/;\nexecFileSync("docker", ["run", "pgvector/pgvector:pg17"]);`,
+      ),
+    ).toBe(true);
+    expect(
+      startsPgContainer(
+        `// comment\u2028execFileSync("docker", ["run", "pgvector/pgvector:pg17"]);`,
+      ),
     ).toBe(true);
     expect(startsPgContainer(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(false);
   });
