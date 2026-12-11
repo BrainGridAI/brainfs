@@ -1,0 +1,48 @@
+# Runs the parts of `pnpm verify` that need no kit and no local services on each pull request into
+# dev and main and on each merge into them, then builds and install-tests the native addon of every target (native.yml).
+# The binding check run is `sh .kit/kit.sh check run` on a machine with the kit: it also runs the
+# kit guards, which exit 1 on a runner with no kit, and the Docker and cloud integration suites,
+# which need Docker Desktop host networking and cloud credentials (BFS-33 D4).
+# release.yml calls this workflow before it publishes.
+name: checks
+
+on:
+  pull_request:
+    branches: [dev, main]
+  # A cache belongs to its branch, and a PR restores only its own and its base's. This run on each
+  # merge keeps a warm Rust cache on dev and main, so a new PR does not build every target cold.
+  push:
+    branches: [dev, main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      # The tests import @braingrid/brainfs by name, whose types are packages/brainfs/dist (gitignored).
+      - run: node scripts/rust-gate.mjs dist
+      - run: pnpm type-check
+      - run: node scripts/rust-gate.mjs check
+      - run: pnpm test:unit
+
+  native:
+    uses: ./.github/workflows/native.yml

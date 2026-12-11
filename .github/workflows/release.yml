@@ -1,0 +1,113 @@
+# Publishes @braingrid/brainfs and its five platform packages to npm through Trusted Publishing
+# (OIDC), and attaches the static CLI binaries to the GitHub release. No NPM_TOKEN.
+# Provenance is on only while the repository is public: npm refuses it from a private one.
+#
+# One-time setup before the first release (the publish fails with E404 or ENEEDAUTH without it):
+# - each of the six packages exists on npm and has a trusted publisher for BrainGridAI/brainfs,
+#   workflow release.yml, environment npm;
+# - the repository has an `npm` environment, limited to tags `v*`;
+# - the tag ruleset "release tags: admins only" lets only repository admins create, move or delete
+#   a `v*` tag, so a writer cannot tag a branch whose edited copy of this file publishes (D15).
+# npm accepts the OIDC token only from this file in the `npm` environment. The packages go live
+# when the publish job ends; there is no approval step.
+#
+# Order: the tag check (the tag is v<version> of every manifest, on main), then checks.yml (lint,
+# type-check, Rust check, unit tests, and native.yml: the addon and CLI of every target, built
+# from the tag's commit and install-tested), then the platform packages, then @braingrid/brainfs.
+# A re-run skips each package npm already holds.
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Check the release tag matches every manifest
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/npm-release.mjs check-tag "$TAG"
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "the release commit $GITHUB_SHA is not on main: release from a commit of main"
+            exit 1
+          fi
+
+  checks:
+    needs: tag
+    uses: ./.github/workflows/checks.yml
+
+  # Holds the OIDC token, so it installs no dependency and runs no third-party action: it takes
+  # the compiled SDK (sdk-dist) and the addons from the checks run.
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm >= 11.5.1; the npm that ships with Node 22 is older.
+      - run: npm install --global npm@12.2.3
+      - run: npm --version
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-dist
+          path: packages/brainfs/dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native
+      - run: node scripts/npm-release.mjs stage-native native
+      - run: node scripts/npm-release.mjs stamp
+      # npm refuses --provenance from a private repository (E422), so it is on only while public.
+      - name: Publish the platform packages, then @braingrid/brainfs
+        env:
+          NPM_PROVENANCE: ${{ github.event.repository.private == false }}
+        run: node scripts/npm-release.mjs publish
+
+  cli-assets:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: cli
+      - run: node scripts/npm-release.mjs cli-assets cli assets
+      - name: Attach the CLI binaries and SHA256SUMS to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" assets/* --clobber --repo "$GITHUB_REPOSITORY"

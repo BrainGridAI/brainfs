@@ -1,0 +1,8 @@
+# Orca calls the kit's repository shim. All lifecycle logic is in the kit (.kit/kit.env).
+scripts:
+  setup: sh .kit/kit.sh setup
+  archive: sh .kit/kit.sh archive
+# An agent starts only after setup ends, so the install and the env files are there.
+setupAgentStartupPolicy: wait-for-setup
+# Dev and Test are Orca Quick Commands (kit ws dev, kit ws test), never default tabs:
+# a default tab does not wait for setup.

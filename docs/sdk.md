@@ -1,0 +1,373 @@
+# TypeScript SDK guide
+
+The `@braingrid/brainfs` package ships three entrypoints with zero runtime npm dependencies:
+
+- `@braingrid/brainfs`: `BrainFs`, `BrainFsTurn`, `BrainFsSdkError`, and `ProjectionRegistration` types.
+- `@braingrid/brainfs/ai`: `createBrainFsTools` for Vercel AI SDK v6 and v7 tool loops.
+- `@braingrid/brainfs/gateway`: `createGatewayHandler`, `mintGatewayToken`, and `revokeGatewaySession`.
+
+## Opening a workspace
+
+Pass `databaseUrl` for a direct Rust `deadpool-postgres` pool, `dbAdapter` to attach a serverless Node database pool, or omit both in unit tests to use an isolated in-memory store.
+
+```ts
+import { BrainFs } from "@braingrid/brainfs";
+
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  maxBytes: 512 * 1024 * 1024, // 512 MiB workspace quota
+  migrate: true,
+});
+```
+
+### Sharing a serverless Node connection pool (`dbAdapter`)
+
+On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
+
+```ts
+import { BrainFs } from "@braingrid/brainfs";
+import { Pool } from "pg";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  dbAdapter: {
+    connectionString: process.env.DATABASE_URL,
+    query: (sql, params) => pool.query(sql, params),
+  },
+});
+```
+
+### Pairing external object storage (`> 256 KiB` blobs)
+
+Files up to `256 KiB` (`262,144` bytes) stay inline in `fs_blobs.content`. Supply `objectStore` to store larger artifacts in S3, Cloudflare R2, or GCS:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  objectStore: {
+    async put(key, bytes) {
+      await s3Client.putObject({ Bucket: "kernos-blobs", Key: key, Body: bytes });
+    },
+    async get(key) {
+      const out = await s3Client.getObject({ Bucket: "kernos-blobs", Key: key });
+      return Buffer.from(await out.Body.transformToByteArray());
+    },
+    async delete(key) {
+      await s3Client.deleteObject({ Bucket: "kernos-blobs", Key: key });
+    },
+  },
+});
+```
+
+## Atomic turns, Compare-And-Set, and path claims
+
+`beginTurn` opens an isolated overlay. Reads inside the turn see uncommitted writes immediately, while concurrent sessions see nothing until `commit()` succeeds.
+
+```ts
+const [claim] = await fs.claimPaths("agent-a", ["/src/billing/**"], 300);
+
+const turn = fs.beginTurn({
+  sessionId: "agent-a",
+  turnId: "turn-01",
+});
+
+await turn.writeFile("/src/billing/calc.ts", "export const taxRate = 0.0825;\n");
+await turn.editFile(
+  "/src/billing/calc.ts",
+  "export const taxRate = 0.0825;",
+  "export const taxRate = 0.085;",
+);
+
+const committed = await turn.commit("update billing tax rate");
+if (claim) {
+  await fs.releaseClaim(claim.claimId);
+}
+```
+
+If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
+
+### Batch reads and writes (`readFiles` and `writeFiles`)
+
+Use `fs.readFiles(paths)`, `turn.readFiles(paths)`, and `turn.writeFiles(items)` to read or stage many files in one round trip. Each method still resolves symlinks, routes projected paths, and records Compare-And-Set base digests:
+
+```ts
+const turn = fs.beginTurn({ sessionId: "agent-a", turnId: "turn-02" });
+
+await turn.writeFiles([
+  { path: "/src/index.ts", content: 'export * from "./math.js";\n' },
+  { path: "/src/math.ts", content: "export const add = (a: number, b: number) => a + b;\n" },
+]);
+
+const [indexBuf, mathBuf] = await turn.readFiles(["/src/index.ts", "/src/math.ts"]);
+await turn.writeFile(
+  "/src/bundle-manifest.json",
+  JSON.stringify({ indexBytes: indexBuf.length, mathBytes: mathBuf.length }),
+);
+await turn.commit("batch stage index and math modules");
+```
+
+## Pinning blobs for layers built on brainfs
+
+A layer that keeps its own versions on top of brainfs, such as a Git history or a snapshot store, can reuse the blobs brainfs already stores instead of copying them. The layer pins each digest it references under its own scope. `gcBlobs`, history pruning and workspace deletion keep a pinned blob until every scope releases it.
+
+| Call | Returns | Does |
+|---|---|---|
+| `fs.pinBlobs(scopeId, sha256s)` | `{ pinned, alreadyPinned }` | Pins up to 10,000 digests, all or nothing. A digest the scope already pins counts in `alreadyPinned` and keeps its `createdAt`. |
+| `fs.unpinBlobs(scopeId, sha256s)` | `{ unpinned }` | Removes the scope's pins on those digests. |
+| `fs.unpinScope(scopeId)` | `{ unpinned }` | Removes every pin of the scope, whatever their number. |
+| `fs.listPinnedBlobs(scopeId, { after?, limit? })` | `PinnedBlob[]` | One page of `{ sha256, byteSize, createdAt }`, sorted by `sha256`, after the digest `after`. `limit` is 1 to 10,000 (default 1,000). |
+| `fs.stagePinnedBlobs(scopeId, sha256s)` | `{ staged }` | Makes pinned digests ready to commit by digest in this workspace, with no upload and no download. |
+| `fs.readPinnedBlob(scopeId, sha256)` | `Buffer` | Returns the whole blob, checked against its size and `sha256`. |
+
+```ts
+const repo = "braingit:kernos:site";
+const { pinned } = await fs.pinBlobs(repo, ["9f86d081884c7d65...", "60303ae22b998861..."]);
+const page = await fs.listPinnedBlobs(repo, { limit: 500 });
+await fs.unpinScope(repo); // the next gcBlobs reclaims what nothing else uses
+```
+
+Every batch holds at most 10,000 digests, counted before duplicates are removed. A digest is 64 lowercase hexadecimal characters. A scope id holds 1 to 512 characters, at least one that is not white space, and no NUL character. A call that breaks these rules fails with `invalid_argument`.
+
+### Who may pin
+
+- A handle may pin a digest that its workspace can read: a file, a change in history, or a blob staged in the last 15 minutes that no commit has used yet. It may also pin a digest that the scope already pins.
+- Any other digest refuses the whole batch with `blob_not_found`. `err.sha256s` lists each refused digest, sorted:
+
+```ts
+try {
+  await fs.pinBlobs(repo, digests);
+} catch (err) {
+  if (err instanceof BrainFsSdkError && err.code === "blob_not_found") {
+    console.warn("not pinned:", err.sha256s);
+  }
+}
+```
+
+- A blob that `gcBlobs` is deleting also fails with `blob_not_found`. Upload it again and pin it.
+- A handle opened with `readRoots` or `writeRules` is refused every pin call with `invalid_argument`. Pin from a handle with full access.
+- A pin never lets another workspace read a blob: `inspectBlob`, a gateway read and a commit by digest in another workspace still answer `not_found`.
+
+### Blobs staged before a pin
+
+A blob uploaded through the gateway (`PUT /v1/blobs/{sha256}`) and not yet committed stays readable by its workspace for 15 minutes. Pin it inside that window. After the window, a pinned blob stays until its scope releases it, and an unpinned one goes at the next `gcBlobs`.
+
+### A scope id is a capability
+
+`stagePinnedBlobs` and `readPinnedBlob` trust whoever names the scope, and `unpinScope` and `listPinnedBlobs` act on any scope. Keep scope ids on the host, never in a workspace or a token. When one host serves many tenants, name scopes `<service>:<tenantId>:<resourceId>`, for example `braingit:<tenantId>:<repoId>`, so that two tenants never share a scope by accident.
+
+### Restoring into a new workspace
+
+After the workspace that wrote the blobs is gone, the scope still holds them. Stage them into a new workspace by scope, then commit them by digest:
+
+```ts
+const fresh = await BrainFs.open({ workspaceId: "kernos-restore", databaseUrl, objectStore });
+await fresh.stagePinnedBlobs(repo, [bigSha, smallSha]); // { staged: 2 }, no byte copy
+
+const gateway = createGatewayHandler({ fs: fresh, signingSecret });
+const { accessToken } = await gateway.mintToken({ sessionId: "restore" });
+await gateway(
+  new Request("http://gw.local/v1/commits", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      turnId: "restore-1",
+      message: "restore from repo",
+      mutations: [
+        { op: "write", path: "src/big.bin", sha256: bigSha, byteSize: 52_428_800 },
+        { op: "write", path: "src/a.txt", sha256: smallSha, byteSize: 1024 },
+      ],
+    }),
+  }),
+);
+```
+
+A staged digest stays ready for 15 minutes, even if the scope releases it in that time. It counts toward the workspace `maxBytes` only when a commit names it. To read the bytes without a commit, call `readPinnedBlob(repo, sha256)`.
+
+### Migrating a `dbAdapter` host
+
+`migrate: true` applies the pin table and functions once and records each step in `fs_schema_migrations`. A `dbAdapter` host runs `migrate` once, before it serves traffic, as a databaseUrl host does.
+
+The Mount Gateway and the `brainfs` CLI expose none of these calls: pins belong to the host.
+
+## Search
+
+Open a handle with `withSearch: true` to index workspace files into full-text and 1536-dimension `pgvector` chunks and query them with Reciprocal Rank Fusion (`fs.search`):
+
+```ts
+import assert from "node:assert/strict";
+import { BrainFs, BrainFsSdkError } from "@braingrid/brainfs";
+
+// PostgreSQL connection string with the pgvector extension installed.
+const databaseUrl =
+  process.env.DATABASE_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/brainfs";
+const docEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+const queryEmbedding1536 = new Array<number>(1536).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+
+const admin = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  migrate: true,
+  withSearch: true,
+});
+
+const seed = admin.beginTurn({ sessionId: "admin", turnId: "turn-search-seed" });
+await seed.writeFile("/projects/a/q3.md", "Q3 customer invoice summary\n");
+for (let i = 1; i <= 25; i++) {
+  await seed.writeFile(`/projects/b/inv-${i}.md`, "invoice invoice invoice ledger\n");
+}
+await seed.writeFile("/secret/audit.md", "invoice invoice invoice confidential audit\n");
+await seed.writeFile("/projects/a/audit-link.md", "", {
+  symlinkTarget: "../../secret/audit.md",
+});
+await seed.commit("seed project docs and symlink");
+
+// Indexing through a symlink replaces chunks under the resolved target ("secret/audit.md").
+await admin.indexFile("/projects/a/q3.md", { embedding: docEmbedding1536 });
+for (let i = 1; i <= 25; i++) {
+  await admin.indexFile(`/projects/b/inv-${i}.md`, { embedding: docEmbedding1536 });
+}
+await admin.indexFile("/projects/a/audit-link.md", { embedding: docEmbedding1536 });
+
+const scoped = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: ["/projects/a"],
+});
+
+// SearchHit.path is workspace-relative (no leading slash).
+// Even when 26 unreadable files outrank "/projects/a/q3.md", scoped search returns it at rank 1.
+const hits = await scoped.search("invoice", {
+  embedding: queryEmbedding1536,
+  limit: 1,
+});
+assert.deepEqual(
+  hits.map((h) => ({ path: h.path, ftsRank: h.ftsRank, vectorRank: h.vectorRank })),
+  [{ path: "projects/a/q3.md", ftsRank: 1, vectorRank: 1 }],
+);
+
+// Indexing a symlink whose target lies outside readRoots rejects with "outside_read_roots".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/audit-link.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "outside_read_roots",
+);
+
+// Indexing a path that does not exist rejects with "not_found".
+await assert.rejects(
+  () => scoped.indexFile("/projects/a/missing.md"),
+  (err: unknown) => err instanceof BrainFsSdkError && err.code === "not_found",
+);
+
+const fullWorkspace = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: ["/"],
+});
+const allHits = await fullWorkspace.search("invoice", { limit: 30 });
+assert.equal(allHits.length, 27);
+assert.ok(allHits.some((h) => h.path === "secret/audit.md"));
+assert.ok(allHits.every((h) => h.path !== "projects/a/audit-link.md"));
+
+const emptyScope = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl,
+  withSearch: true,
+  readRoots: [],
+});
+const noHits = await emptyScope.search("invoice", { limit: 10 });
+assert.deepEqual(noHits, []);
+```
+
+When a handle is opened with `readRoots`, `fs.search` restricts candidate retrieval inside the store before ranking and truncation:
+
+- A scoped handle receives up to `limit` hits from readable paths, and `ftsRank`, `vectorRank`, and `score` count only readable files.
+- `readRoots: []` returns `[]` immediately without querying the store, and `readRoots: ["/"]` searches all non-symlink files in the workspace.
+- `fs.indexFile` throws `BrainFsSdkError` with `code === "not_found"` when the path does not exist, and `code === "outside_read_roots"` when the path or a symlink's resolved target is outside `readRoots` (matching `fs.readFile`).
+- Indexing a symlink stores (and replaces) chunks on the resolved target file's path, including its stored embedding: calling `indexFile` on a symlink without `embedding` clears the target's vector embedding just like calling `indexFile` on the target path directly. Search returns a linked file only to handles allowed to read that target. A `readRoots` entry that points to a symlinked directory matches nothing because chunks are stored under real target paths; pass the real target directory in `readRoots` instead.
+
+## Projected files and secret-zero host tools (`ProjectionProvider`)
+
+Register `projections` on `BrainFs.open` to expose live application rows as files (`kind: "provider"` or `kind: "map"`) or mount executable `0555` tools under `/.tools/` (`kind: "tool"`) whose implementation runs on your host:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.DATABASE_URL,
+  projections: [
+    {
+      kind: "tool",
+      prefix: "/.tools/lookup_ticket",
+      description: "Fetch a ticket from the host tracker API",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: { id: { type: "string" } },
+      },
+      invoke: async (args) => {
+        const { id } = args as { id: string };
+        const ticket = await fetchTicketWithHostSecret(id, process.env.LINEAR_API_KEY);
+        return { status: "json", output: ticket };
+      },
+    },
+  ],
+});
+```
+
+Inside both virtual Bash (`/.tools/lookup_ticket --id BFS-1`) and OS-mounted cloud sandboxes (`/workspace/.tools/lookup_ticket --id BFS-1`), `--help` prints generated flag usage from `inputSchema`, arguments validate before crossing the boundary, and `LINEAR_API_KEY` never enters sandbox memory or environment variables.
+
+## Vercel AI SDK integration (`@braingrid/brainfs/ai`)
+
+`createBrainFsTools(turn)` returns a ready-to-pass tool map (`bash`, `read_file`, `write_file`, `edit_file`) bound to a `BrainFsTurn`:
+
+```ts
+import { generateText } from "ai";
+import { BrainFs } from "@braingrid/brainfs";
+import { createBrainFsTools } from "@braingrid/brainfs/ai";
+
+const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: process.env.DATABASE_URL });
+const turn = fs.beginTurn({ sessionId: "chat-42", turnId: "msg-7" });
+
+const result = await generateText({
+  model: yourModel,
+  tools: createBrainFsTools(turn),
+  prompt: "Inspect src/, fix any failing CSV parser edge cases, and summarize your diff.",
+});
+
+await turn.commit("agent turn msg-7");
+```
+
+## Mount Gateway (`@braingrid/brainfs/gateway`)
+
+Embed the Mount Gateway directly inside a Next.js App Router route (`app/api/brainfs/[...path]/route.ts`), Hono, Cloudflare Worker, or standalone Node server:
+
+```ts
+import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
+
+const gateway = createGatewayHandler({
+  databaseUrl: process.env.DATABASE_URL,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  basePath: "/api/brainfs",
+});
+
+export const GET = gateway;
+export const POST = gateway;
+
+const credentials = await mintGatewayToken({
+  databaseUrl: process.env.DATABASE_URL,
+  signingSecret: process.env.BRAINFS_GATEWAY_SECRET!,
+  workspaceId: "kernos",
+  sessionId: "sandbox-01",
+  readRoots: ["/"],
+  writeRules: {
+    allow: ["/**"],
+    deny: ["/.locked/**"],
+  },
+  ttlSecs: 900,
+  maxSessionSecs: 86_400,
+});
+```

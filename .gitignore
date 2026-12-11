@@ -1,0 +1,25 @@
+# Build outputs (Rust + Node + N-API)
+target/
+node_modules/
+dist/
+*.node
+*.tsbuildinfo
+coverage/
+
+# Environment (.env holds shared dev creds when needed; *.local is per-machine or kit-generated)
+.env
+.env.local
+.env*.local
+
+# Workspace kit: local stack (.context/ ignores itself)
+.local-stack/
+.supabase/
+supabase/.temp/
+.claude/skills
+.claude/**/*local*
+.gstack/
+
+# Release staging: scripts/npm-release.mjs stamp copies these into the package at publish time
+packages/brainfs/README.md
+packages/brainfs/LICENSE
+packages/brainfs/docs/

@@ -1,0 +1,48 @@
+{
+  "name": "@braingrid/brainfs",
+  "version": "0.1.0",
+  "description": "Postgres-backed, content-addressed POSIX virtual filesystem, pure-Rust virtual Bash, and FUSE3/NFSv3 mount for AI agents and cloud sandboxes.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrainGridAI/brainfs.git",
+    "directory": "packages/brainfs"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ai": {
+      "types": "./dist/ai/index.d.ts",
+      "default": "./dist/ai/index.js"
+    },
+    "./gateway": {
+      "types": "./dist/gateway/index.d.ts",
+      "default": "./dist/gateway/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs/assets/logo.png",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "ai": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ai": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
