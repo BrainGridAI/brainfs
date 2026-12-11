@@ -47,6 +47,7 @@ Postgres (`pgvector` optional for hybrid RRF search).
 | Standalone `brainfs` CLI binary | `crates/brainfs-cli/` |
 | Node N-API bindings, `@braingrid/brainfs/ai` tools, `@braingrid/brainfs/gateway` | `packages/brainfs/` |
 | Postgres schema migrations | `migrations/` |
+| Changelog entries, one file each; `CHANGELOG.md` and `docs/changelog.md` are rendered | `changelog/` ([README](changelog/README.md)) |
 
 ## Non-negotiables
 
@@ -69,6 +70,17 @@ Postgres (`pgvector` optional for hybrid RRF search).
 ### Logging
 - No `console.*` in `packages/brainfs/src`; return structured diagnostics or route through an
   injected logger hook.
+
+### Changelog
+- A change a customer sees adds ONE new file in `changelog/entries/`, named
+  `<YYYY-MM-DD>-<nn>-<slug>.ts`, that default-exports one entry and ends
+  `} satisfies ChangelogEntry;` (fields `slug`, `kind`, `title`, `date`, `body`; `kind` is
+  `feature`, `improvement` or `fix`). Never edit `CHANGELOG.md`, `docs/changelog.md` or
+  `changelog/index.generated.ts` by hand: run `pnpm changelog generate`. The rendered files list
+  released versions only; `pnpm changelog preview` shows the unreleased entries, and the version
+  pull request runs `pnpm changelog release <version>`. `tests/unit/changelog.test.ts` fails a
+  hand edit. Entries are customer text for npm users: no tracker ids, no internal jargon; an
+  internal-only change gets no entry.
 
 ## The guards: a rule and the test that pins it
 
