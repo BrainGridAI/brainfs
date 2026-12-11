@@ -75,22 +75,27 @@ type Token =
  */
 function rustTokens(src: string): Token[] {
   const out: Token[] = [];
-  const patterns: RegExp[] = [
-    /\/\/[^\n\r]*/y, // line comment
-    /\/\*[\s\S]*?\*\//y, // block comment (Rust nests them; a test file holds none nested)
-    /b?r(#*)"([\s\S]*?)"\1/y, // raw string
-    /b?"((?:\\[\s\S]|[^"\\])*)"/y, // string
-    /b?'(\\.[^'\n]{0,8}|[^'\\\n])'/y, // char literal
+  // Each pattern with the token it gives: a byte string is no command argument (Command takes
+  // an OsStr), so it is code; a comment gives nothing.
+  const patterns: Array<[RegExp, (m: RegExpExecArray) => Token | null]> = [
+    [/\/\/[^\n]*/y, () => null], // line comment: rustc ends it only at LF
+    [/\/\*[\s\S]*?\*\//y, () => null], // block comment (a test file holds none nested)
+    [/br(#*)"[\s\S]*?"\1/y, () => ({ kind: "code" })], // raw byte string
+    [/b"(?:\\[\s\S]|[^"\\])*"/y, () => ({ kind: "code" })], // byte string
+    [/b'(?:\\.[^'\n]{0,8}|[^'\\\n])'/y, () => ({ kind: "code" })], // byte literal
+    [/r(#*)"([\s\S]*?)"\1/y, (m) => ({ kind: "string", value: m[2] ?? "" })], // raw string
+    [/"((?:\\[\s\S]|[^"\\])*)"/y, (m) => ({ kind: "string", value: m[1] ?? "" })], // string
+    [/'(\\.[^'\n]{0,8}|[^'\\\n])'/y, (m) => ({ kind: "string", value: m[1] ?? "" })], // char
   ];
   let i = 0;
   scan: while (i < src.length) {
-    for (const [n, re] of patterns.entries()) {
+    for (const [re, toToken] of patterns) {
       re.lastIndex = i;
       const m = re.exec(src);
       if (!m) continue;
       i = re.lastIndex;
-      if (n === 2) out.push({ kind: "string", value: m[2] ?? "" });
-      else if (n >= 3) out.push({ kind: "string", value: m[1] ?? "" });
+      const token = toToken(m);
+      if (token) out.push(token);
       continue scan;
     }
     const c = src[i] as string;

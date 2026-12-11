@@ -96,7 +96,11 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
         "rs",
       ),
     ).toBe(true);
-    expect(startsPgContainer(`// note\r["run", "pgvector/pgvector:pg17"]`, "rs")).toBe(true);
+    // rustc ends a line comment only at LF; a byte string is no command argument.
+    expect(startsPgContainer(`// note\r["run", "pgvector/pgvector:pg17"]\n`, "rs")).toBe(false);
+    expect(startsPgContainer(`// note\n["run", "pgvector/pgvector:pg17"]`, "rs")).toBe(true);
+    expect(startsPgContainer(`[b"run", b"pgvector/pgvector:pg17"]`, "rs")).toBe(false);
+    expect(startsPgContainer(`[br"run", br#"pgvector/pgvector:pg17"#]`, "rs")).toBe(false);
     // TypeScript is read by its own parser: a quote in a regex literal and any line terminator.
     expect(
       startsPgContainer(
