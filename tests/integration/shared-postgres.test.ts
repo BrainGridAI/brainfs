@@ -367,17 +367,23 @@ describe("BFS-36 R7: leftovers of a crashed run", () => {
     ];
     let dropOtherRole: (() => Promise<void>) | null = null;
     const createdDatabases: string[] = [];
+    // A setup failure fails each entry inside its test, with the setup's own error.
+    let setupError: unknown = null;
     beforeAll(async () => {
-      const { createOwnRole } = await import("./helpers/postgres-container.js");
-      dropOtherRole = await createOwnRole(otherRole);
-      for (const [row, name] of cases) {
-        // Entry 5 is old, but another role owns it.
-        const owner = row === "5" ? ` OWNER ${ident(otherRole)}` : "";
-        await admin(`CREATE DATABASE ${ident(name)}${owner} TEMPLATE template0`);
-        createdDatabases.push(name);
+      try {
+        const { createOwnRole } = await import("./helpers/postgres-container.js");
+        dropOtherRole = await createOwnRole(otherRole);
+        for (const [row, name] of cases) {
+          // Entry 5 is old, but another role owns it.
+          const owner = row === "5" ? ` OWNER ${ident(otherRole)}` : "";
+          await admin(`CREATE DATABASE ${ident(name)}${owner} TEMPLATE template0`);
+          createdDatabases.push(name);
+        }
+        // Another run's setup may sweep the old database first: what counts is that it is gone.
+        await sweepStaleDatabases(shared.adminUrl, now);
+      } catch (error) {
+        setupError = error;
       }
-      // Another run's setup may sweep the old database first: what counts is that it is gone.
-      await sweepStaleDatabases(shared.adminUrl, now);
     });
     afterAll(async () => {
       // Only what this suite created: never a role or database of another run.
@@ -388,6 +394,7 @@ describe("BFS-36 R7: leftovers of a crashed run", () => {
     });
     for (const [row, name, kept] of cases) {
       it(`BFS-36 AC13.${row}: ${name} is ${kept ? "kept" : "dropped"}`, async () => {
+        if (setupError) throw setupError;
         expect(await databaseExists(name)).toBe(kept);
       });
     }
