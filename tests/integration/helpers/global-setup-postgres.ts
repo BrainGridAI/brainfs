@@ -415,6 +415,9 @@ export async function syncStartRecorder(
   }
 }
 
+/** The name of a barrier volume, as syncStartRecorder makes it. */
+export const BARRIER_NAME = /^brainfs-test-pg-barrier-[0-9a-f]{12}$/;
+
 /** Barrier volumes whose removal has not succeeded yet; each later barrier and stop retries. */
 const pendingBarriers = new Set<string>();
 
@@ -435,7 +438,10 @@ export function removeBarrierVolumes(
   if (sweep) {
     try {
       const left = docker(["volume", "ls", "-q", "--filter", "label=brainfs.test-pg-barrier=1"]);
-      for (const name of left.split("\n").filter(Boolean)) pendingBarriers.add(name.trim());
+      // Only a volume with both the label and a barrier's own name: never another volume.
+      for (const name of left.split("\n").map((n) => n.trim())) {
+        if (BARRIER_NAME.test(name)) pendingBarriers.add(name);
+      }
     } catch {
       // a listing that fails leaves the sweep to the next run
     }
@@ -782,5 +788,11 @@ export default async function setup(project: TestProject): Promise<() => Promise
     const violation = containerStartViolation(shared);
     recorder?.stop();
     if (violation) throw new Error(`BFS-36 R11: ${violation}`);
+    const left = pendingBarrierVolumes();
+    if (left.length > 0) {
+      throw new Error(
+        `Docker did not remove the barrier volumes ${left.join(", ")}; remove them with \`docker volume rm ${left.join(" ")}\` (the next run also sweeps them)`,
+      );
+    }
   };
 }

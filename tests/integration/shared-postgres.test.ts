@@ -505,6 +505,14 @@ describe("BFS-36 R11: one container start per run", () => {
         });
         expect(removed).toEqual(expect.arrayContaining(kept));
         expect(pendingBarrierVolumes()).toEqual([]);
+        // The sweep takes a labelled volume only when it also has a barrier's own name.
+        const swept: string[] = [];
+        removeBarrierVolumes((args) => {
+          if (args[1] === "ls") return "pg-backup\nbrainfs-test-pg-barrier-0123456789ab\n";
+          swept.push(args[args.length - 1] as string);
+          return "";
+        }, true);
+        expect(swept).toEqual(["brainfs-test-pg-barrier-0123456789ab"]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
