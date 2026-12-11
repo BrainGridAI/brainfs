@@ -22,6 +22,9 @@ export default defineConfig({
           include: ["tests/integration/**/*.test.ts"],
           exclude: ["**/node_modules/**", "**/target/**"],
           environment: "node",
+          // One shared Postgres server for the run; each file gets its own database from it.
+          globalSetup: ["tests/integration/helpers/global-setup-postgres.ts"],
+          // One file at a time, so perf-and-battle never shares the server with another file.
           fileParallelism: false,
           testTimeout: 180_000,
           hookTimeout: 180_000,

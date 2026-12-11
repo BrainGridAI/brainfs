@@ -11,11 +11,13 @@ import { BrainFs, type BrainFsObjectStore, type BrainFsSdkError } from "@braingr
 import { createBrainFsTools } from "@braingrid/brainfs/ai";
 import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
+import {
+  DOCKER_ENV,
+  dropTestDatabase,
+  runTestPsql,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
 
 function sha256Hex(buf: Buffer | string): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -38,76 +40,12 @@ class InMemoryTestObjectStore implements BrainFsObjectStore {
 }
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const name = `brainfs-it-${randomUUID().slice(0, 8)}`;
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      name,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      "-c",
-      "max_connections=500",
-      "-c",
-      "track_activity_query_size=8192",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-
-  const deadline = Date.now() + 25_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync("docker", ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_test"], {
-        stdio: "ignore",
-        env: DOCKER_ENV,
-      });
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_test", "-tAc", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_test`,
-      };
-    } catch {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-  throw new Error(`Postgres test container ${cid} did not become ready within 25s`);
-}
+let testDb: TestDatabase | null = null;
 
 describe("BrainFS Postgres VFS integration scenarios", () => {
   beforeAll(async () => {
-    if (process.env.TEST_DATABASE_URL) {
-      databaseUrl = process.env.TEST_DATABASE_URL;
-    } else {
-      const started = startTestPostgresContainer();
-      managedContainerId = started.containerId;
-      databaseUrl = started.url;
-    }
+    testDb = await startTestPostgresContainer();
+    databaseUrl = testDb.url;
 
     // Apply core + search migrations once before scenarios run.
     await BrainFs.open({
@@ -118,17 +56,8 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
     });
   });
 
-  afterAll(() => {
-    if (managedContainerId) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        });
-      } catch {
-        // container already removed
-      }
-    }
+  afterAll(async () => {
+    await dropTestDatabase(testDb);
   });
 
   describe("R1: Blob tiering, modes, symlinks, max_bytes quota, and GC", () => {
@@ -1657,15 +1586,9 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
 
         // 2. dbAdapter: { query } without connectionString executes real SQL against Postgres!
         const wsAdapter = `adv-dbadapter-${randomUUID().slice(0, 6)}`;
-        const cid =
-          managedContainerId ??
-          execFileSync("docker", ["ps", "-q", "--filter", "ancestor=pgvector/pgvector:pg17"], {
-            encoding: "utf8",
-            env: DOCKER_ENV,
-          })
-            .trim()
-            .split("\n")[0];
-        if (cid) {
+        // The file's own database, on the shared container or on a server BRAINFS_TEST_PG_URL names.
+        const db = testDb;
+        if (db) {
           const psqlQuery = async (
             sql: string,
             params?: unknown[],
@@ -1693,52 +1616,11 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
             const trimmed = boundSql.trim().replace(/;$/, "");
             const hasResultRows = /^\s*SELECT\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
             if (!hasResultRows) {
-              execFileSync(
-                "docker",
-                [
-                  "exec",
-                  "-i",
-                  cid,
-                  "psql",
-                  "-v",
-                  "ON_ERROR_STOP=1",
-                  "-U",
-                  "postgres",
-                  "-d",
-                  "brainfs_test",
-                ],
-                {
-                  input: boundSql,
-                  encoding: "utf8",
-                  env: DOCKER_ENV,
-                  stdio: ["pipe", "pipe", "pipe"],
-                },
-              );
+              runTestPsql(db, boundSql);
               return { rows: [] };
             }
             const wrapped = `WITH _q AS (${trimmed}) SELECT COALESCE(json_agg(row_to_json(_q)), '[]'::json)::text FROM _q;`;
-            const out = execFileSync(
-              "docker",
-              [
-                "exec",
-                "-i",
-                cid,
-                "psql",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "postgres",
-                "-d",
-                "brainfs_test",
-                "-tAq",
-              ],
-              {
-                input: wrapped,
-                encoding: "utf8",
-                env: DOCKER_ENV,
-                stdio: ["pipe", "pipe", "pipe"],
-              },
-            ).trim();
+            const out = runTestPsql(db, wrapped, ["-tAq"]).trim();
             const parsed = out
               ? (JSON.parse(out.split("\n").pop() ?? "[]") as Record<string, unknown>[])
               : [];
@@ -2621,39 +2503,10 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
       ];
 
       function runPsql(sqlInput: string, extraArgs: string[] = []): string {
-        if (managedContainerId) {
-          return execFileSync(
-            "docker",
-            [
-              "exec",
-              "-i",
-              managedContainerId,
-              "psql",
-              "-v",
-              "ON_ERROR_STOP=1",
-              "-U",
-              "postgres",
-              "-d",
-              "brainfs_test",
-              ...extraArgs,
-            ],
-            {
-              input: sqlInput,
-              encoding: "utf8",
-              env: DOCKER_ENV,
-              stdio: ["pipe", "pipe", "pipe"],
-            },
-          );
+        if (!testDb) {
+          throw new Error("psql helper runs only after the file database exists");
         }
-        if (!databaseUrl) {
-          throw new Error("psql helper requires managedContainerId or TEST_DATABASE_URL");
-        }
-        return execFileSync("psql", [databaseUrl, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
-          input: sqlInput,
-          encoding: "utf8",
-          env: DOCKER_ENV,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
+        return runTestPsql(testDb, sqlInput, extraArgs);
       }
 
       function formatSqlLiteral(p: unknown): string {

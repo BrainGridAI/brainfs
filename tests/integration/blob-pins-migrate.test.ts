@@ -1,11 +1,16 @@
-import { execFileSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BrainFs, type BrainFsDbAdapter } from "@braingrid/brainfs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { newTestDatabaseName } from "./helpers/global-setup-postgres.js";
+import {
+  dropTestDatabase,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
 
 // BFS-15 R11: the blob pins migration applies once on every migrate path. Each row builds a
 // 0.1.0 database in its own Postgres database and migrates it. Kept apart from
@@ -13,10 +18,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 const MIGRATIONS = resolve(REPO_ROOT, "migrations");
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
 
 type StoreKind = "databaseUrl" | "dbAdapter";
 
@@ -24,63 +25,9 @@ function sha256Hex(buf: Buffer | string): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function uid(): string {
-  return randomUUID().slice(0, 8);
-}
-
 let databaseUrl = "";
-let managedContainerId: string | null = null;
+let testDb: TestDatabase | null = null;
 let pool: pg.Pool;
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      `brainfs-pins-${uid()}`,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_test",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      "-c",
-      "max_connections=300",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_test", "-tAc", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_test`,
-      };
-    } catch {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-  throw new Error(`Postgres test container ${cid} did not become ready within 30s`);
-}
 
 /** The async test adapter: one pool query per call, concurrent, DDL passed through. */
 function poolAdapter(p: pg.Pool, onSql?: (sql: string) => void): BrainFsDbAdapter {
@@ -101,28 +48,14 @@ async function q<T = Record<string, unknown>>(sql: string, params: unknown[] = [
 
 describe("BFS-15 blob pins migration on the Postgres stores", () => {
   beforeAll(async () => {
-    if (process.env.TEST_DATABASE_URL) {
-      databaseUrl = process.env.TEST_DATABASE_URL;
-    } else {
-      const started = startTestPostgresContainer();
-      managedContainerId = started.containerId;
-      databaseUrl = started.url;
-    }
+    testDb = await startTestPostgresContainer({ empty: true });
+    databaseUrl = testDb.url;
     pool = new pg.Pool({ connectionString: databaseUrl, max: 8 });
   });
 
   afterAll(async () => {
     await pool?.end();
-    if (managedContainerId) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        });
-      } catch {
-        // container already removed
-      }
-    }
+    await dropTestDatabase(testDb);
   });
 
   describe("R11 The schema change applies once on every migrate path", () => {
@@ -139,8 +72,9 @@ describe("BFS-15 blob pins migration on the Postgres stores", () => {
     ];
     for (const [row, kind, times] of ac16) {
       it(`BFS-15 AC16.${row}: ${kind} migrate ${times} time(s) upgrades a 0.1.0 database once`, async () => {
-        const dbName = `bfs15_ac16_${row}_${uid()}`;
-        await q(`CREATE DATABASE ${dbName}`);
+        // The sweep of the shared server finds a row database that a crashed run leaves.
+        const dbName = newTestDatabaseName();
+        await q(`CREATE DATABASE ${dbName} TEMPLATE template0`);
         const url = databaseUrl.replace(/\/[^/?]+(\?|$)/, `/${dbName}$1`);
         const db = new pg.Pool({ connectionString: url, max: 8 });
         // db.end() resolves before each idle socket closes, so the DROP ... WITH (FORCE) below

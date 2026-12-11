@@ -9,8 +9,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
 import {
   DOCKER_ENV,
+  dropTestDatabase,
   removeContainer,
   startTestPostgresContainer,
+  type TestDatabase,
 } from "./helpers/postgres-container.js";
 
 // BFS-17: kernel mounts (Linux FUSE3 and macOS NFSv3) save closed changed files in the
@@ -274,12 +276,11 @@ class MacNfsHarness implements Harness {
 }
 
 let databaseUrl = "";
-let pgContainerId: string | null = null;
+let testDb: TestDatabase | null = null;
 
-beforeAll(() => {
-  const pg = startTestPostgresContainer("brainfs-bfs17");
-  pgContainerId = pg.containerId;
-  databaseUrl = pg.url;
+beforeAll(async () => {
+  testDb = await startTestPostgresContainer();
+  databaseUrl = testDb.url;
   return new Promise<void>((resolveMigrate, rejectMigrate) => {
     execFile(
       LOCAL_BRAINFS_BIN,
@@ -290,10 +291,8 @@ beforeAll(() => {
   });
 });
 
-afterAll(() => {
-  if (pgContainerId) {
-    removeContainer(pgContainerId);
-  }
+afterAll(async () => {
+  await dropTestDatabase(testDb);
 });
 
 /** One mounted workspace with its gateway, proxy and host handle. */
