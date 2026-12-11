@@ -12,9 +12,10 @@
 // (`brainfs migrate --with-search`), and each test file clones it into its own database through
 // startTestPostgresContainer (helpers/postgres-container.ts).
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import pg from "pg";
@@ -53,8 +54,10 @@ export interface SharedTestPostgres {
   containerId: string | null;
   /** Whether that container already ran when the setup began; null for a named server. */
   containerWasRunning: boolean | null;
-  /** When the setup began, in epoch seconds: the start of the run's `docker events` window. */
+  /** When the setup began, in epoch seconds with a fraction: where the start log begins. */
   startedAt: number;
+  /** The file that records the run's container starts (R1), or null for a named server. */
+  startLog: string | null;
   /** The template database of the current migration files. */
   template: string;
 }
@@ -286,30 +289,49 @@ export function ensureContainer(docker: DockerRunner = realDocker): {
 }
 
 /**
- * The names of the `brainfs-` containers of the Postgres image that started since `since` (epoch
- * seconds), from `docker events`. The cloud benchmark keeps its own `brainfs-cloud-bench-`
- * container (D2), which is not counted.
+ * Streams the start events of Postgres image containers into a file from `since` (epoch seconds,
+ * with a fraction) on. The stream is live, so it misses no start that Docker's short event
+ * history would drop, and `--until` ends it even when a crashed run never stops it.
  */
-export function postgresContainerStartsSince(
-  since: number,
-  docker: DockerRunner = realDocker,
-): string[] {
-  const out = docker([
-    "events",
-    "--since",
-    String(since),
-    "--until",
-    String(Math.ceil(Date.now() / 1000)),
-    "--filter",
-    "type=container",
-    "--filter",
-    "event=start",
-    "--filter",
-    `image=${IMAGE}`,
-    "--format",
-    "{{.Actor.Attributes.name}}",
-  ]);
-  return out
+export function recordContainerStarts(since: number): { log: string; stop: () => void } {
+  const log = join(tmpdir(), `brainfs-test-pg-events-${randomBytes(6).toString("hex")}.log`);
+  const fd = openSync(log, "a");
+  const child = spawn(
+    "docker",
+    [
+      "events",
+      "--since",
+      since.toFixed(3),
+      "--until",
+      String(Math.ceil(since + STALE_DB_MS / 1000)),
+      "--filter",
+      "type=container",
+      "--filter",
+      "event=start",
+      "--filter",
+      `image=${IMAGE}`,
+      "--format",
+      "{{.Actor.Attributes.name}}",
+    ],
+    { env: DOCKER_ENV, stdio: ["ignore", fd, "ignore"] },
+  );
+  closeSync(fd);
+  child.unref();
+  return {
+    log,
+    stop: () => {
+      child.kill();
+      rmSync(log, { force: true });
+    },
+  };
+}
+
+/**
+ * The names of the `brainfs-` containers of the Postgres image in a start log. The cloud
+ * benchmark keeps its own `brainfs-cloud-bench-` container (D2), which is not counted.
+ */
+export function recordedContainerStarts(log: string): string[] {
+  return (existsSync(log) ? readFileSync(log, "utf8") : "")
     .split("\n")
     .map((name) => name.trim())
     .filter((name) => name.startsWith("brainfs-") && !name.startsWith("brainfs-cloud-bench-"));
@@ -536,7 +558,7 @@ export async function setupSharedPostgres(
     opts.env ?? process.env,
     opts.envFileText === undefined ? readEnvTestLocal() : opts.envFileText,
   );
-  const startedAt = Math.floor(Date.now() / 1000);
+  const startedAt = Date.now() / 1000;
   let adminUrl: string;
   let containerId: string | null = null;
   let containerWasRunning: boolean | null = null;
@@ -554,21 +576,13 @@ export async function setupSharedPostgres(
   await sweepStaleDatabases(adminUrl);
   const template = opts.template ?? templateNameFor();
   await ensureTemplate(adminUrl, template, opts.migrate ?? cliMigrator, opts.expectedVersions);
-  return { adminUrl, containerId, containerWasRunning, startedAt, template };
+  return { adminUrl, containerId, containerWasRunning, startedAt, startLog: null, template };
 }
 
 export default async function setup(project: TestProject): Promise<() => void> {
   const shared = await setupSharedPostgres();
-  project.provide("brainfsTestPg", shared);
-  // R1 over the whole run: a test file that started its own container shows up here.
-  return () => {
-    if (shared.containerId === null) return;
-    const starts = postgresContainerStartsSince(shared.startedAt);
-    const allowed = shared.containerWasRunning ? 0 : 1;
-    if (starts.length > allowed) {
-      throw new Error(
-        `the integration run started ${starts.length} Postgres containers (${starts.join(", ")}); at most ${allowed} may start`,
-      );
-    }
-  };
+  // The run's container starts, from the moment the setup began, for the AC18 count.
+  const recorder = shared.containerId === null ? null : recordContainerStarts(shared.startedAt);
+  project.provide("brainfsTestPg", { ...shared, startLog: recorder?.log ?? null });
+  return () => recorder?.stop();
 }
