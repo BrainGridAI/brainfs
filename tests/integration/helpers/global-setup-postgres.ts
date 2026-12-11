@@ -14,7 +14,15 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -56,8 +64,11 @@ export interface SharedTestPostgres {
   containerWasRunning: boolean | null;
   /** When the setup began, in epoch seconds with a fraction: where the start log begins. */
   startedAt: number;
-  /** The file that records the run's container starts (R1), or null for a named server. */
+  /** The `State.StartedAt` of the container when the setup had it ready; null for a named server. */
+  containerStartedAt: string | null;
+  /** The files of the run's start recorder (R11), or null for a named server. */
   startLog: string | null;
+  startErrorLog: string | null;
   /** The template database of the current migration files. */
   template: string;
 }
@@ -288,14 +299,29 @@ export function ensureContainer(docker: DockerRunner = realDocker): {
   };
 }
 
+/** A live `docker events` stream of the Postgres image's container starts, for R11 (AC18). */
+export interface StartRecorder {
+  /** The file that receives one container name per start. */
+  log: string;
+  /** The file that receives the stream's own errors; empty while the stream is healthy. */
+  errorLog: string;
+  pid: number | null;
+  stop: () => void;
+}
+
 /**
- * Streams the start events of Postgres image containers into a file from `since` (epoch seconds,
- * with a fraction) on. The stream is live, so it misses no start that Docker's short event
- * history would drop, and `--until` ends it even when a crashed run never stops it.
+ * Streams the start events of Postgres image containers into a file. The caller starts it before
+ * the setup touches Docker, so every start of the run arrives live and none depends on Docker's
+ * short event history; `--since` covers the moment between spawn and subscription, and `--until`
+ * ends a stream that a crashed run never stopped.
  */
-export function recordContainerStarts(since: number): { log: string; stop: () => void } {
-  const log = join(tmpdir(), `brainfs-test-pg-events-${randomBytes(6).toString("hex")}.log`);
-  const fd = openSync(log, "a");
+export function recordContainerStarts(): StartRecorder {
+  const since = Date.now() / 1000;
+  const base = join(tmpdir(), `brainfs-test-pg-events-${randomBytes(6).toString("hex")}`);
+  const log = `${base}.log`;
+  const errorLog = `${base}.err`;
+  const out = openSync(log, "a");
+  const err = openSync(errorLog, "a");
   const child = spawn(
     "docker",
     [
@@ -313,28 +339,67 @@ export function recordContainerStarts(since: number): { log: string; stop: () =>
       "--format",
       "{{.Actor.Attributes.name}}",
     ],
-    { env: DOCKER_ENV, stdio: ["ignore", fd, "ignore"] },
+    { env: DOCKER_ENV, stdio: ["ignore", out, err] },
   );
-  closeSync(fd);
+  closeSync(out);
+  closeSync(err);
+  let stopped = false;
+  // A failed spawn (for example EAGAIN) is a recorded error, never an unhandled crash.
+  child.on("error", (e) => {
+    if (!stopped) appendFileSync(errorLog, `spawn failed: ${e.message}\n`);
+  });
+  child.on("exit", (code, signal) => {
+    if (!stopped) appendFileSync(errorLog, `exited: ${code ?? signal}\n`);
+  });
   child.unref();
   return {
     log,
+    errorLog,
+    pid: child.pid ?? null,
     stop: () => {
-      child.kill();
+      stopped = true;
+      child.kill("SIGTERM");
       rmSync(log, { force: true });
+      rmSync(errorLog, { force: true });
     },
   };
 }
 
 /**
- * The names of the `brainfs-` containers of the Postgres image in a start log. The cloud
- * benchmark keeps its own `brainfs-cloud-bench-` container (D2), which is not counted.
+ * Why the run broke R11 so far, or null. Another `brainfs-` container of the image never may
+ * start (the cloud benchmark's own `brainfs-cloud-bench-` container is out, D2). The shared
+ * container may start once when the setup found it absent or stopped; when the setup found it
+ * running, its start time must not change. The rule compares no event time with the host clock.
  */
-export function recordedContainerStarts(log: string): string[] {
-  return (existsSync(log) ? readFileSync(log, "utf8") : "")
+export function containerStartViolation(
+  shared: SharedTestPostgres,
+  docker: DockerRunner = realDocker,
+): string | null {
+  if (shared.containerId === null || shared.startLog === null || shared.startErrorLog === null) {
+    return null;
+  }
+  const streamError = existsSync(shared.startErrorLog)
+    ? readFileSync(shared.startErrorLog, "utf8").trim()
+    : "the error log is gone";
+  if (streamError) return `the docker events stream failed, so no count holds: ${streamError}`;
+  const starts = (existsSync(shared.startLog) ? readFileSync(shared.startLog, "utf8") : "")
     .split("\n")
     .map((name) => name.trim())
     .filter((name) => name.startsWith("brainfs-") && !name.startsWith("brainfs-cloud-bench-"));
+  const others = starts.filter((name) => name !== CONTAINER_NAME);
+  if (others.length > 0) {
+    return `a test started its own Postgres container (${others.join(", ")}); if another brainfs run on an older branch was active, run again when it ends`;
+  }
+  const own = starts.length;
+  if (shared.containerWasRunning) {
+    const now = docker(["inspect", "-f", "{{.State.StartedAt}}", CONTAINER_NAME]);
+    if (now !== shared.containerStartedAt) {
+      return `${CONTAINER_NAME} started again during the run (${shared.containerStartedAt} became ${now})`;
+    }
+  } else if (own > 1) {
+    return `${CONTAINER_NAME} started ${own} times during the run; at most 1 may start`;
+  }
+  return null;
 }
 
 /** Drops each file database older than `maxAgeMs`; a younger one may belong to a running file. */
@@ -562,6 +627,7 @@ export async function setupSharedPostgres(
   let adminUrl: string;
   let containerId: string | null = null;
   let containerWasRunning: boolean | null = null;
+  let containerStartedAt: string | null = null;
   if (external) {
     adminUrl = external;
     describeServer(adminUrl);
@@ -570,19 +636,51 @@ export async function setupSharedPostgres(
     adminUrl = started.adminUrl;
     containerId = started.containerId;
     containerWasRunning = started.wasRunning;
+    containerStartedAt = (opts.docker ?? realDocker)([
+      "inspect",
+      "-f",
+      "{{.State.StartedAt}}",
+      CONTAINER_NAME,
+    ]);
   }
   await waitForServer(adminUrl, opts.readyTimeoutMs);
   if (containerId) await assertTestSettings(adminUrl);
   await sweepStaleDatabases(adminUrl);
   const template = opts.template ?? templateNameFor();
   await ensureTemplate(adminUrl, template, opts.migrate ?? cliMigrator, opts.expectedVersions);
-  return { adminUrl, containerId, containerWasRunning, startedAt, startLog: null, template };
+  return {
+    adminUrl,
+    containerId,
+    containerStartedAt,
+    containerWasRunning,
+    startedAt,
+    startErrorLog: null,
+    startLog: null,
+    template,
+  };
 }
 
 export default async function setup(project: TestProject): Promise<() => void> {
-  const shared = await setupSharedPostgres();
-  // The run's container starts, from the moment the setup began, for the AC18 count.
-  const recorder = shared.containerId === null ? null : recordContainerStarts(shared.startedAt);
-  project.provide("brainfsTestPg", { ...shared, startLog: recorder?.log ?? null });
-  return () => recorder?.stop();
+  // The recorder runs before the setup touches Docker, so it sees the setup's own start live.
+  const external = externalServerUrl(process.env, readEnvTestLocal());
+  const recorder = external ? null : recordContainerStarts();
+  let shared: SharedTestPostgres;
+  try {
+    shared = await setupSharedPostgres();
+  } catch (err) {
+    recorder?.stop();
+    throw err;
+  }
+  shared = {
+    ...shared,
+    startLog: recorder?.log ?? null,
+    startErrorLog: recorder?.errorLog ?? null,
+  };
+  project.provide("brainfsTestPg", shared);
+  // R11 over the whole run: a file after the AC18 test may still start a container.
+  return () => {
+    const violation = containerStartViolation(shared);
+    recorder?.stop();
+    if (violation) throw new Error(`BFS-36 R11: ${violation}`);
+  };
 }

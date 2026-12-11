@@ -1,5 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BrainFs } from "@braingrid/brainfs";
 import pg from "pg";
 import { afterAll, describe, expect, inject, it } from "vitest";
@@ -7,6 +10,7 @@ import {
   assertTestSettings,
   CONTAINER_NAME,
   cliMigrator,
+  containerStartViolation,
   DOCKER_ENV,
   describeServer,
   ensureContainer,
@@ -14,7 +18,6 @@ import {
   ident,
   migrationVersions,
   newTestDatabaseName,
-  recordedContainerStarts,
   setupSharedPostgres,
   sweepStaleDatabases,
   type TemplateMigrator,
@@ -249,8 +252,10 @@ describe("BFS-36 R6: a server named by the environment", () => {
     expect(result).toEqual({
       adminUrl: shared.adminUrl,
       containerId: null,
+      containerStartedAt: null,
       containerWasRunning: null,
       startedAt: expect.any(Number),
+      startErrorLog: null,
       startLog: null,
       template: name,
     });
@@ -437,19 +442,50 @@ describe("BFS-36 R8: two runs at once", () => {
   });
 });
 
-describe("BFS-36 R1: one container start per run", () => {
+describe("BFS-36 R11: one container start per run", () => {
   it.skipIf(!ownsContainer)(
     "BFS-36 AC18: a run starts at most one Postgres container, none when it already runs",
     async () => {
-      const log = shared.startLog as string;
-      const allowed = shared.containerWasRunning ? 0 : 1;
-      // The stream may write the setup's own start a moment after it happened.
-      if (allowed === 1) {
-        await expect.poll(() => recordedContainerStarts(log).length, { timeout: 5_000 }).toBe(1);
+      // The setup's teardown applies the same rule once every file has run.
+      if (!shared.containerWasRunning) {
+        // The stream may write the setup's own start a moment after it happened.
+        await expect
+          .poll(() => readFileSync(shared.startLog as string, "utf8").includes(CONTAINER_NAME), {
+            timeout: 5_000,
+          })
+          .toBe(true);
       }
-      const starts = recordedContainerStarts(log);
-      expect(starts.length).toBeLessThanOrEqual(allowed);
-      if (starts.length === 1) expect(starts).toEqual([CONTAINER_NAME]);
+      expect(containerStartViolation(shared)).toBeNull();
     },
   );
+
+  it("BFS-36 AC18: a failed event stream fails the count instead of passing it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));
+    try {
+      const startLog = join(dir, "starts.log");
+      const startErrorLog = join(dir, "starts.err");
+      writeFileSync(startLog, "");
+      writeFileSync(startErrorLog, "exited: 1\n");
+      const fake = {
+        ...shared,
+        containerId: "fake",
+        containerWasRunning: true,
+        containerStartedAt: "t0",
+        startLog,
+        startErrorLog,
+      };
+      expect(containerStartViolation(fake, () => "t0")).toMatch(/docker events stream failed/);
+      writeFileSync(startErrorLog, "");
+      expect(containerStartViolation(fake, () => "t0")).toBeNull();
+      expect(containerStartViolation(fake, () => "t1")).toMatch(/started again/);
+      writeFileSync(startLog, `${CONTAINER_NAME}\nbrainfs-cloud-bench-1a2b3c4d\n`);
+      expect(containerStartViolation({ ...fake, containerWasRunning: false })).toBeNull();
+      writeFileSync(startLog, `${CONTAINER_NAME}\nbrainfs-pins-1a2b3c4d\n`);
+      expect(containerStartViolation({ ...fake, containerWasRunning: false })).toMatch(
+        /brainfs-pins-1a2b3c4d/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
