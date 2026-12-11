@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { BrainFs } from "@braingrid/brainfs";
 import pg from "pg";
@@ -8,6 +8,7 @@ import {
   CONTAINER_NAME,
   cliMigrator,
   DOCKER_ENV,
+  describeServer,
   ensureContainer,
   ensureTemplate,
   ident,
@@ -21,6 +22,7 @@ import {
 } from "./helpers/global-setup-postgres.js";
 import {
   dropTestDatabase,
+  runTestPsql,
   startTestPostgresContainer,
   type TestDatabase,
 } from "./helpers/postgres-container.js";
@@ -173,17 +175,26 @@ describe("BFS-36 R4: an empty database where a test needs one", () => {
   for (const [row, empty, present] of cases) {
     it(`BFS-36 AC8.${row}: empty ${empty} gives fs_blobs ${present ? "present" : "absent"}`, async () => {
       const template1 = withDatabase(shared.adminUrl, "template1");
-      // Only a table this test creates is removed again: a server may hold its own.
-      const [had] = await query<{ t: string | null }>(
-        template1,
-        "SELECT to_regclass('public.fs_blobs')::text AS t",
-      );
-      if (!had?.t) await query(template1, "CREATE TABLE fs_blobs (probe int)");
+      // Runs that share the server take turns on template1: one session holds the lock in the
+      // postgres database while it probes, creates the database and removes its probe table.
+      const lock = new pg.Client({ connectionString: withDatabase(shared.adminUrl, "postgres") });
+      await lock.connect();
       let db: TestDatabase;
       try {
-        db = await fileDatabase({ empty });
+        await lock.query("SELECT pg_advisory_lock(hashtext('brainfs-test-ac8-template1'))");
+        // Only a table this test creates is removed again: a server may hold its own.
+        const [had] = await query<{ t: string | null }>(
+          template1,
+          "SELECT to_regclass('public.fs_blobs')::text AS t",
+        );
+        if (!had?.t) await query(template1, "CREATE TABLE fs_blobs (probe int)");
+        try {
+          db = await fileDatabase({ empty });
+        } finally {
+          if (!had?.t) await query(template1, "DROP TABLE IF EXISTS fs_blobs");
+        }
       } finally {
-        if (!had?.t) await query(template1, "DROP TABLE IF EXISTS fs_blobs");
+        await lock.end();
       }
       const tables = (
         await query<{ table_name: string }>(
@@ -261,17 +272,46 @@ describe("BFS-36 R6: a server named by the environment", () => {
   }
 });
 
+describe("BFS-36 R6: a failed psql on an external server", () => {
+  const hasPsql = spawnSync("psql", ["--version"], { env: DOCKER_ENV }).status === 0;
+  it.skipIf(!hasPsql)("BFS-36 AC11: a failed host psql holds no password", async () => {
+    const db = await fileDatabase();
+    const url = new URL(db.url);
+    url.password = "s3cret-psql";
+    const err = (() => {
+      try {
+        runTestPsql(
+          { ...db, containerId: null, url: url.toString() },
+          "SELECT * FROM no_such_table",
+        );
+        return null;
+      } catch (e) {
+        return e as Error & { stderr?: string };
+      }
+    })();
+    expect(err).toBeInstanceOf(Error);
+    expect(err?.message).not.toContain("s3cret-psql");
+    expect(String(err?.stderr ?? "")).not.toContain("s3cret-psql");
+  });
+});
+
 describe("BFS-36 R6: a failed template migrate", () => {
   it("BFS-36 AC11: a failed template migrate names the server and holds no password", async () => {
+    // A database name no run creates, so the migrate fails on connect and writes nothing.
+    const absent = `brainfs_absent_${randomBytes(6).toString("hex")}`;
     const url = new URL(shared.adminUrl);
     url.username = "postgres";
     url.password = "s3cret-migrate";
-    url.pathname = "/brainfs_no_such_database";
+    url.pathname = `/${absent}`;
     const err = await cliMigrator(url.toString()).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("brainfs migrate of the test template failed on");
-    expect((err as Error).message).toContain(`${url.hostname}:${url.port}`);
+    expect((err as Error).message).toContain(describeServer(url.toString()).hostPort);
     expect((err as Error).message).not.toContain("s3cret-migrate");
+    const left = await query(shared.adminUrl, "SELECT 1 FROM pg_database WHERE datname = $1", [
+      absent,
+    ]);
+    expect(left).toEqual([]);
   });
 });
 

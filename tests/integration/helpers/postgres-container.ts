@@ -3,6 +3,7 @@ import pg from "pg";
 import { inject } from "vitest";
 import {
   DOCKER_ENV,
+  describeServer,
   ident,
   newTestDatabaseName,
   type SharedTestPostgres,
@@ -91,12 +92,28 @@ export function runTestPsql(db: TestDatabase, sqlInput: string, extraArgs: strin
       { input: sqlInput, encoding: "utf8", env: DOCKER_ENV, stdio: ["pipe", "pipe", "pipe"] },
     );
   }
-  return execFileSync("psql", [db.url, "-v", "ON_ERROR_STOP=1", ...extraArgs], {
-    input: sqlInput,
-    encoding: "utf8",
-    env: DOCKER_ENV,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  // The password goes through the environment, never argv, and an error is scrubbed of it.
+  const target = new URL(db.url);
+  const password = target.password
+    ? decodeURIComponent(target.password)
+    : (target.searchParams.get("password") ?? "");
+  target.password = "";
+  target.searchParams.delete("password");
+  try {
+    return execFileSync("psql", [target.toString(), "-v", "ON_ERROR_STOP=1", ...extraArgs], {
+      input: sqlInput,
+      encoding: "utf8",
+      env: password ? { ...DOCKER_ENV, PGPASSWORD: password } : DOCKER_ENV,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (err) {
+    const { scrub } = describeServer(db.url);
+    const e = err as Error & { stderr?: unknown; stdout?: unknown };
+    e.message = scrub(e.message);
+    if (typeof e.stderr === "string") e.stderr = scrub(e.stderr);
+    if (typeof e.stdout === "string") e.stdout = scrub(e.stdout);
+    throw e;
+  }
 }
 
 /** Remove a container and ignore errors (it may already be gone). */

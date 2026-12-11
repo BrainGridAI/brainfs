@@ -436,7 +436,7 @@ export async function ensureTemplate(
 /** Reads `KEY=value` lines; an empty value counts as unset. */
 export function parseEnvFile(text: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
     const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
     if (!m?.[1]) continue;
     out[m[1]] = (m[2] ?? "").replace(/^(['"])(.*)\1$/, "$2");

@@ -35,8 +35,11 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
   return out;
 }
 
-/** A docker argument list that starts a container of the Postgres image (the literal form). */
-const RUNS_PG_CONTAINER = /\[\s*(?:"container",\s*)?"run"[^\]]*pgvector\/pgvector/s;
+/**
+ * A docker argument list that starts a container of the Postgres image (the literal form): "run"
+ * anywhere in the list, so global options such as "--debug" or "container" before it still count.
+ */
+const RUNS_PG_CONTAINER = /\[[^\]]*"run"[^\]]*pgvector\/pgvector/s;
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
   it("BFS-36 AC1: no test file starts its own Postgres container", () => {
@@ -58,6 +61,12 @@ describe("BFS-36 R1: no test file starts its own Postgres container", () => {
     expect(RUNS_PG_CONTAINER.test(`["container", "run", "-d", "pgvector/pgvector:pg17"]`)).toBe(
       true,
     );
+    expect(
+      RUNS_PG_CONTAINER.test(`["--debug", "container", "run", "-d", "pgvector/pgvector:pg17"]`),
+    ).toBe(true);
+    expect(
+      RUNS_PG_CONTAINER.test(`["--context", "colima", "run", "-d", "pgvector/pgvector:pg17"]`),
+    ).toBe(true);
     expect(RUNS_PG_CONTAINER.test(`["ps", "--filter", "ancestor=pgvector/pgvector:pg16"]`)).toBe(
       false,
     );
@@ -129,6 +138,21 @@ describe("BFS-36 R6: release preflight and a stalled server", () => {
       });
       expect(run.status).toBe(1);
       expect(run.stderr).toContain("no BRAINFS_TEST_PG_URL set");
+      // A file saved with a byte order mark still names the server, in preflight and the setup.
+      writeFileSync(join(dir, ".env.test.local"), "\uFEFFBRAINFS_TEST_PG_URL=postgres://h/x\n");
+      const bom = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/release-preflight.mjs")], {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: process.env.HOME ?? "",
+          DOCKER_HOST: "unix:///nonexistent/brainfs-preflight.sock",
+        },
+      });
+      expect(bom.stderr).not.toContain("no BRAINFS_TEST_PG_URL set");
+      expect(externalServerUrl({}, "\uFEFFBRAINFS_TEST_PG_URL=postgres://h/x\n")).toBe(
+        "postgres://h/x",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
