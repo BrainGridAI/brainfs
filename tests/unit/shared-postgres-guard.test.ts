@@ -237,32 +237,32 @@ describe("BFS-36 R9: the integration project runs files one at a time", () => {
 });
 
 describe("BFS-36 R6: CI runs the shared Postgres file on a service", () => {
-  it("BFS-36 AC17: the verify job runs shared-postgres.test.ts with BRAINFS_TEST_PG_URL on its service", () => {
+  it("BFS-36 AC17: the verify job runs shared-postgres.test.ts with BRAINFS_TEST_PG_URL on its service", async () => {
+    const { verifyJobStep } = await import("./helpers/ci-workflow.js");
+    const STEP = "integration (shared Postgres)";
     const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/checks.yml"), "utf8");
-    const lines = workflow.split("\n");
-    // The block of the job or step that starts at `start`: every deeper-indented line after it.
-    const block = (start: number): string[] => {
-      const indent = (lines[start] as string).search(/\S/);
-      const out = [lines[start] as string];
-      for (const line of lines.slice(start + 1)) {
-        if (line.trim() && line.search(/\S/) <= indent) break;
-        out.push(line);
-      }
-      return out;
-    };
-    const verifyAt = lines.findIndex((l) => /^ {2}verify:\s*$/.test(l));
-    expect(verifyAt).toBeGreaterThanOrEqual(0);
-    const verify = block(verifyAt).join("\n");
-    expect(verify).toMatch(/services:\s*\n\s+postgres:\s*\n\s+image: pgvector\/pgvector:pg17/);
-    expect(verify).toMatch(/- 5432:5432/);
-    const stepAt = lines.findIndex((l) => /- name: integration \(shared Postgres\)\s*$/.test(l));
-    expect(stepAt).toBeGreaterThan(verifyAt);
-    const step = block(stepAt).join("\n");
+    const { job, step } = verifyJobStep(workflow, STEP);
+    expect(job).toMatch(/services:\s*\n\s+postgres:\s*\n\s+image: pgvector\/pgvector:pg17/);
+    expect(job).toMatch(/- 5432:5432/);
     expect(step).toMatch(
       /BRAINFS_TEST_PG_URL: postgres:\/\/postgres:postgres@localhost:5432\/postgres/,
     );
     expect(step).toMatch(
       /run: pnpm exec vitest run --project integration tests\/integration\/shared-postgres\.test\.ts/,
     );
+
+    // The same step moved to another job does not count for the verify job.
+    const lines = workflow.split("\n");
+    const stepAt = lines.findIndex((l) => l.trim() === `- name: ${STEP}`);
+    const stepEnd = lines.findIndex((l, i) => i > stepAt && l.trim() !== "" && l.search(/\S/) <= 6);
+    const moved = lines.slice(stepAt, stepEnd);
+    const without = [...lines.slice(0, stepAt), ...lines.slice(stepEnd)];
+    const other = ["  elsewhere:", "    runs-on: ubuntu-latest", "    steps:", ...moved];
+    expect(verifyJobStep([...without, ...other].join("\n"), STEP).step).toBeNull();
+    // A workflow with no verify job gives neither.
+    expect(verifyJobStep("jobs:\n  native:\n    steps:\n", STEP)).toEqual({
+      job: null,
+      step: null,
+    });
   });
 });

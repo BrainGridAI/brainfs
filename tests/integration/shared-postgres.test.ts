@@ -365,27 +365,50 @@ describe("BFS-36 R7: leftovers of a crashed run", () => {
       ["4", `brainfs_t_1700000000_${randomBytes(4).toString("hex")}_extra`, true],
       ["5", newTestDatabaseName(now - 7 * 3600_000), true],
     ];
+    let dropOtherRole: (() => Promise<void>) | null = null;
+    const createdDatabases: string[] = [];
     beforeAll(async () => {
-      await admin(`CREATE ROLE ${ident(otherRole)}`);
+      const { createOwnRole } = await import("./helpers/postgres-container.js");
+      dropOtherRole = await createOwnRole(otherRole);
       for (const [row, name] of cases) {
         // Entry 5 is old, but another role owns it.
         const owner = row === "5" ? ` OWNER ${ident(otherRole)}` : "";
         await admin(`CREATE DATABASE ${ident(name)}${owner} TEMPLATE template0`);
+        createdDatabases.push(name);
       }
       // Another run's setup may sweep the old database first: what counts is that it is gone.
       await sweepStaleDatabases(shared.adminUrl, now);
     });
     afterAll(async () => {
-      for (const [, name] of cases) {
+      // Only what this suite created: never a role or database of another run.
+      for (const name of createdDatabases) {
         await admin(`DROP DATABASE IF EXISTS ${ident(name)} WITH (FORCE)`);
       }
-      await admin(`DROP ROLE IF EXISTS ${ident(otherRole)}`);
+      await dropOtherRole?.();
     });
     for (const [row, name, kept] of cases) {
       it(`BFS-36 AC13.${row}: ${name} is ${kept ? "kept" : "dropped"}`, async () => {
         expect(await databaseExists(name)).toBe(kept);
       });
     }
+
+    it("BFS-36 AC13.5: a role another run holds is never dropped by this suite", async () => {
+      const { createOwnRole } = await import("./helpers/postgres-container.js");
+      const held = `brainfs_probe_${randomBytes(3).toString("hex")}`;
+      const dropHeld = await createOwnRole(held);
+      try {
+        // A second create of the same name fails and gives no drop function.
+        await expect(createOwnRole(held)).rejects.toThrow(/already exists/);
+        const [row] = await query<{ n: number }>(
+          shared.adminUrl,
+          "SELECT count(*)::int AS n FROM pg_roles WHERE rolname = $1",
+          [held],
+        );
+        expect(row?.n).toBe(1);
+      } finally {
+        await dropHeld();
+      }
+    });
   });
 
   const states: Array<[string, string, (name: string) => Promise<void>]> = [

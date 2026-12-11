@@ -59,6 +59,19 @@ export async function startTestPostgresContainer(
   };
 }
 
+/**
+ * Creates a role for a test and returns the function that drops it. A role this call did not
+ * create (its CREATE ROLE failed, for example because another run holds the name) is never
+ * dropped: the error goes to the caller and there is no drop function.
+ */
+export async function createOwnRole(
+  name: string,
+  shared: SharedTestPostgres = inject("brainfsTestPg"),
+): Promise<() => Promise<void>> {
+  await adminQuery(shared, `CREATE ROLE ${ident(name)}`);
+  return () => adminQuery(shared, `DROP ROLE IF EXISTS ${ident(name)}`);
+}
+
 /** Drops a test file's database, ending any connection that a handle still holds. */
 export async function dropTestDatabase(
   db: TestDatabase | null | undefined,
