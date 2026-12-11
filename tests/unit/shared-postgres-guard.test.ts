@@ -19,6 +19,7 @@ import {
   templateNameFor,
   waitForServer,
 } from "../integration/helpers/global-setup-postgres.js";
+import { RUNS_PG_CONTAINER } from "./helpers/pg-container-guard.js";
 
 // BFS-36: the integration suite shares one Postgres server. These checks need no server.
 
@@ -34,19 +35,6 @@ function walk(dir: string, keep: (path: string) => boolean): string[] {
   }
   return out;
 }
-
-/**
- * A docker argument list that starts a container of the Postgres image (the literal form). Before
- * "run" come only global options, each with an optional value, and "container"; a command such as
- * `image inspect run` does not count. The elements are read as strings, so a value that holds a
- * bracket (an IPv6 host) does not end the list.
- */
-const ELEMENT = String.raw`(?:"[^"]*"|'[^']*'|\x60[^\x60]*\x60|[^,"'\x60\[\]]+)`;
-const GLOBAL_OPTION = String.raw`"-[^"]*"(?:\s*,\s*"[^"-][^"]*")?`;
-const RUNS_PG_CONTAINER = new RegExp(
-  String.raw`\[\s*(?:${GLOBAL_OPTION}\s*,\s*)*(?:"container"\s*,\s*)?"run"(?:\s*,\s*${ELEMENT})*?\s*,\s*"[^"]*pgvector\/pgvector[^"]*"`,
-  "s",
-);
 
 describe("BFS-36 R1: no test file starts its own Postgres container", () => {
   it("BFS-36 AC1: no test file starts its own Postgres container", () => {
