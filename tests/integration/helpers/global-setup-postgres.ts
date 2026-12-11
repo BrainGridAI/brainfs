@@ -85,6 +85,18 @@ export type DockerRunner = (args: string[]) => string;
 export const realDocker: DockerRunner = (args) =>
   execFileSync("docker", args, { encoding: "utf8", env: DOCKER_ENV, stdio: "pipe" }).trim();
 
+/** A Docker runner whose each command fails after `timeoutMs`, for calls that must never hang. */
+export function boundedDocker(timeoutMs: number): DockerRunner {
+  return (args) =>
+    execFileSync("docker", args, {
+      encoding: "utf8",
+      env: DOCKER_ENV,
+      stdio: "pipe",
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+    }).trim();
+}
+
 /** The URL with its password removed, also a `password` query parameter, for messages. */
 export function redactUrl(url: string): string {
   try {
@@ -376,7 +388,8 @@ export function recordContainerStarts(): StartRecorder {
 export async function syncStartRecorder(
   recorder: Pick<StartRecorder, "log" | "errorLog">,
   timeoutMs = 15_000,
-  docker: DockerRunner = realDocker,
+  // Each Docker call is bounded too, so a daemon that stops answering cannot hang the run.
+  docker: DockerRunner = boundedDocker(10_000),
 ): Promise<boolean> {
   const barrier = `brainfs-test-pg-barrier-${randomBytes(6).toString("hex")}`;
   try {

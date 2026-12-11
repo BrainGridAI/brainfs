@@ -8,6 +8,7 @@ import pg from "pg";
 import { afterAll, describe, expect, inject, it } from "vitest";
 import {
   assertTestSettings,
+  boundedDocker,
   CONTAINER_NAME,
   cliMigrator,
   containerStartViolation,
@@ -20,6 +21,7 @@ import {
   newTestDatabaseName,
   setupSharedPostgres,
   sweepStaleDatabases,
+  syncStartRecorder,
   type TemplateMigrator,
   templateComment,
   withDatabase,
@@ -458,6 +460,26 @@ describe("BFS-36 R11: one container start per run", () => {
       expect(containerStartViolation(shared)).toBeNull();
     },
   );
+
+  it("BFS-36 AC18: the barrier's Docker calls are bounded and a failed call fails the count", async () => {
+    // `docker events` with no --until never ends: the bounded runner must stop it.
+    const started = Date.now();
+    expect(() => boundedDocker(500)(["events"])).toThrow();
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));
+    try {
+      const recorder = { log: join(dir, "starts.log"), errorLog: join(dir, "starts.err") };
+      writeFileSync(recorder.log, "");
+      writeFileSync(recorder.errorLog, "");
+      const stuck = () => {
+        throw new Error("spawnSync docker ETIMEDOUT");
+      };
+      expect(await syncStartRecorder(recorder, 1_000, stuck)).toBe(false);
+      expect(readFileSync(recorder.errorLog, "utf8")).toMatch(/ETIMEDOUT/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("BFS-36 AC18: a failed event stream fails the count instead of passing it", () => {
     const dir = mkdtempSync(join(tmpdir(), "brainfs-ac18-"));
