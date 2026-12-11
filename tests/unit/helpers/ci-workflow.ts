@@ -35,3 +35,18 @@ export function verifyJobStep(workflow: string, stepName: string): VerifyJob {
   // Two steps of one name are no single answer.
   return { job, step: named.length === 1 ? (named[0] as WorkflowStep) : null };
 }
+
+/**
+ * A fixture for the reader: `workflow` with a comment at column 0 right after `jobs:`, in the
+ * file's own line ending (LF or CRLF). Throws when the workflow has no `jobs:` line.
+ */
+export function withCommentAfterJobs(
+  workflow: string,
+  comment = "# a comment at column 0",
+): string {
+  const match = /^jobs:(\r?\n)/m.exec(workflow);
+  if (!match) throw new Error("the workflow has no jobs: line");
+  const eol = match[1] as string;
+  const at = match.index + match[0].length;
+  return `${workflow.slice(0, at)}${comment}${eol}${workflow.slice(at)}`;
+}

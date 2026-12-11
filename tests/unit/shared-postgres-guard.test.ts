@@ -269,10 +269,15 @@ describe("BFS-36 R6: CI runs the shared Postgres file on a service", () => {
     });
     expect(verifyJobStep(stringify(printed), STEP).step).toBeNull();
 
-    // A comment at column 0 inside the jobs map changes nothing.
-    const commented = workflow.replace(/^jobs:\n/m, "jobs:\n# a comment at column 0\n");
-    expect(commented).not.toBe(workflow);
-    expect(verifyJobStep(commented, STEP).step?.env?.BRAINFS_TEST_PG_URL).toBe(URL);
+    // A comment at column 0 inside the jobs map changes nothing, with LF or CRLF line endings.
+    const { withCommentAfterJobs } = await import("./helpers/ci-workflow.js");
+    const lf = workflow.replace(/\r\n/g, "\n");
+    for (const text of [lf, lf.replace(/\n/g, "\r\n")]) {
+      const commented = withCommentAfterJobs(text);
+      expect(commented).not.toBe(text);
+      expect(commented).toContain("# a comment at column 0");
+      expect(verifyJobStep(commented, STEP).step?.env?.BRAINFS_TEST_PG_URL).toBe(URL);
+    }
 
     // A workflow with no verify job gives neither.
     expect(verifyJobStep("jobs:\n  native:\n    steps: []\n", STEP)).toEqual({
