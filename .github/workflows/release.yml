@@ -11,7 +11,8 @@
 # npm accepts the OIDC token only from this file in the `npm` environment. The packages go live
 # when the publish job ends; there is no approval step.
 #
-# Order: the tag check (the tag is v<version> of every manifest, on main), then checks.yml (lint,
+# Order: the tag check (the tag is v<version> of every manifest, the changelog lists the release,
+# on main), then checks.yml (lint,
 # type-check, Rust check, unit tests, the shared test Postgres check, and native.yml: the addon
 # and CLI of every target, built from the tag's commit and install-tested), then the platform
 # packages, then @braingrid/brainfs.
@@ -44,6 +45,12 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: node scripts/npm-release.mjs check-tag "$TAG"
+      # The changelog files are rendered from changelog/entries/ and list released versions only:
+      # the version pull request runs `pnpm changelog release <version>` first. No install needed.
+      - name: Check the changelog lists this release and is current
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/changelog.mjs check-release "$TAG"
       - name: Check the tagged commit is on main
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then

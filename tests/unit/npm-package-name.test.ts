@@ -1,5 +1,15 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -38,20 +48,77 @@ const DOC_FILES = [
 ]
   .map((rel) => resolve(REPO_ROOT, rel))
   .filter((file) => existsSync(file))
-  .concat(filesUnder("docs", /\.md$/));
+  .concat(filesUnder("docs", /\.md$/))
+  // Changelog entries hold customer text before a release renders it into docs/changelog.md.
+  .concat(
+    filesUnder("changelog", /./).filter((f) => !/[/\\]index\.generated\.ts(\..*\.tmp)?$/.test(f)),
+  );
 
 const CODE_FILES = [...filesUnder("tests", /\.ts$/), ...filesUnder("scripts", /\.m?[jt]s$/)].filter(
   (file) => file !== SELF,
 );
 
+function textOffenders(label: string, text: string, patterns: RegExp[]): string[] {
+  return text
+    .split("\n")
+    .map((line, i) => ({ line, at: `${label}:${i + 1}` }))
+    .filter(({ line }) => patterns.some((p) => p.test(line)))
+    .map(({ at, line }) => `${at}: ${line.trim()}`);
+}
+
 function offenders(files: string[], patterns: RegExp[]): string[] {
   return files.flatMap((file) =>
-    readFileSync(file, "utf8")
-      .split("\n")
-      .map((line, i) => ({ line, at: `${file.slice(REPO_ROOT.length + 1)}:${i + 1}` }))
-      .filter(({ line }) => patterns.some((p) => p.test(line)))
-      .map(({ at, line }) => `${at}: ${line.trim()}`),
+    textOffenders(file.slice(REPO_ROOT.length + 1), readFileSync(file, "utf8"), patterns),
   );
+}
+
+const DOC_PATTERNS = [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL, UNSCOPED_ENTRYPOINT];
+
+/**
+ * The changelog as `pnpm changelog preview` renders it, unreleased entries included: an entry may
+ * compute its text, so its source alone does not show what a reader gets.
+ */
+function preview(root: string): string {
+  const r = spawnSync(process.execPath, ["scripts/changelog.mjs", "preview"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  expect(r.stderr).toBe("");
+  return r.stdout;
+}
+
+/** A copy of the changelog with one more entry whose body is the given source line. */
+function changelogWithEntry(bodyLine: string): string {
+  const root = mkdtempSync(join(tmpdir(), "brainfs-changelog-scan-"));
+  for (const rel of [
+    "scripts/changelog.mjs",
+    "scripts/gen-changelog-index.mjs",
+    "changelog/changelog-data.ts",
+    "changelog/releases.json",
+    "changelog/entries",
+    "CHANGELOG.md",
+    "docs/changelog.md",
+  ]) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    cpSync(join(REPO_ROOT, rel), join(root, rel), { recursive: true });
+  }
+  writeFileSync(join(root, "package.json"), '{ "type": "module" }\n');
+  writeFileSync(
+    join(root, "changelog/entries/2026-12-11-01-faster-mounts.ts"),
+    [
+      'import type { ChangelogEntry } from "../changelog-data.ts";',
+      "",
+      "export default {",
+      '  slug: "faster-mounts",',
+      '  kind: "improvement",',
+      '  title: "Mounts start faster",',
+      '  date: "2026-12-11",',
+      `  body: [${bodyLine}],`,
+      "} satisfies ChangelogEntry;",
+      "",
+    ].join("\n"),
+  );
+  return root;
 }
 
 describe("npm package name", () => {
@@ -69,7 +136,36 @@ describe("npm package name", () => {
     expect(root.devDependencies).not.toHaveProperty("brainfs");
   });
 
+  it("BFS-38 AC16: the living-docs scan reads every changelog entry and the preview", () => {
+    expect(DOC_FILES).toContain(join(REPO_ROOT, "changelog/README.md"));
+    expect(DOC_FILES).toContain(
+      join(REPO_ROOT, "changelog/entries/2026-12-10-02-install-from-npm.ts"),
+    );
+    expect(DOC_FILES).not.toContain(join(REPO_ROOT, "changelog/index.generated.ts"));
+    expect(textOffenders("preview", preview(REPO_ROOT), DOC_PATTERNS)).toEqual([]);
+  });
+
+  it.each([
+    ['"Run `pnpm add @braingrid/brainfs`."', []],
+    ['"Run `pnpm add brainfs`."', ["changelog/entries/2026-12-11-01-faster-mounts.ts:8"]],
+    ['"Run `pnpm add " + "brainfs`."', ["preview:"]],
+  ])("BFS-38 AC16: an entry with the body line %s", (bodyLine, hits) => {
+    const root = changelogWithEntry(bodyLine);
+    const file = join(root, "changelog/entries/2026-12-11-01-faster-mounts.ts");
+    const found = [
+      ...textOffenders(
+        "changelog/entries/2026-12-11-01-faster-mounts.ts",
+        readFileSync(file, "utf8"),
+        DOC_PATTERNS,
+      ),
+      ...textOffenders("preview", preview(root), DOC_PATTERNS),
+    ];
+    if (hits.length === 0) expect(found).toEqual([]);
+    for (const h of hits) expect(found.join("\n")).toContain(h);
+  });
+
   it("living docs name, import, and install only the scoped package", () => {
+    expect(textOffenders("preview", preview(REPO_ROOT), DOC_PATTERNS)).toEqual([]);
     expect(
       offenders(DOC_FILES, [UNSCOPED_SPECIFIER, UNSCOPED_INSTALL, UNSCOPED_ENTRYPOINT]),
     ).toEqual([]);
