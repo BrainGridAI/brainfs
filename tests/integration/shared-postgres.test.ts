@@ -14,6 +14,7 @@ import {
   ident,
   migrationVersions,
   newTestDatabaseName,
+  postgresContainerStartsSince,
   setupSharedPostgres,
   sweepStaleDatabases,
   type TemplateMigrator,
@@ -245,7 +246,13 @@ describe("BFS-36 R6: a server named by the environment", () => {
       },
       template: name,
     });
-    expect(result).toEqual({ adminUrl: shared.adminUrl, containerId: null, template: name });
+    expect(result).toEqual({
+      adminUrl: shared.adminUrl,
+      containerId: null,
+      containerWasRunning: null,
+      startedAt: expect.any(Number),
+      template: name,
+    });
     const db = await startTestPostgresContainer({ shared: result });
     created.push(db);
     expect(await versionsOf(db.url)).toEqual(EXPECTED);
@@ -427,4 +434,16 @@ describe("BFS-36 R8: two runs at once", () => {
     expect(runs).toBe(1);
     expect(results.map((r) => r.built).sort()).toEqual([false, true]);
   });
+});
+
+describe("BFS-36 R1: one container start per run", () => {
+  it.skipIf(!ownsContainer)(
+    "BFS-36 AC18: a run starts at most one Postgres container, none when it already runs",
+    () => {
+      // The setup's teardown checks the same count once every file has run.
+      const starts = postgresContainerStartsSince(shared.startedAt);
+      expect(starts.length).toBeLessThanOrEqual(shared.containerWasRunning ? 0 : 1);
+      if (starts.length === 1) expect(starts).toEqual([CONTAINER_NAME]);
+    },
+  );
 });

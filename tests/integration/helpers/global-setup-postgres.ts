@@ -51,6 +51,10 @@ export interface SharedTestPostgres {
   adminUrl: string;
   /** The container this setup owns, or null for a server named by the environment. */
   containerId: string | null;
+  /** Whether that container already ran when the setup began; null for a named server. */
+  containerWasRunning: boolean | null;
+  /** When the setup began, in epoch seconds: the start of the run's `docker events` window. */
+  startedAt: number;
   /** The template database of the current migration files. */
   template: string;
 }
@@ -214,6 +218,7 @@ function startOrJoin(docker: DockerRunner): void {
 export function ensureContainer(docker: DockerRunner = realDocker): {
   containerId: string;
   adminUrl: string;
+  wasRunning: boolean;
 } {
   let running: string | null = null;
   try {
@@ -276,7 +281,38 @@ export function ensureContainer(docker: DockerRunner = realDocker): {
   return {
     containerId,
     adminUrl: `postgres://postgres:postgres@127.0.0.1:${hostPort}/postgres`,
+    wasRunning: running === "true",
   };
+}
+
+/**
+ * The names of the `brainfs-` containers of the Postgres image that started since `since` (epoch
+ * seconds), from `docker events`. The cloud benchmark keeps its own `brainfs-cloud-bench-`
+ * container (D2), which is not counted.
+ */
+export function postgresContainerStartsSince(
+  since: number,
+  docker: DockerRunner = realDocker,
+): string[] {
+  const out = docker([
+    "events",
+    "--since",
+    String(since),
+    "--until",
+    String(Math.ceil(Date.now() / 1000)),
+    "--filter",
+    "type=container",
+    "--filter",
+    "event=start",
+    "--filter",
+    `image=${IMAGE}`,
+    "--format",
+    "{{.Actor.Attributes.name}}",
+  ]);
+  return out
+    .split("\n")
+    .map((name) => name.trim())
+    .filter((name) => name.startsWith("brainfs-") && !name.startsWith("brainfs-cloud-bench-"));
 }
 
 /** Drops each file database older than `maxAgeMs`; a younger one may belong to a running file. */
@@ -500,8 +536,10 @@ export async function setupSharedPostgres(
     opts.env ?? process.env,
     opts.envFileText === undefined ? readEnvTestLocal() : opts.envFileText,
   );
+  const startedAt = Math.floor(Date.now() / 1000);
   let adminUrl: string;
   let containerId: string | null = null;
+  let containerWasRunning: boolean | null = null;
   if (external) {
     adminUrl = external;
     describeServer(adminUrl);
@@ -509,15 +547,28 @@ export async function setupSharedPostgres(
     const started = ensureContainer(opts.docker ?? realDocker);
     adminUrl = started.adminUrl;
     containerId = started.containerId;
+    containerWasRunning = started.wasRunning;
   }
   await waitForServer(adminUrl, opts.readyTimeoutMs);
   if (containerId) await assertTestSettings(adminUrl);
   await sweepStaleDatabases(adminUrl);
   const template = opts.template ?? templateNameFor();
   await ensureTemplate(adminUrl, template, opts.migrate ?? cliMigrator, opts.expectedVersions);
-  return { adminUrl, containerId, template };
+  return { adminUrl, containerId, containerWasRunning, startedAt, template };
 }
 
-export default async function setup(project: TestProject): Promise<void> {
-  project.provide("brainfsTestPg", await setupSharedPostgres());
+export default async function setup(project: TestProject): Promise<() => void> {
+  const shared = await setupSharedPostgres();
+  project.provide("brainfsTestPg", shared);
+  // R1 over the whole run: a test file that started its own container shows up here.
+  return () => {
+    if (shared.containerId === null) return;
+    const starts = postgresContainerStartsSince(shared.startedAt);
+    const allowed = shared.containerWasRunning ? 0 : 1;
+    if (starts.length > allowed) {
+      throw new Error(
+        `the integration run started ${starts.length} Postgres containers (${starts.join(", ")}); at most ${allowed} may start`,
+      );
+    }
+  };
 }
