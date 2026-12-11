@@ -59,34 +59,33 @@ function orderOf(files: string[]): string[] {
 
 describe("the generated list of entries", () => {
   it.each([
+    [1, ["2026-12-06-01-a.ts", "2026-12-10-01-b.ts"], ["2026-12-10-01-b", "2026-12-06-01-a"]],
     [
-      ["2026-12-06-01-a.ts", "2026-12-10-01-b.ts"],
-      ["2026-12-10-01-b", "2026-12-06-01-a"],
-    ],
-    [
+      2,
       ["2026-12-07-01-a.ts", "2026-12-07-03-c.ts", "2026-12-07-02-b.ts"],
       ["2026-12-07-03-c", "2026-12-07-02-b", "2026-12-07-01-a"],
     ],
     [
+      7,
       ["2026-12-07-01-beta.ts", "2026-12-07-01-alpha.ts"],
       ["2026-12-07-01-alpha", "2026-12-07-01-beta"],
     ],
-    [[], []],
-  ])("BFS-38 AC2: %j is listed in the order %j", (files, order) => {
+    [8, [], []],
+  ])("BFS-38 AC2.%i: %j is listed in the order %j", (_n, files, order) => {
     expect(orderOf(files)).toEqual(order);
   });
 
   it.each([
-    ["2026-12-07-01-Alpha-wrong.ts"],
-    ["2026-12-07-01-notes.md"],
-    ["2026-12-07-02-nested/"],
-    ["2026-12-07-02-nested.ts/"],
-  ])("BFS-38 AC2: a strict run refuses %s and names it", (bad) => {
+    [3, "2026-12-07-01-Alpha-wrong.ts"],
+    [4, "2026-12-07-01-notes.md"],
+    [5, "2026-12-07-02-nested/"],
+    [6, "2026-12-07-02-nested.ts/"],
+  ])("BFS-38 AC2.%i: a strict run refuses %s and names it", (_n, bad) => {
     const name = bad.replace(/\/$/, "");
     expect(() => orderOf(["2026-12-07-01-zeta.ts", bad])).toThrow(name);
   });
 
-  it("BFS-38 AC2: a link in the entries folder is refused, even under an entry name", () => {
+  it("R2: a link in the entries folder is refused, even under an entry name", () => {
     const paths = scratch();
     writeFileSync(join(paths.entriesDir, "2026-12-07-01-zeta.ts"), entry("zeta"));
     symlinkSync(
@@ -96,7 +95,7 @@ describe("the generated list of entries", () => {
     expect(() => generateChangelogIndex(paths)).toThrow("2026-12-07-02-link.ts");
   });
 
-  it("BFS-38 AC2: a lenient run skips a misnamed file and warns with its name", () => {
+  it("R2: a lenient run skips a misnamed file and warns with its name", () => {
     const paths = scratch();
     writeFileSync(join(paths.entriesDir, "2026-12-07-01-one.ts"), entry("one"));
     writeFileSync(join(paths.entriesDir, "bad_name.ts"), entry("bad"));
@@ -110,7 +109,7 @@ describe("the generated list of entries", () => {
     expect(text).not.toContain("DS_Store");
   });
 
-  it("BFS-38 AC2: a slug tie breaks in plain character order, the same on every machine", () => {
+  it("R2: a slug tie breaks in plain character order, the same on every machine", () => {
     expect(sortEntryFiles(["2026-12-07-01-ab.ts", "2026-12-07-01-a-z.ts"])).toEqual([
       "2026-12-07-01-a-z.ts",
       "2026-12-07-01-ab.ts",
@@ -121,22 +120,23 @@ describe("the generated list of entries", () => {
 
 describe("checkIndex", () => {
   it.each([
-    ["none: the generator's own text", renderIndex([A, B]), []],
-    ["omits 2026-12-06-01-a", renderIndex([A]), [`entry file ${B} is missing from the index`]],
+    [1, "none: the generator's own text", renderIndex([A, B]), []],
+    [2, "omits 2026-12-06-01-a", renderIndex([A]), [`entry file ${B} is missing from the index`]],
     [
+      3,
       "lists 2026-12-01-01-gone",
       renderIndex([A, B, "2026-12-01-01-gone.ts"]),
       ["lists 2026-12-01-01-gone.ts, which no longer exists"],
     ],
-    ["lists 2026-12-10-01-b twice", renderIndex([A, A, B]), [`lists ${A} more than once`]],
-    ["lists 2026-12-06-01-a first", renderIndex([B, A]), ["not in newest-first order"]],
-  ])("BFS-38 AC3: an index that %s", (_defect, text, problems) => {
+    [4, "lists 2026-12-10-01-b twice", renderIndex([A, A, B]), [`lists ${A} more than once`]],
+    [5, "lists 2026-12-06-01-a first", renderIndex([B, A]), ["not in newest-first order"]],
+  ])("BFS-38 AC3.%i: an index that %s", (_n, _defect, text, problems) => {
     const found = checkIndex([A, B], text);
     expect(found).toEqual(problems.map((p) => expect.stringContaining(p)));
     for (const p of found) expect(p).toContain(REGENERATE_HINT);
   });
 
-  it("BFS-38 AC3: reads the EXPORTED array: a dropped or reordered element is refused", () => {
+  it("R2: reads the EXPORTED array: a dropped or reordered element is refused", () => {
     const good = renderIndex([A, B]);
     const truncated = good.replace("  e0,\n  e1,\n", "  e0,\n");
     const reordered = good.replace("  e0,\n  e1,\n", "  e1,\n  e0,\n");
@@ -149,7 +149,7 @@ describe("checkIndex", () => {
     ]);
   });
 
-  it("BFS-38 AC3: the index on disk is current (vitest.config.ts regenerates it)", () => {
+  it("R2: the index on disk is current (vitest.config.ts regenerates it)", () => {
     expect(checkIndex(readEntryFileNames(), readFileSync(INDEX_PATH, "utf8"))).toEqual([]);
   });
 });

@@ -136,7 +136,7 @@ describe("npm package name", () => {
     expect(root.devDependencies).not.toHaveProperty("brainfs");
   });
 
-  it("BFS-38 AC16: the living-docs scan reads every changelog entry and the preview", () => {
+  it("R9: the living-docs scan reads every changelog entry and the preview", () => {
     expect(DOC_FILES).toContain(join(REPO_ROOT, "changelog/README.md"));
     expect(DOC_FILES).toContain(
       join(REPO_ROOT, "changelog/entries/2026-12-10-02-install-from-npm.ts"),
@@ -146,10 +146,10 @@ describe("npm package name", () => {
   });
 
   it.each([
-    ['"Run `pnpm add @braingrid/brainfs`."', []],
-    ['"Run `pnpm add brainfs`."', ["changelog/entries/2026-12-11-01-faster-mounts.ts:8"]],
-    ['"Run `pnpm add " + "brainfs`."', ["preview:"]],
-  ])("BFS-38 AC16: an entry with the body line %s", (bodyLine, hits) => {
+    [1, '"Run `pnpm add @braingrid/brainfs`."', []],
+    [2, '"Run `pnpm add brainfs`."', ["changelog/entries/2026-12-11-01-faster-mounts.ts:8"]],
+    [3, '"Run `pnpm add " + "brainfs`."', ["preview:"]],
+  ])("BFS-38 AC16.%i: an entry with the body line %s", (_n, bodyLine, hits) => {
     const root = changelogWithEntry(bodyLine);
     const file = join(root, "changelog/entries/2026-12-11-01-faster-mounts.ts");
     const found = [

@@ -149,22 +149,22 @@ const FASTER = "2026-12-11-01-faster-mounts.ts";
 
 describe("J1: an entry file", () => {
   it.each<[string, EntryFields, string[] | null]>([
-    ["every field as the file name says", {}, null],
-    ["slug quick-mounts", { slug: "quick-mounts" }, ["slug"]],
-    ["date 2026-12-12", { date: "2026-12-12" }, ["date"]],
-    ["kind bugfix", { kind: "bugfix" }, ["kind"]],
-    ["a body of 2 spaces", { body: ["  "] }, ["body"]],
-    ["a body whose last line is empty", { body: ["**A.** b.", ""] }, ["body"]],
-    ["a body line ## Unreleased", { body: ["**A.** b.", "## Unreleased"] }, ["body"]],
-    ["a body line   ## Unreleased", { body: ["**A.** b.", "  ## Unreleased"] }, ["body"]],
-    ["a body line --- under a text line", { body: ["**A.** b.", "---"] }, ["body"]],
-    ["a title of an empty string", { title: "" }, ["title"]],
-    ['a body line "Fixed in BFS-38."', { body: ["**A.** Fixed in BFS-38."] }, ["BFS-38"]],
-    ["a title with an em dash", { title: "Faster mounts \u2014 2x" }, ["em dash"]],
-    ['a body line "Hashes use SHA-256."', { body: ["**A.** Hashes use SHA-256."] }, null],
-    ["no satisfies ChangelogEntry", { satisfies: false }, ["satisfies ChangelogEntry"]],
+    ["1: every field as the file name says", {}, null],
+    ["2: slug quick-mounts", { slug: "quick-mounts" }, ["slug"]],
+    ["3: date 2026-12-12", { date: "2026-12-12" }, ["date"]],
+    ["4: kind bugfix", { kind: "bugfix" }, ["kind"]],
+    ["5: a body of 2 spaces", { body: ["  "] }, ["body"]],
+    ["6: a body whose last line is empty", { body: ["**A.** b.", ""] }, ["body"]],
+    ["7: a body line ## Unreleased", { body: ["**A.** b.", "## Unreleased"] }, ["body"]],
+    ["8: a body line   ## Unreleased", { body: ["**A.** b.", "  ## Unreleased"] }, ["body"]],
+    ["9: a body line --- under a text line", { body: ["**A.** b.", "---"] }, ["body"]],
+    ["11: a title of an empty string", { title: "" }, ["title"]],
+    ['12: a body line "Fixed in BFS-38."', { body: ["**A.** Fixed in BFS-38."] }, ["BFS-38"]],
+    ["13: a title with an em dash", { title: "Faster mounts \u2014 2x" }, ["em dash"]],
+    ['14: a body line "Hashes use SHA-256."', { body: ["**A.** Hashes use SHA-256."] }, null],
+    ["16: no satisfies ChangelogEntry", { satisfies: false }, ["satisfies ChangelogEntry"]],
     [
-      'a second declaration that ends "} satisfies ChangelogEntry;"',
+      '17: a second declaration that ends "} satisfies ChangelogEntry;"',
       {
         satisfies: false,
         after: ["", "const other = {", '  slug: "x",', "} satisfies ChangelogEntry;"],
@@ -172,12 +172,12 @@ describe("J1: an entry file", () => {
       ["satisfies"],
     ],
     [
-      'an import { parse } from "yaml" line',
+      '18: an import { parse } from "yaml" line',
       { before: ['import { parse } from "yaml";'] },
       ["import type"],
     ],
-    ['a body line "-" under a text line', { body: ["**A.** b.", "-"] }, ["body"]],
-  ])("BFS-38 AC1: with %s", (_case, fields, words) => {
+    ['19: a body line "-" under a text line', { body: ["**A.** b.", "-"] }, ["body"]],
+  ])("BFS-38 AC1.%s", (_case, fields, words) => {
     const root = checkout();
     addEntry(root, FASTER, fields);
     const r = run(root, "check");
@@ -191,7 +191,7 @@ describe("J1: an entry file", () => {
     for (const w of words) expect(r.err).toContain(w);
   });
 
-  it("BFS-38 AC1: with date 2026-02-30 in a file 2026-02-30-01-faster-mounts.ts", () => {
+  it("BFS-38 AC1.10: date 2026-02-30 in a file 2026-02-30-01-faster-mounts.ts", () => {
     const root = checkout();
     addEntry(root, "2026-02-30-01-faster-mounts.ts");
     const r = run(root, "check");
@@ -199,7 +199,7 @@ describe("J1: an entry file", () => {
     expect(r.err).toContain("2026-02-30-01-faster-mounts.ts: date");
   });
 
-  it("BFS-38 AC1: with the slug of another entry file", () => {
+  it("BFS-38 AC1.15: the slug of another entry file", () => {
     const root = checkout();
     addEntry(root, "2026-12-11-01-install-from-npm.ts");
     const r = run(root, "check");
@@ -312,9 +312,9 @@ describe("J1: an unreleased entry", () => {
 
 describe("J1: the check", () => {
   const changes: [string, (root: string) => void, string[] | null][] = [
-    ["adds an entry file and changes nothing else", (r) => addEntry(r, FASTER), null],
+    ["1: adds an entry file and changes nothing else", (r) => addEntry(r, FASTER), null],
     [
-      "edits the body of the 0.1.0 entry and runs generate",
+      "2: edits the body of the 0.1.0 entry and runs generate",
       (r) => {
         const file = "changelog/entries/2026-12-06-01-shared-workspace.ts";
         write(r, file, read(r, file).replace("Share one persistent", "Share one lasting"));
@@ -323,7 +323,7 @@ describe("J1: the check", () => {
       null,
     ],
     [
-      "appends an entry under ### Feature of docs/changelog.md",
+      "3: appends an entry under ### Feature of docs/changelog.md",
       (r) =>
         write(
           r,
@@ -333,7 +333,7 @@ describe("J1: the check", () => {
       ["docs/changelog.md", "pnpm changelog generate"],
     ],
     [
-      "adds a ## Unreleased section to CHANGELOG.md",
+      "4: adds a ## Unreleased section to CHANGELOG.md",
       (r) =>
         write(
           r,
@@ -343,7 +343,7 @@ describe("J1: the check", () => {
       ["CHANGELOG.md", "pnpm changelog generate"],
     ],
     [
-      "adds a missing entry to release 0.1.0",
+      "5: adds a missing entry to release 0.1.0",
       (r) => {
         const rel = releases(r);
         rel[0].entries.push("2026-12-11-09-missing");
@@ -352,7 +352,7 @@ describe("J1: the check", () => {
       ["2026-12-11-09-missing", "does not exist"],
     ],
     [
-      "lists the 0.1.0 entry twice",
+      "6: lists the 0.1.0 entry twice",
       (r) => {
         const rel = releases(r);
         rel[0].entries.push(rel[0].entries[0]);
@@ -361,7 +361,7 @@ describe("J1: the check", () => {
       ["2026-12-06-01-shared-workspace is listed twice"],
     ],
     [
-      "adds a tracked packages/brainfs/CHANGELOG.md",
+      "7: adds a tracked packages/brainfs/CHANGELOG.md",
       (r) => {
         write(r, "packages/brainfs/CHANGELOG.md", "# Changelog\n");
         git(r, "add", "-A");
@@ -369,7 +369,7 @@ describe("J1: the check", () => {
       ["packages/brainfs/CHANGELOG.md"],
     ],
     [
-      "adds a tracked docs/release-notes.md",
+      "8: adds a tracked docs/release-notes.md",
       (r) => {
         write(r, "docs/release-notes.md", "# Notes\n");
         git(r, "add", "-A");
@@ -377,7 +377,7 @@ describe("J1: the check", () => {
       ["docs/release-notes.md"],
     ],
     [
-      "adds a tracked docs/changes.md",
+      "9: adds a tracked docs/changes.md",
       (r) => {
         write(r, "docs/changes.md", "# Changes\n");
         git(r, "add", "-A");
@@ -385,7 +385,7 @@ describe("J1: the check", () => {
       ["docs/changes.md"],
     ],
     [
-      "force-adds the index to git",
+      "10: force-adds the index to git",
       (r) => {
         expect(run(r, "generate").code).toBe(0);
         git(r, "add", "-f", "changelog/index.generated.ts");
@@ -393,7 +393,7 @@ describe("J1: the check", () => {
       ["changelog/index.generated.ts", "git rm --cached"],
     ],
     [
-      "adds a second release 0.1.0 with no entry",
+      "11: adds a second release 0.1.0 with no entry",
       (r) =>
         write(
           r,
@@ -403,7 +403,7 @@ describe("J1: the check", () => {
       ["release 0.1.0 is listed twice", "release 0.1.0 has no entry"],
     ],
     [
-      "sets the date of release 0.1.0 to 2026-02-30",
+      "12: sets the date of release 0.1.0 to 2026-02-30",
       (r) => {
         const rel = releases(r);
         rel[0].date = "2026-02-30";
@@ -413,7 +413,7 @@ describe("J1: the check", () => {
     ],
   ];
 
-  it.each(changes)("BFS-38 AC9: when the maintainer %s", (_change, act, words) => {
+  it.each(changes)("BFS-38 AC9.%s", (_change, act, words) => {
     const root = checkout();
     act(root);
     const r = run(root, "check");
@@ -426,7 +426,7 @@ describe("J1: the check", () => {
     for (const w of words) expect(r.err).toContain(w);
   });
 
-  it("BFS-38 AC9: without git metadata, the check finds a changelog file on disk", async () => {
+  it("R5: without git metadata, the check finds a changelog file on disk", async () => {
     const root = checkout();
     execFileSync("rm", ["-rf", join(root, ".git")]);
     write(root, "docs/HISTORY.md", "# History\n");
@@ -468,22 +468,47 @@ describe("J2: a release", () => {
   });
 
   it.each<[string, (root: string) => void, string[], string]>([
-    ["the starting state", () => {}, ["0.1.0"], "0.1.0 is already released"],
-    ["the starting state", () => {}, ["v0.2.0"], "is not <major>.<minor>.<patch>"],
-    ["the starting state", () => {}, ["0.02.0"], "is not <major>.<minor>.<patch>"],
-    ["the starting state", () => {}, ["0.2.0", "--date", "2026-12-32"], "not a calendar date"],
+    ["BFS-38 AC12.1: the starting state", () => {}, ["0.1.0"], "0.1.0 is already released"],
+    ["BFS-38 AC12.2: the starting state", () => {}, ["v0.2.0"], "is not <major>.<minor>.<patch>"],
+    ["K5 version form: the starting state", () => {}, ["0.02.0"], "is not <major>.<minor>.<patch>"],
     [
-      "every entry is listed by a release",
+      "BFS-38 AC12.3: the starting state",
+      () => {},
+      ["0.2.0", "--date", "2026-12-32"],
+      "not a calendar date",
+    ],
+    [
+      "BFS-38 AC12.4: every entry is listed by a release",
       (root) => expect(run(root, "release", "0.2.0", "--date", "2026-12-20").code).toBe(0),
       ["0.3.0", "--date", "2026-12-21"],
       "no unreleased entry",
     ],
-    ["the starting state", () => {}, ["0.2.0", "--date", "2026-12-01"], "earlier than 0.1.0"],
-    ["the starting state", () => {}, ["0.2.0", "--date"], "usage: pnpm changelog release"],
-    ["the starting state", () => {}, ["0.2.0", "0.3.0"], "usage: pnpm changelog release"],
-    ["the starting state", () => {}, ["0.2.0", "--force"], "usage: pnpm changelog release"],
     [
-      "a release list with a missing entry",
+      "BFS-38 AC12.5: the starting state",
+      () => {},
+      ["0.2.0", "--date", "2026-12-01"],
+      "earlier than 0.1.0",
+    ],
+    [
+      "BFS-38 AC12.6: the starting state",
+      () => {},
+      ["0.2.0", "--date"],
+      "usage: pnpm changelog release",
+    ],
+    [
+      "BFS-38 AC12.7: the starting state",
+      () => {},
+      ["0.2.0", "0.3.0"],
+      "usage: pnpm changelog release",
+    ],
+    [
+      "BFS-38 AC12.8: the starting state",
+      () => {},
+      ["0.2.0", "--force"],
+      "usage: pnpm changelog release",
+    ],
+    [
+      "R6 release list check: a release list with a missing entry",
       (root) => {
         const rel = releases(root);
         rel[0].entries.push("2026-12-11-09-missing");
@@ -493,7 +518,7 @@ describe("J2: a release", () => {
       ["0.2.0", "--date", "2026-12-20"],
       "2026-12-11-09-missing",
     ],
-  ])("BFS-38 AC12: from %s, release %j is refused", (_state, setup, args, reason) => {
+  ])("%s, release %j is refused", (_state, setup, args, reason) => {
     const root = checkout();
     setup(root);
     git(root, "add", "-A");
@@ -504,7 +529,7 @@ describe("J2: a release", () => {
     expect(status(root)).toBe("");
   });
 
-  it("BFS-38 AC12: a rerun completes a release whose release list was not written", () => {
+  it("R6: a rerun completes a release whose release list was not written", () => {
     const root = checkout();
     expect(run(root, "release", "0.2.0", "--date", "2026-12-20").code).toBe(0);
     // A crash after the markdown and before the release list: put the old list back.
@@ -517,10 +542,10 @@ describe("J2: a release", () => {
 
 describe("J2: the release workflow", () => {
   it.each([
-    ["v0.1.0", 0, ""],
-    ["v0.2.0", 1, "the changelog has no release 0.2.0"],
-    ["0.1.0", 1, "is not v<version>"],
-  ])("BFS-38 AC13: check-release %s exits %i with no installed dependency", (tag, code, words) => {
+    [1, "v0.1.0", 0, ""],
+    [2, "v0.2.0", 1, "the changelog has no release 0.2.0"],
+    [3, "0.1.0", 1, "is not v<version>"],
+  ])("BFS-38 AC13.%i: check-release %s exits %i with no installed dependency", (_n, tag, code, words) => {
     const root = checkout();
     expect(existsSync(join(root, "node_modules"))).toBe(false);
     expect(existsSync(join(root, "changelog/index.generated.ts"))).toBe(false);
@@ -548,9 +573,9 @@ describe("J2: the release workflow", () => {
 
 describe("the contributor docs", () => {
   it.each([
-    "CLAUDE.md",
-    "changelog/README.md",
-  ])("BFS-38 AC15: %s says how to add an entry", (doc) => {
+    [1, "CLAUDE.md"],
+    [2, "changelog/README.md"],
+  ])("BFS-38 AC15.%i: %s says how to add an entry", (_n, doc) => {
     const whole = readFileSync(join(REPO_ROOT, doc), "utf8");
     // CLAUDE.md: only its changelog section counts; the README is all changelog.
     const text =
