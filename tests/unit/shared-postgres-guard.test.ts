@@ -235,3 +235,34 @@ describe("BFS-36 R9: the integration project runs files one at a time", () => {
     ]);
   });
 });
+
+describe("BFS-36 R6: CI runs the shared Postgres file on a service", () => {
+  it("BFS-36 AC17: the verify job runs shared-postgres.test.ts with BRAINFS_TEST_PG_URL on its service", () => {
+    const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/checks.yml"), "utf8");
+    const lines = workflow.split("\n");
+    // The block of the job or step that starts at `start`: every deeper-indented line after it.
+    const block = (start: number): string[] => {
+      const indent = (lines[start] as string).search(/\S/);
+      const out = [lines[start] as string];
+      for (const line of lines.slice(start + 1)) {
+        if (line.trim() && line.search(/\S/) <= indent) break;
+        out.push(line);
+      }
+      return out;
+    };
+    const verifyAt = lines.findIndex((l) => /^ {2}verify:\s*$/.test(l));
+    expect(verifyAt).toBeGreaterThanOrEqual(0);
+    const verify = block(verifyAt).join("\n");
+    expect(verify).toMatch(/services:\s*\n\s+postgres:\s*\n\s+image: pgvector\/pgvector:pg17/);
+    expect(verify).toMatch(/- 5432:5432/);
+    const stepAt = lines.findIndex((l) => /- name: integration \(shared Postgres\)\s*$/.test(l));
+    expect(stepAt).toBeGreaterThan(verifyAt);
+    const step = block(stepAt).join("\n");
+    expect(step).toMatch(
+      /BRAINFS_TEST_PG_URL: postgres:\/\/postgres:postgres@localhost:5432\/postgres/,
+    );
+    expect(step).toMatch(
+      /run: pnpm exec vitest run --project integration tests\/integration\/shared-postgres\.test\.ts/,
+    );
+  });
+});

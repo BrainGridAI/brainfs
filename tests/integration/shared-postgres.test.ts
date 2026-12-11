@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainFs } from "@braingrid/brainfs";
 import pg from "pg";
-import { afterAll, describe, expect, inject, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   assertTestSettings,
   boundedDocker,
@@ -354,36 +354,37 @@ describe("BFS-36 R6: a failed template migrate", () => {
 });
 
 describe("BFS-36 R7: leftovers of a crashed run", () => {
-  it("BFS-36 AC13: only an old file database of the setup's role is swept", async () => {
+  describe("BFS-36 R7: the sweep keeps all but old file databases of its own role", () => {
     const now = Date.now();
-    const oldName = newTestDatabaseName(now - 7 * 3600_000);
-    const youngName = newTestDatabaseName(now - 3600_000);
     const otherRole = `brainfs_probe_${randomBytes(3).toString("hex")}`;
-    const otherOld = newTestDatabaseName(now - 7 * 3600_000);
     // Every name is this run's own, so a run in another worktree never shares a fixture.
-    const lookalikes = [
-      `t_1700000000_${randomBytes(4).toString("hex")}`,
-      `brainfs_t_1700000000_${randomBytes(4).toString("hex")}_extra`,
+    const cases: Array<[string, string, boolean]> = [
+      ["1", newTestDatabaseName(now - 7 * 3600_000), false],
+      ["2", newTestDatabaseName(now - 3600_000), true],
+      ["3", `t_1700000000_${randomBytes(4).toString("hex")}`, true],
+      ["4", `brainfs_t_1700000000_${randomBytes(4).toString("hex")}_extra`, true],
+      ["5", newTestDatabaseName(now - 7 * 3600_000), true],
     ];
-    await admin(`CREATE ROLE ${ident(otherRole)}`);
-    try {
-      for (const name of [oldName, youngName, ...lookalikes]) {
-        await admin(`CREATE DATABASE ${ident(name)} TEMPLATE template0`);
+    beforeAll(async () => {
+      await admin(`CREATE ROLE ${ident(otherRole)}`);
+      for (const [row, name] of cases) {
+        // Entry 5 is old, but another role owns it.
+        const owner = row === "5" ? ` OWNER ${ident(otherRole)}` : "";
+        await admin(`CREATE DATABASE ${ident(name)}${owner} TEMPLATE template0`);
       }
-      await admin(
-        `CREATE DATABASE ${ident(otherOld)} OWNER ${ident(otherRole)} TEMPLATE template0`,
-      );
       // Another run's setup may sweep the old database first: what counts is that it is gone.
       await sweepStaleDatabases(shared.adminUrl, now);
-      expect(await databaseExists(oldName)).toBe(false);
-      for (const kept of [youngName, otherOld, ...lookalikes]) {
-        expect(await databaseExists(kept), kept).toBe(true);
-      }
-    } finally {
-      for (const name of [oldName, youngName, otherOld, ...lookalikes]) {
+    });
+    afterAll(async () => {
+      for (const [, name] of cases) {
         await admin(`DROP DATABASE IF EXISTS ${ident(name)} WITH (FORCE)`);
       }
       await admin(`DROP ROLE IF EXISTS ${ident(otherRole)}`);
+    });
+    for (const [row, name, kept] of cases) {
+      it(`BFS-36 AC13.${row}: ${name} is ${kept ? "kept" : "dropped"}`, async () => {
+        expect(await databaseExists(name)).toBe(kept);
+      });
     }
   });
 
