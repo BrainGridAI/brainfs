@@ -144,6 +144,19 @@ function formDecode(text: string): string {
   }
 }
 
+/** True when a session can log in at `url`; a refused login or an unreachable server is false. */
+export async function canConnect(url: string): Promise<boolean> {
+  const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
+  try {
+    await client.connect();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
 /** Remove a container and ignore errors (it may already be gone). */
 export function removeContainer(containerId: string): void {
   try {

@@ -21,6 +21,7 @@ import {
   withDatabase,
 } from "./helpers/global-setup-postgres.js";
 import {
+  canConnect,
   dropTestDatabase,
   runTestPsql,
   splitPassword,
@@ -295,13 +296,7 @@ describe("BFS-36 R6: a failed psql on an external server", () => {
           url.username = role;
           url.password = password;
           // A server that admits only its configured login cannot show the echo: nothing to prove.
-          const probe = new pg.Client({ connectionString: url.toString() });
-          const admitted = await probe.connect().then(
-            () => true,
-            () => false,
-          );
-          await probe.end().catch(() => undefined);
-          if (!admitted) skip();
+          if (!(await canConnect(url.toString()))) skip();
           const err = (() => {
             try {
               runTestPsql(
