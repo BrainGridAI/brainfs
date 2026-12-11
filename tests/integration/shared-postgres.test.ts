@@ -277,7 +277,7 @@ describe("BFS-36 R6: a server named by the environment", () => {
 describe("BFS-36 R6: a failed psql on an external server", () => {
   const hasPsql = spawnSync("psql", ["--version"], { env: DOCKER_ENV }).status === 0;
   // The second row stands for a server that admits only its configured login: the role exists
-  // but may not connect, so there is no echo to check and the case must skip, never fail.
+  // but may not connect, so there is no echo to check; the probe must report the refusal.
   const logins: Array<[string, string]> = [
     ["admitted", ""],
     ["refused", "CONNECTION LIMIT 0"],
@@ -296,7 +296,13 @@ describe("BFS-36 R6: a failed psql on an external server", () => {
           url.username = role;
           url.password = password;
           // A server that admits only its configured login cannot show the echo: nothing to prove.
-          if (!(await canConnect(url.toString()))) skip();
+          const admitted = await canConnect(url.toString());
+          if (login === "refused") {
+            // The probe sees the refusal, so the admitted row skips on such a server, never fails.
+            expect(admitted).toBe(false);
+            return;
+          }
+          if (!admitted) skip();
           const err = (() => {
             try {
               runTestPsql(
