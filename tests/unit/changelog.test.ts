@@ -248,12 +248,12 @@ describe("J1: an entry file", () => {
     [
       "a value import after an import type on one line",
       source.replace(IMPORT, `${IMPORT} import "node:fs";`),
-      ['imports "node:fs" at run time', "import type only"],
+      [":1:", "imports a value; an entry uses import type only"],
     ],
     [
       "a dynamic import in a body line",
       source.replace(BODY, `${BODY}\n    (await import("node:path")).sep,`),
-      ['imports "node:path" at run time'],
+      [":10:", "plain data"],
     ],
     [
       "a second satisfies after the export",
@@ -291,17 +291,17 @@ describe("J1: an entry file", () => {
     [
       "a value import inside a template's code",
       source.replace('"Mounts start faster"', "`Path $" + '{(await import("node:path")).sep}`'),
-      ['imports "node:path" at run time'],
+      [":6:", "a template with $" + "{...}"],
     ],
     [
       "a satisfies inside a template's code",
       source.replace('"Mounts start faster"', "`Mounts $" + "{1 satisfies number}`"),
-      [":6:", "a second satisfies"],
+      [":6:", "plain data"],
     ],
     [
       "the word import in a regular expression",
       source.replace('"Mounts start faster"', '"Mounts import fast".replace(/import/g, "start")'),
-      null,
+      [":6:", "plain data"],
     ],
     [
       "a single-quoted import type with no semicolon",
@@ -325,12 +325,12 @@ describe("J1: an entry file", () => {
         '"Mounts start faster"',
         "`Count $" + '{[4][0]! / (await import("node:path")).sep.length / 2}`',
       ),
-      ['imports "node:path" at run time'],
+      [":6:", "plain data"],
     ],
     [
       "a satisfies after a non-null assertion and a division",
       source.replace('"Mounts start faster"', "`Count $" + "{[4][0]! / (2 satisfies number) / 2}`"),
-      [":6:", "a second satisfies"],
+      [":6:", "plain data"],
     ],
     [
       "a value import after a comment that ends at U+2028",
@@ -338,7 +338,7 @@ describe("J1: an entry file", () => {
         '  title: "Mounts start faster",',
         '  title: // a note\u2028 String((await import("node:path")).sep),',
       ),
-      ['imports "node:path" at run time'],
+      [":6:", "plain data"],
     ],
     [
       "the word import in a regular expression after an if",
@@ -346,7 +346,7 @@ describe("J1: an entry file", () => {
         '"Mounts start faster"',
         '(() => { if (true) /import/.test("a"); return "Mounts start faster" })()',
       ),
-      null,
+      [":6:", "plain data"],
     ],
     [
       "import type with no space before its brace, and two on one line",
@@ -357,9 +357,48 @@ describe("J1: an entry file", () => {
       null,
     ],
     [
+      "a value import the entry catches",
+      source.replace(
+        '"Mounts start faster"',
+        'await import("node:path").then((m) => m.sep).catch(() => "fallback")',
+      ),
+      [":6:", "plain data"],
+    ],
+    [
+      "a branch that runs only in the release job",
+      source.replace(
+        '"Mounts start faster"',
+        'process.env.GITHUB_EVENT_NAME === "release" ? "a" : "b"',
+      ),
+      [":6:", "plain data"],
+    ],
+    [
+      "an import.meta.resolve call",
+      source.replace('"Mounts start faster"', 'import.meta.resolve("node:path")'),
+      [":6:", "imports a value"],
+    ],
+    [
+      "a second satisfies after a string",
+      source.replace('"Mounts start faster"', '"Mounts start faster" satisfies string'),
+      [":6:", "plain data"],
+    ],
+    [
+      "a comment with the word satisfies inside an import type",
+      source.replace(
+        IMPORT,
+        'import type { ChangelogEntry /* satisfies the entry contract */ } from "../changelog-data.ts";',
+      ),
+      null,
+    ],
+    [
+      "strings joined by +, and a template with no code",
+      source.replace('"Mounts start faster"', '"Mounts " + `start` + ' + "'faster'"),
+      null,
+    ],
+    [
       "a require call in a body line",
       source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
-      ["require"],
+      [":10:", "plain data"],
     ],
   ])("R1: an entry source with %s", (_case, text, words) => {
     const root = checkout();

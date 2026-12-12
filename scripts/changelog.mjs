@@ -20,7 +20,6 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import module from "node:module";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { generateChangelogIndex, parseEntryFileName, ROOT } from "./gen-changelog-index.mjs";
@@ -87,59 +86,6 @@ export function isCalendarDate(value) {
 /** @param {unknown} err */
 const errorText = (err) => (err instanceof Error ? err.message : String(err));
 
-/** The entries folders whose files may import nothing at run time. */
-const guardedDirs = new Set();
-
-/**
- * R1: an entry imports nothing but types. Node erases an `import type` before the entry runs, so
- * any import an entry file still makes at run time (static, dynamic, in any expression) is a value
- * import. This resolve hook refuses it, so a package the release job never installs is named,
- * never crashed on.
- * @param {string} entriesDir
- */
-function refuseRunTimeImports(entriesDir) {
-  const prefix = `${pathToFileURL(entriesDir).href}/`;
-  if (guardedDirs.size === 0) {
-    module.registerHooks({
-      resolve(specifier, context, nextResolve) {
-        const parent = context.parentURL ?? "";
-        for (const dir of guardedDirs) {
-          if (parent.startsWith(dir)) {
-            throw new Error(`imports "${specifier}" at run time; an entry uses import type only`);
-          }
-        }
-        return nextResolve(specifier, context);
-      },
-    });
-  }
-  guardedDirs.add(prefix);
-}
-
-/**
- * The offset of each `satisfies` operator in a TypeScript source, by Node's own type stripping:
- * an operator is erased, a word in a string or a comment is not.
- * @param {string} source
- */
-function satisfiesOffsets(source) {
-  // Node marks the stripping function experimental; its warning is no problem of the entry.
-  const emit = process.emitWarning;
-  process.emitWarning = /** @type {typeof process.emitWarning} */ (
-    (/** @type {any} */ warning, /** @type {any[]} */ ...rest) =>
-      String(warning).includes("stripTypeScriptTypes")
-        ? undefined
-        : emit.call(process, warning, ...rest)
-  );
-  let code;
-  try {
-    code = module.stripTypeScriptTypes(source, { mode: "strip" });
-  } finally {
-    process.emitWarning = emit;
-  }
-  return [...source.matchAll(/\bsatisfies\b/g)]
-    .map((m) => m.index)
-    .filter((at) => code.slice(at, at + "satisfies".length).trim() === "");
-}
-
 /**
  * The entries of a root, in index order. Writes the root's index (strict) first.
  * @param {string} root
@@ -148,7 +94,6 @@ function satisfiesOffsets(source) {
 export async function loadEntries(root) {
   const { entriesDir, indexPath } = paths(root);
   generateChangelogIndex({ entriesDir, indexPath });
-  refuseRunTimeImports(entriesDir);
   /** @type {any} */
   let index;
   try {
@@ -175,116 +120,149 @@ export async function loadEntries(root) {
   }));
 }
 
-/** Words after which a `/` starts a regular expression, never a division. */
-const REGEX_AFTER_WORD = new Set(
-  "return typeof case do else in of new delete void throw instanceof yield await".split(" "),
-);
+const PLAIN = "an entry is plain data: strings, lists of strings, and + between strings";
 
 /**
- * The source with the text of every string, template, regular expression and comment blanked to
- * spaces, for the layout check of an entry: a line of customer text is never read as its
- * `export default {` or its closing line. Quotes, slashes, line breaks and the code inside a
- * template's `${...}` stay; every character of the source gives one character of the result.
- * It is a lexer, not a parser: imports and `satisfies` are checked by Node itself (above).
- * @param {string} source
+ * R1, the source half, as a grammar. An entry file is `import type` statements, then
+ * `export default { <field>: <value>, ... } satisfies ChangelogEntry;` and nothing after it. A
+ * value is a string (quoted, or a template with no `${...}`), strings joined by `+`, or a list of
+ * those. Whitespace and comments go anywhere. Nothing else runs, so an entry imports nothing at
+ * run time and no package the release job lacks can crash it. Exact: the grammar has no regular
+ * expression and no division, so a `/` outside a comment is refused, never guessed at.
+ * @param {string} source with LF line ends
+ * @returns {{ line: number, message: string } | null} the first problem, or null
  */
-export function codeOnly(source) {
-  let out = "";
+export function entrySourceProblem(source) {
+  const n = source.length;
   let i = 0;
-  const blank = (/** @type {string} */ c) => (c === "\n" ? "\n" : " ");
-  const escaped = () => {
-    out += " ";
-    i++;
-    if (i < source.length) out += blank(source[i++]);
+  /** @param {number} at @param {string} message */
+  const fail = (at, message) => {
+    throw { line: source.slice(0, at).split("\n").length, message };
   };
-  const quoted = (/** @type {string} */ q) => {
-    out += q;
-    i++;
-    while (i < source.length && source[i] !== q && source[i] !== "\n") {
-      if (source[i] === "\\") escaped();
-      else out += blank(source[i++]);
+  const shown = (/** @type {number} */ at) => {
+    const from = source.lastIndexOf("\n", at - 1) + 1;
+    const to = source.indexOf("\n", at);
+    return `"${source.slice(from, to < 0 ? n : to).trim()}"`;
+  };
+  const skip = () => {
+    for (;;) {
+      if (i < n && /\s/.test(source[i])) i++;
+      else if (source.startsWith("//", i)) {
+        while (i < n && !"\n\r  ".includes(source[i])) i++;
+      } else if (source.startsWith("/*", i)) {
+        const end = source.indexOf("*/", i + 2);
+        if (end < 0) fail(i, "a comment that never closes");
+        i = end + 2;
+      } else return;
     }
-    if (source[i] === q) out += source[i++];
   };
-  const regex = () => {
-    out += "/";
+  const word = () => {
+    skip();
+    return /^[A-Za-z_$][\w$]*/.exec(source.slice(i))?.[0] ?? "";
+  };
+  const here = () => {
+    skip();
+    return i;
+  };
+  const take = (/** @type {string} */ w) => {
+    if (word() !== w) return false;
+    i += w.length;
+    return true;
+  };
+  const punct = (/** @type {string} */ c) => {
+    if (source[here()] !== c) return false;
     i++;
-    let inClass = false;
-    while (i < source.length && source[i] !== "\n") {
-      const c = source[i];
-      if (c === "\\") {
-        escaped();
-        continue;
-      }
-      if (c === "/" && !inClass) break;
-      if (c === "[") inClass = true;
-      else if (c === "]") inClass = false;
-      out += " ";
+    return true;
+  };
+  const unexpected = () => {
+    const w = word();
+    if (w === "import" || w === "require")
+      fail(i, "imports a value; an entry uses import type only");
+    fail(i, `${shown(i)}: ${PLAIN}`);
+  };
+  const string = () => {
+    skip();
+    const q = source[i];
+    if (q !== '"' && q !== "'" && q !== "`") return false;
+    const at = i++;
+    while (i < n && source[i] !== q) {
+      if (source[i] === "\\") i++;
+      else if (q === "`" && source.startsWith("${", i))
+        fail(i, `a template with \${...}; ${PLAIN}`);
+      else if (q !== "`" && source[i] === "\n") fail(at, "a string that never closes");
       i++;
     }
-    if (source[i] === "/") out += source[i++];
-  };
-  const template = () => {
-    out += "`";
+    if (i >= n) fail(at, "a string that never closes");
     i++;
-    while (i < source.length && source[i] !== "`") {
-      if (source[i] === "\\") escaped();
-      else if (source[i] === "$" && source[i + 1] === "{") {
-        out += "${";
-        i += 2;
-        code(true);
-        if (i < source.length) out += source[i++];
-      } else out += blank(source[i++]);
-    }
-    if (source[i] === "`") out += source[i++];
+    return true;
   };
-  /** Code to the end, or, inside a template, to the `}` that closes its `${`. */
-  const code = (/** @type {boolean} */ inTemplate) => {
-    let depth = 0;
-    let prev = "";
-    let word = "";
-    while (i < source.length) {
-      const c = source[i];
-      if (c === "}" && inTemplate && depth === 0) return;
-      if (c === '"' || c === "'") quoted(c);
-      else if (c === "`") template();
-      else if (c === "/" && source[i + 1] === "/") {
-        while (i < source.length && !"\n\r\u2028\u2029".includes(source[i]))
-          out += blank(source[i++]);
-        continue;
-      } else if (c === "/" && source[i + 1] === "*") {
-        const close = source.indexOf("*/", i + 2);
-        const stop = close < 0 ? source.length : close + 2;
-        while (i < stop) out += blank(source[i++]);
-        continue;
-      } else if (
-        c === "/" &&
-        (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev) || REGEX_AFTER_WORD.has(word))
-      )
-        regex();
-      else {
-        if (c === "{") depth++;
-        else if (c === "}") depth--;
-        out += c;
-        i++;
-        if (/\s/.test(c)) continue;
-        word = /[\w$]/.test(c) ? (/[\w$]/.test(prev) ? word : "") + c : "";
-        prev = c;
-        continue;
+  const joined = () => {
+    if (!string()) unexpected();
+    while (punct("+")) if (!string()) unexpected();
+  };
+  /** @param {string} close @param {() => void} item */
+  const list = (close, item) => {
+    while (!punct(close)) {
+      item();
+      if (!punct(",")) {
+        if (punct(close)) return;
+        unexpected();
       }
-      prev = c;
-      word = "";
     }
   };
-  code(false);
-  return out;
+  try {
+    for (;;) {
+      const at = here();
+      if (!take("import")) break;
+      if (!take("type")) fail(at, "imports a value; an entry uses import type only");
+      if (punct("{")) {
+        list("}", () => {
+          if (!word()) unexpected();
+          i += word().length;
+        });
+      } else if (punct("*")) {
+        if (!take("as") || !word()) unexpected();
+        i += word().length;
+      } else if (word()) i += word().length;
+      else unexpected();
+      if (!take("from") || !string()) unexpected();
+      punct(";");
+    }
+    const at = here();
+    if (!take("export") || !take("default") || !punct("{")) {
+      fail(
+        at,
+        `${shown(at)} before the export; an entry is import type lines, then export default {`,
+      );
+    }
+    list("}", () => {
+      if (!word()) unexpected();
+      i += word().length;
+      if (!punct(":")) unexpected();
+      if (punct("[")) list("]", joined);
+      else joined();
+    });
+    const end = here();
+    if (!take("satisfies") || !take("ChangelogEntry") || !punct(";")) {
+      fail(end, `the default export must end "${SATISFIES}", the one satisfies of the file`);
+    }
+    skip();
+    if (i < n) {
+      fail(
+        i,
+        `${shown(i)} is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
+      );
+    }
+    return null;
+  } catch (err) {
+    if (err && typeof err === "object" && "line" in err) return /** @type {any} */ (err);
+    throw err;
+  }
 }
 
 /**
- * R1, the source half: each entry file has one `export default {` line, whose closing line
- * `} satisfies ChangelogEntry;` ends the file, and no other `satisfies`. Read as text before any
- * entry runs. Imports are checked when the entries load (`refuseRunTimeImports`). A folder or a
- * link under an entry name is left to the generator, which names it as misnamed.
+ * R1, the source half, for every entry file of a root. Read as text before any entry runs. A
+ * folder or a link under an entry name is left to the generator, which names it as misnamed.
  * @param {string} root
  */
 export function checkSources(root) {
@@ -295,48 +273,11 @@ export function checkSources(root) {
     .map((d) => d.name)
     .sort();
   for (const file of files) {
-    const at = `changelog/entries/${file}`;
     const source = readFileSync(join(entriesDir, file), "utf8").replace(/\r\n/g, "\n");
-    const shown = source.split("\n");
-    const lines = codeOnly(source).trimEnd().split("\n");
-    const lineOf = (/** @type {number} */ i) => `${at}:${i + 1}`;
-    const quote = (/** @type {number} */ i) => `"${shown[i].trim()}"`;
-    const start = lines.indexOf("export default {");
-    if (start < 0 || lines.lastIndexOf("export default {") !== start) {
-      problems.push(`${at}: needs one "export default {" line`);
-      continue;
-    }
-    // The object's own lines are indented: its first unindented line closes it.
-    const close = lines.findIndex((l, i) => i > start && /^\S/.test(l));
-    if (close < 0) {
-      problems.push(`${at}: the default export has no closing line "${SATISFIES}"`);
-      continue;
-    }
-    if (lines[close] !== SATISFIES) {
-      problems.push(
-        `${lineOf(close)}: the default export ends ${quote(close)}; end it with "${SATISFIES}"`,
-      );
-    }
-    const after = lines.findIndex((l, i) => i > close && l.trim() !== "");
-    if (after >= 0) {
-      problems.push(
-        `${lineOf(after)}: ${quote(after)} is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
-      );
-    }
-    /** @type {number[]} */
-    let offsets;
-    try {
-      offsets = satisfiesOffsets(source);
-    } catch (err) {
-      problems.push(`${at}: is not TypeScript that Node runs: ${errorText(err)}`);
-      continue;
-    }
-    const lineAt = (/** @type {number} */ offset) => source.slice(0, offset).split("\n").length - 1;
-    const second = offsets.map(lineAt).find((i) => i !== close);
-    if (second !== undefined) {
-      problems.push(
-        `${lineOf(second)}: a second satisfies; only the default export satisfies ChangelogEntry`,
-      );
+    const problem = entrySourceProblem(source);
+    if (problem) problems.push(`changelog/entries/${file}:${problem.line}: ${problem.message}`);
+    else if (!source.trimEnd().endsWith(`\n${SATISFIES}`)) {
+      problems.push(`changelog/entries/${file}: put "${SATISFIES}" on its own last line`);
     }
   }
   return problems;

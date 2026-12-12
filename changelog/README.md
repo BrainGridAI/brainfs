@@ -33,6 +33,9 @@ export default {
 } satisfies ChangelogEntry;
 ```
 
+An entry is plain data: each value is a string, strings joined with `+`, or a list of those. The
+check refuses any other code, so an entry can never import a package or run at release time.
+
 - `slug` and `date` repeat the file name.
 - `kind` is `feature`, `improvement` or `fix`. It picks the `### Feature`, `### Improvement` or
   `### Fix` subsection.
