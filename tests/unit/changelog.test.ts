@@ -451,6 +451,38 @@ describe("J1: an entry file", () => {
       null,
     ],
     [
+      "a zero-padded braced escape in an import alias",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as \u{0000041} } from "../changelog-data.ts";`,
+      ),
+      null,
+    ],
+    [
+      "an import alias that escapes a digit first, which spells no identifier",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as \u0030 } from "../changelog-data.ts";`,
+      ),
+      [":1:", "plain data"],
+    ],
+    [
+      "an import alias that escapes a hyphen, which spells no identifier",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as A\u002d } from "../changelog-data.ts";`,
+      ),
+      [":1:", "plain data"],
+    ],
+    [
+      "an import alias that escapes a code point past U+10FFFF, which spells no identifier",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as \u{110000} } from "../changelog-data.ts";`,
+      ),
+      [":1:", "plain data"],
+    ],
+    [
       "a require call in a body line",
       source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
       [":10:", "plain data"],

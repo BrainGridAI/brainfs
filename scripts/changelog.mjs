@@ -121,12 +121,31 @@ export async function loadEntries(root) {
 }
 
 const PLAIN = "an entry is plain data: strings, lists of strings, and + between strings";
-/** A `\uXXXX` or `\u{X...}` escape, which an ECMAScript identifier may spell a letter with. */
-const ESCAPE = String.raw`\\u(?:[0-9A-Fa-f]{4}|\{[0-9A-Fa-f]{1,6}\})`;
-const IDENTIFIER_RE = new RegExp(
-  String.raw`^(?:[\p{ID_Start}$_]|${ESCAPE})(?:[\p{ID_Continue}$‌‍]|${ESCAPE})*`,
-  "u",
-);
+/** The characters of an identifier, and `\u` escapes of them, before the escapes are checked. */
+const IDENTIFIER_RUN_RE = /^(?:[\p{ID_Continue}$‌‍]|\\u(?:[0-9A-Fa-f]{4}|\{[0-9A-Fa-f]+\}))+/u;
+/** An identifier as ECMAScript defines it, once its escapes are decoded. */
+const IDENTIFIER_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
+
+/**
+ * The identifier at the start of a text, as written, or "" when there is none. A `\u` escape
+ * counts as the character it spells, so `\u{0000041}` is `A` and `0` (a digit) starts none.
+ * @param {string} text
+ */
+export function identifierAt(text) {
+  const run = IDENTIFIER_RUN_RE.exec(text)?.[0] ?? "";
+  let decoded = "";
+  for (const [part, short, braced] of run.matchAll(
+    /\\u(?:([0-9A-Fa-f]{4})|\{([0-9A-Fa-f]+)\})|./gsu,
+  )) {
+    if (short === undefined && braced === undefined) decoded += part;
+    else {
+      const code = Number.parseInt(short ?? braced, 16);
+      if (!(code <= 0x10ffff)) return "";
+      decoded += String.fromCodePoint(code);
+    }
+  }
+  return IDENTIFIER_RE.test(decoded) ? run : "";
+}
 
 /**
  * R1, the source half, as a grammar. An entry file is `import type` statements, then
@@ -165,7 +184,7 @@ export function entrySourceProblem(source) {
   const word = () => {
     skip();
     // An identifier as ECMAScript defines it: Unicode letters, and `\u` escapes of them.
-    return IDENTIFIER_RE.exec(source.slice(i))?.[0] ?? "";
+    return identifierAt(source.slice(i));
   };
   const here = () => {
     skip();
