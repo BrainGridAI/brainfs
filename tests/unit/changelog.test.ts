@@ -375,7 +375,7 @@ describe("J1: an entry file", () => {
     [
       "an import.meta.resolve call",
       source.replace('"Mounts start faster"', 'import.meta.resolve("node:path")'),
-      [":6:", "imports a value"],
+      [":6:", "plain data"],
     ],
     [
       "a second satisfies after a string",
@@ -394,6 +394,40 @@ describe("J1: an entry file", () => {
       "strings joined by +, and a template with no code",
       source.replace('"Mounts start faster"', '"Mounts " + `start` + ' + "'faster'"),
       null,
+    ],
+    [
+      "an import type with an alias",
+      source.replace(
+        IMPORT,
+        'import type { ChangelogEntry, ChangelogKind as Kind } from "../changelog-data.ts";',
+      ),
+      null,
+    ],
+    ["a quoted field name", source.replace("  title:", '  "title":'), null],
+    [
+      "comments between the fields",
+      source.replace("  kind:", "  // a note\n  /* another */\n  kind:"),
+      null,
+    ],
+    [
+      "export and default on two lines",
+      source.replace("export default {", "export\ndefault {"),
+      [":3:", 'opens with the line "export default {"'],
+    ],
+    [
+      "a string that never closes",
+      source.replace(BODY, '    "**A.** b.,'),
+      [":9:", "a string that never closes"],
+    ],
+    [
+      "a template that never closes",
+      source.replace(BODY, "    `**A.** b.,"),
+      [":9:", "a string that never closes"],
+    ],
+    [
+      "a comment that never closes",
+      source.replace("  kind:", "  /* a note\n  kind:"),
+      [":5:", "a comment that never closes"],
     ],
     [
       "a require call in a body line",

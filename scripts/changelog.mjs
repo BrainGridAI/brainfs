@@ -174,11 +174,15 @@ export function entrySourceProblem(source) {
     i++;
     return true;
   };
-  const unexpected = () => {
+  const unexpected = () => fail(here(), `${shown(i)}: ${PLAIN}`);
+  /** A bare name, or with `quoted`, a quoted one too. */
+  const name = (/** @type {boolean} */ quoted) => {
+    const q = source[here()];
+    if (quoted && (q === '"' || q === "'")) return string();
     const w = word();
-    if (w === "import" || w === "require")
-      fail(i, "imports a value; an entry uses import type only");
-    fail(i, `${shown(i)}: ${PLAIN}`);
+    if (!w) unexpected();
+    i += w.length;
+    return true;
   };
   const string = () => {
     skip();
@@ -217,14 +221,13 @@ export function entrySourceProblem(source) {
       if (!take("type")) fail(at, "imports a value; an entry uses import type only");
       if (punct("{")) {
         list("}", () => {
-          if (!word()) unexpected();
-          i += word().length;
+          name(false);
+          if (take("as")) name(false);
         });
       } else if (punct("*")) {
-        if (!take("as") || !word()) unexpected();
-        i += word().length;
-      } else if (word()) i += word().length;
-      else unexpected();
+        if (!take("as")) unexpected();
+        name(false);
+      } else name(false);
       if (!take("from") || !string()) unexpected();
       punct(";");
     }
@@ -235,9 +238,15 @@ export function entrySourceProblem(source) {
         `${shown(at)} before the export; an entry is import type lines, then export default {`,
       );
     }
+    const eol = source.indexOf("\n", at);
+    if (
+      (at > 0 && source[at - 1] !== "\n") ||
+      source.slice(at, eol < 0 ? n : eol).trimEnd() !== "export default {"
+    ) {
+      fail(at, `${shown(at)}: the default export opens with the line "export default {", alone`);
+    }
     list("}", () => {
-      if (!word()) unexpected();
-      i += word().length;
+      name(true);
       if (!punct(":")) unexpected();
       if (punct("[")) list("]", joined);
       else joined();
