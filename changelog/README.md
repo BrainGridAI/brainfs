@@ -1,8 +1,11 @@
 # The changelog
 
-Each changelog entry is its own file in `changelog/entries/`. `CHANGELOG.md` and
-`docs/changelog.md` are rendered from these files. Never edit them by hand. Two pull requests
-that each add an entry add two files, so they never conflict on the changelog.
+Each changelog entry is its own file in `changelog/entries/`. `CHANGELOG.md`,
+`docs/changelog.md` and the list of entries `changelog/index.generated.ts` are generated from these
+files. Never edit them by hand. Two pull requests that each add an entry add two files, so they
+never conflict on the changelog.
+
+The changelog commands need Node 22.18 or later, which runs the `.ts` entry files directly.
 
 ## Add an entry
 

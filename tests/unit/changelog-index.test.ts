@@ -83,6 +83,7 @@ describe("the generated list of entries", () => {
   ])("BFS-38 AC2.%i: a strict run refuses %s and names it", (_n, bad) => {
     const name = bad.replace(/\/$/, "");
     expect(() => orderOf(["2026-12-07-01-zeta.ts", bad])).toThrow(name);
+    expect(() => orderOf(["2026-12-07-01-zeta.ts", bad])).toThrow("<YYYY-MM-DD>-<nn>-<slug>.ts");
   });
 
   it("R2: a link in the entries folder is refused, even under an entry name", () => {
@@ -147,6 +148,21 @@ describe("checkIndex", () => {
     expect(checkIndex([A, B], reordered)).toEqual([
       expect.stringContaining("not in newest-first order"),
     ]);
+  });
+
+  it("R2: the file names the commands pair with each entry must match the entries, in order", () => {
+    const good = renderIndex([A, B]);
+    const filesLine = `"${A}",\n  "${B}",\n`;
+    expect(good).toContain(filesLine);
+    for (const bad of [
+      good.replace("GENERATED_CHANGELOG_FILES", "MISSING"),
+      good.replace(filesLine, `"${B}",\n  "${A}",\n`),
+      good.replace(filesLine, `"${A}",\n`),
+    ]) {
+      expect(checkIndex([A, B], bad)).toEqual([
+        expect.stringContaining("GENERATED_CHANGELOG_FILES does not name its entries in order"),
+      ]);
+    }
   });
 
   it("R2: the index on disk is current (vitest.config.ts regenerates it)", () => {

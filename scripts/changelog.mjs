@@ -20,13 +20,9 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  ENTRY_FILE_RE as ENTRY_NAME_RE,
-  generateChangelogIndex,
-  ROOT,
-} from "./gen-changelog-index.mjs";
+import { generateChangelogIndex, parseEntryFileName, ROOT } from "./gen-changelog-index.mjs";
 
 export const GENERATE_HINT =
   "add an entry file in changelog/entries/ and run pnpm changelog generate";
@@ -41,14 +37,17 @@ const INDEX_FILE = "changelog/index.generated.ts";
 const SATISFIES = "} satisfies ChangelogEntry;";
 const WALK_SKIP = new Set([".git", "node_modules", "target", "dist", ".context", "coverage"]);
 
-/** K5: `<major>.<minor>.<patch>`, each part `0` or digits with no leading zero. */
 /** K7: a tracker id of the Radial workspace. Customer text never names one; `SHA-256` is fine. */
 const TRACKER_ID_RE = /\b(?:ONE|BRA|RAD|SKL|PSM|BGB|SCR|WRT|GBT|BFS|GTF|FSM|ATL|BGIT|GTT)-\d+\b/;
 const EM_DASH = "\u2014";
+/** K5: `<major>.<minor>.<patch>`, each part `0` or digits with no leading zero. */
 const VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 /** A line markdown reads as a heading: an ATX `#`, or a setext underline of `=` or `-`. */
 const HEADING_RE = /^ {0,3}(#|=+ *$|-+ *$)/;
-const KINDS = ["feature", "improvement", "fix"];
+/** A line break inside one body line: markdown reads CR, LF and the Unicode separators as one. */
+const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
+/** The width biome formats `changelog/releases.json` to (`biome.json` lineWidth). */
+const LINE_WIDTH = 100;
 
 /**
  * @typedef {{ slug: string, kind: string, title: string, date: string, body: readonly string[] }} Entry
@@ -66,10 +65,14 @@ function paths(root) {
   };
 }
 
-/** The pure renderer lives in the typed data module; it is loaded after the repo index exists. */
-async function dataModule() {
-  generateChangelogIndex();
-  return import(pathToFileURL(join(ROOT, "changelog/changelog-data.ts")).href);
+/**
+ * The root's own typed data module: the renderer and the kinds. Load it after the root's index
+ * exists, since the module imports the index.
+ * @param {string} root
+ * @returns {Promise<{ KIND_LABELS: Record<string, string>, buildChangelogMd: Function }>}
+ */
+async function dataModule(root) {
+  return import(pathToFileURL(join(root, "changelog/changelog-data.ts")).href);
 }
 
 /** @param {string} value */
@@ -99,39 +102,108 @@ export async function loadEntries(root) {
 }
 
 /**
- * R1, the source half: each entry file is `import type` lines, then one `export default {` whose
- * closing line `} satisfies ChangelogEntry;` ends the file. Read as text BEFORE any entry is
+ * The source with the text of every string literal and comment blanked to spaces. Quotes and line
+ * breaks stay, so line numbers and the code around the strings stay where they were. Customer text
+ * in a body line is then never read as code.
+ * @param {string} source
+ */
+export function codeOnly(source) {
+  let out = "";
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === "`") {
+      out += c;
+      for (i++; i < source.length && source[i] !== c; i++) {
+        if (source[i] === "\\") {
+          out += " ";
+          i++;
+        }
+        out += source[i] === "\n" ? "\n" : " ";
+      }
+      if (i < source.length) out += c;
+    } else if (c === "/" && source[i + 1] === "/") {
+      for (; i < source.length && source[i] !== "\n"; i++) out += " ";
+      i--;
+    } else if (c === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      const stop = close < 0 ? source.length : close + 2;
+      for (; i < stop; i++) out += source[i] === "\n" ? "\n" : " ";
+      i--;
+    } else out += c;
+  }
+  return out;
+}
+
+/** An `import type` statement, over one line or several, in code whose strings are blanked. */
+const IMPORT_TYPE_RE = /^import\s+type\s+(?:\{[^}]*\}|[A-Za-z_$][\w$]*)\s+from\s+"[^"\n]*"\s*;/;
+
+/**
+ * R1, the source half: each entry file is `import type` statements, then one `export default {`
+ * whose closing line `} satisfies ChangelogEntry;` ends the file. Read as text BEFORE any entry is
  * imported, so a value import (a package the release job never installs) is named, not crashed on.
+ * A folder or a link under an entry name is left to the generator, which names it as misnamed.
  * @param {string} root
  */
 export function checkSources(root) {
   const { entriesDir } = paths(root);
   const problems = [];
-  for (const file of readdirSync(entriesDir)
-    .filter((f) => ENTRY_NAME_RE.test(f))
-    .sort()) {
+  const files = readdirSync(entriesDir, { withFileTypes: true })
+    .filter((d) => d.isFile() && parseEntryFileName(d.name))
+    .map((d) => d.name)
+    .sort();
+  for (const file of files) {
     const at = `changelog/entries/${file}`;
-    const lines = readFileSync(join(entriesDir, file), "utf8").trimEnd().split("\n");
+    const source = readFileSync(join(entriesDir, file), "utf8").replace(/\r\n/g, "\n");
+    const lines = codeOnly(source).trimEnd().split("\n");
+    const lineOf = (/** @type {number} */ i) => `${at}:${i + 1}`;
     const start = lines.indexOf("export default {");
     if (start < 0 || lines.lastIndexOf("export default {") !== start) {
       problems.push(`${at}: needs one "export default {" line`);
       continue;
     }
-    if (lines[lines.length - 1] !== SATISFIES) {
+    const last = lines.length - 1;
+    if (lines[last] !== SATISFIES) {
       problems.push(`${at}: does not end with "${SATISFIES}"`);
     }
     // After `export default {`, only the object's own indented lines and its closing line.
-    const tail = lines.slice(start + 1, -1).filter((l) => /^\S/.test(l));
-    if (tail.length > 0 || lines.filter((l) => /\bsatisfies\b/.test(l)).length !== 1) {
+    const early = lines.findIndex((l, i) => i > start && i < last && /^\S/.test(l));
+    if (early >= 0) {
       problems.push(
-        `${at}: the default export must be the last statement, and the one that satisfies`,
+        `${lineOf(early)}: "${lines[early].trim()}" is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
       );
     }
-    for (const line of lines.slice(0, start)) {
-      if (line.trim() === "") continue;
-      if (!/^import type /.test(line)) {
-        problems.push(`${at}: "${line.trim()}" before the export; an entry uses import type only`);
-      }
+    const second = lines.findIndex((l, i) => i !== last && /\bsatisfies\b/.test(l));
+    if (second >= 0) {
+      problems.push(
+        `${lineOf(second)}: a second satisfies; only the default export satisfies ChangelogEntry`,
+      );
+    }
+    // Before the export: `import type` statements and blank space, nothing else.
+    let head = lines.slice(0, start).join("\n");
+    let offset = 0;
+    for (;;) {
+      const lead = /^\s*/.exec(head)?.[0].length ?? 0;
+      const m = IMPORT_TYPE_RE.exec(head.slice(lead));
+      if (!m) break;
+      offset += lead + m[0].length;
+      head = head.slice(lead + m[0].length);
+    }
+    if (head.trim() !== "") {
+      const before = lines
+        .slice(0, start)
+        .join("\n")
+        .slice(0, offset + head.search(/\S/));
+      const i = before.split("\n").length - 1;
+      problems.push(
+        `${lineOf(i)}: "${source.split("\n")[i].trim()}" before the export; an entry uses import type only`,
+      );
+    }
+    // Inside the export: no value import, dynamic or required, in any field.
+    const runs = lines.findIndex((l, i) => i > start && /\bimport\b|\brequire\s*\(/.test(l));
+    if (runs >= 0) {
+      problems.push(
+        `${lineOf(runs)}: imports a value inside the entry; an entry is plain data and uses import type only`,
+      );
     }
   }
   return problems;
@@ -140,13 +212,14 @@ export function checkSources(root) {
 /**
  * R1, the data half: each entry's fields, against its file name and the other entries.
  * @param {Listed[]} listed
+ * @param {readonly string[]} kinds the keys of `KIND_LABELS` in changelog-data.ts
  */
-export function checkEntries(listed) {
+export function checkEntries(listed, kinds) {
   const problems = [];
   /** @type {Map<string, string>} */
   const slugs = new Map();
   for (const { file, entry } of listed) {
-    const m = /^(\d{4}-\d{2}-\d{2})-\d{2}-(.+)\.ts$/.exec(file);
+    const name = parseEntryFileName(file);
     const at = `changelog/entries/${file}`;
     if (!entry || typeof entry !== "object") {
       problems.push(
@@ -154,29 +227,42 @@ export function checkEntries(listed) {
       );
       continue;
     }
-    if (entry.slug !== m?.[2]) problems.push(`${at}: slug "${entry.slug}" is not "${m?.[2]}"`);
+    if (entry.slug !== name?.slug)
+      problems.push(`${at}: slug "${entry.slug}" is not "${name?.slug}"`);
     const other = slugs.get(entry.slug);
     if (other) problems.push(`${at}: slug "${entry.slug}" is also the slug of ${other}`);
     slugs.set(entry.slug, `changelog/entries/${file}`);
-    if (entry.date !== m?.[1]) problems.push(`${at}: date "${entry.date}" is not "${m?.[1]}"`);
+    if (entry.date !== name?.date)
+      problems.push(`${at}: date "${entry.date}" is not "${name?.date}"`);
     else if (!isCalendarDate(entry.date)) problems.push(`${at}: date "${entry.date}" is no day`);
-    if (!KINDS.includes(entry.kind))
-      problems.push(`${at}: kind "${entry.kind}" is not one of ${KINDS.join(", ")}`);
+    if (!kinds.includes(entry.kind))
+      problems.push(`${at}: kind "${entry.kind}" is not one of ${kinds.join(", ")}`);
     if (typeof entry.title !== "string" || entry.title.trim() === "")
       problems.push(`${at}: title is blank`);
+    else if (LINE_BREAK_RE.test(entry.title)) problems.push(`${at}: title holds a line break`);
     // Customer text: the readers are the users of the npm package.
-    const text = [entry.title, ...(Array.isArray(entry.body) ? entry.body : [])]
-      .filter((t) => typeof t === "string")
-      .join("\n");
-    const id = TRACKER_ID_RE.exec(text);
-    if (id) problems.push(`${at}: names the tracker id ${id[0]}; write what the reader can now do`);
-    if (text.includes(EM_DASH)) problems.push(`${at}: holds an em dash; use a period or a colon`);
+    const fields = /** @type {[string, unknown][]} */ ([
+      ["title", entry.title],
+      ["body", Array.isArray(entry.body) ? entry.body.join("\n") : ""],
+    ]);
+    for (const [field, value] of fields) {
+      if (typeof value !== "string") continue;
+      const id = TRACKER_ID_RE.exec(value);
+      if (id)
+        problems.push(
+          `${at}: ${field} names the tracker id ${id[0]}; write what the reader can now do`,
+        );
+      if (value.includes(EM_DASH))
+        problems.push(`${at}: ${field} holds an em dash; use a period or a colon`);
+    }
     const body = entry.body;
-    if (
-      !Array.isArray(body) ||
-      body.some((line) => typeof line !== "string" || line.includes("\n")) ||
-      body.join("").trim() === ""
-    ) {
+    if (!Array.isArray(body) || body.some((line) => typeof line !== "string")) {
+      problems.push(`${at}: body is not a list of strings (one string for each line of markdown)`);
+    } else if (body.some((line) => LINE_BREAK_RE.test(line))) {
+      problems.push(
+        `${at}: body has a line break inside one string; give each line its own string`,
+      );
+    } else if (body.join("").trim() === "") {
       problems.push(`${at}: body is blank (one string for each line of markdown)`);
     } else if (body[0].trim() === "" || body[body.length - 1].trim() === "") {
       problems.push(`${at}: body starts or ends with a blank line`);
@@ -260,14 +346,14 @@ export function strayChangelogs(root) {
       for (const d of readdirSync(dir, { withFileTypes: true })) {
         if (d.isDirectory()) {
           if (!WALK_SKIP.has(d.name)) walk(join(dir, d.name));
-        } else files.push(relative(root, join(dir, d.name)));
+        } else files.push(relative(root, join(dir, d.name)).split(sep).join("/"));
       }
     };
     walk(root);
   }
   const allowed = new Set(Object.values(RENDERED));
+  // Git paths stay as written: a backslash is a character of a POSIX name, never a separator.
   return files
-    .map((f) => f.split("\\").join("/"))
     .filter((f) => CHANGELOG_NAME_RE.test(basename(f)) && !allowed.has(f))
     .filter((f) => existsSync(join(root, f)))
     .sort();
@@ -284,13 +370,13 @@ export function indexIsTracked(root) {
 }
 
 /**
- * The two markdown files as the entries render them.
- * @param {Listed[]} listed
+ * The two markdown files as the entries render them, by the root's own renderer.
+ * @param {Loaded} loaded
  * @param {Release[]} releases
  * @param {{ unreleased?: boolean }} [options]
  */
-export async function renderFiles(listed, releases, { unreleased = false } = {}) {
-  const { buildChangelogMd } = await dataModule();
+export function renderFiles({ data, listed }, releases, { unreleased = false } = {}) {
+  const { buildChangelogMd } = data;
   return Object.fromEntries(
     Object.entries(RENDERED).map(([file, path]) => [
       path,
@@ -308,30 +394,38 @@ function writeAtomic(path, text) {
 }
 
 /**
+ * @typedef {Awaited<ReturnType<typeof dataModule>>} Data
+ * @typedef {{ data: Data, listed: Listed[], releases: Release[], problems: string[] }} Loaded
+ */
+
+/**
  * Entries and releases, or the problems that stop a render.
  * @param {string} root
+ * @returns {Promise<Loaded>}
  */
 async function load(root) {
+  /** @param {string[]} problems @returns {Loaded} */
+  const fail = (problems) => ({
+    data: /** @type {Data} */ ({}),
+    listed: [],
+    releases: [],
+    problems,
+  });
   if (indexIsTracked(root)) {
     // Refused before the index is written: a tracked index is a file a pull request edits.
-    const problem = `${INDEX_FILE} is generated and gitignored: git rm --cached ${INDEX_FILE}`;
-    return { listed: [], releases: [], problems: [problem] };
+    return fail([`${INDEX_FILE} is generated and gitignored: git rm --cached ${INDEX_FILE}`]);
   }
-  const sourceProblems = existsSync(paths(root).entriesDir) ? checkSources(root) : [];
-  if (sourceProblems.length > 0) return { listed: [], releases: [], problems: sourceProblems };
-  /** @type {Listed[]} */
-  let listed;
   try {
-    listed = await loadEntries(root);
+    const sourceProblems = existsSync(paths(root).entriesDir) ? checkSources(root) : [];
+    if (sourceProblems.length > 0) return fail(sourceProblems);
+    const listed = await loadEntries(root);
+    const data = await dataModule(root);
+    const { releases, problems } = loadReleases(root, listed);
+    const kinds = Object.keys(data.KIND_LABELS);
+    return { data, listed, releases, problems: [...checkEntries(listed, kinds), ...problems] };
   } catch (err) {
-    return {
-      listed: [],
-      releases: [],
-      problems: [err instanceof Error ? err.message : String(err)],
-    };
+    return fail([err instanceof Error ? err.message : String(err)]);
   }
-  const { releases, problems } = loadReleases(root, listed);
-  return { listed, releases, problems: [...checkEntries(listed), ...problems] };
 }
 
 /**
@@ -339,9 +433,18 @@ async function load(root) {
  * @param {string} [root]
  */
 export async function checkRepo(root = ROOT) {
-  const { listed, releases, problems } = await load(root);
+  return (await checkLoaded(root)).problems;
+}
+
+/**
+ * The check of a root, with what it loaded.
+ * @param {string} root
+ */
+async function checkLoaded(root) {
+  const loaded = await load(root);
+  const problems = [...loaded.problems];
   if (problems.length === 0) {
-    const files = await renderFiles(listed, releases);
+    const files = renderFiles(loaded, loaded.releases);
     for (const [path, text] of Object.entries(files)) {
       const full = join(root, path);
       const now = existsSync(full) ? readFileSync(full, "utf8") : null;
@@ -352,7 +455,7 @@ export async function checkRepo(root = ROOT) {
   for (const f of strayChangelogs(root)) {
     problems.push(`${f} is a hand-kept changelog: ${GENERATE_HINT}, and delete ${f}`);
   }
-  return problems;
+  return { loaded, problems };
 }
 
 /**
@@ -360,9 +463,9 @@ export async function checkRepo(root = ROOT) {
  * @param {string} [root]
  */
 export async function generate(root = ROOT) {
-  const { listed, releases, problems } = await load(root);
-  if (problems.length > 0) return problems;
-  const files = await renderFiles(listed, releases);
+  const loaded = await load(root);
+  if (loaded.problems.length > 0) return loaded.problems;
+  const files = renderFiles(loaded, loaded.releases);
   for (const [path, text] of Object.entries(files)) writeAtomic(join(root, path), text);
   return [];
 }
@@ -372,9 +475,9 @@ export async function generate(root = ROOT) {
  * @param {string} [root]
  */
 export async function preview(root = ROOT) {
-  const { listed, releases, problems } = await load(root);
-  if (problems.length > 0) return { text: "", problems };
-  const files = await renderFiles(listed, releases, { unreleased: true });
+  const loaded = await load(root);
+  if (loaded.problems.length > 0) return { text: "", problems: loaded.problems };
+  const files = renderFiles(loaded, loaded.releases, { unreleased: true });
   return { text: files[RENDERED.docs], problems: [] };
 }
 
@@ -387,7 +490,8 @@ export async function preview(root = ROOT) {
 export async function addRelease(root, version, date) {
   if (!VERSION_RE.test(version)) return [`the version "${version}" is not <major>.<minor>.<patch>`];
   if (!isCalendarDate(date)) return [`the date "${date}" is not a calendar date YYYY-MM-DD`];
-  const { listed, releases, problems } = await load(root);
+  const loaded = await load(root);
+  const { listed, releases, problems } = loaded;
   if (problems.length > 0) return problems;
   if (releases.some((r) => r.version === version)) return [`${version} is already released`];
   const newest = releases.reduce(
@@ -403,7 +507,7 @@ export async function addRelease(root, version, date) {
   const next = [{ version, date, entries: open }, ...releases];
   // The markdown first and the release list last, each replaced whole: a failure between the
   // writes leaves a release that a rerun of the same command, with the same date, completes.
-  const files = await renderFiles(listed, next);
+  const files = renderFiles(loaded, next);
   try {
     for (const [path, text] of Object.entries(files)) writeAtomic(join(root, path), text);
     writeAtomic(paths(root).releasesPath, formatReleases(next));
@@ -416,16 +520,22 @@ export async function addRelease(root, version, date) {
 }
 
 /**
- * `changelog/releases.json` in the layout biome formats it.
+ * `changelog/releases.json` in the layout biome keeps: each release an expanded object, its
+ * `entries` on one line when that line fits the width, else one entry a line.
  * @param {Release[]} releases
  */
 export function formatReleases(releases) {
+  const entries = (/** @type {readonly string[]} */ ids) => {
+    const inline = `    "entries": [${ids.map((e) => JSON.stringify(e)).join(", ")}]`;
+    if (inline.length <= LINE_WIDTH) return inline;
+    return `    "entries": [\n${ids.map((e) => `      ${JSON.stringify(e)}`).join(",\n")}\n    ]`;
+  };
   const one = (/** @type {Release} */ r) =>
     [
       "  {",
       `    "version": ${JSON.stringify(r.version)},`,
       `    "date": ${JSON.stringify(r.date)},`,
-      `    "entries": [${r.entries.length === 0 ? "" : `\n${r.entries.map((e) => `      ${JSON.stringify(e)}`).join(",\n")}\n    `}]`,
+      entries(r.entries),
       "  }",
     ].join("\n");
   return `[\n${releases.map(one).join(",\n")}\n]\n`;
@@ -439,9 +549,8 @@ export function formatReleases(releases) {
 export async function checkRelease(root, tag) {
   const m = /^v(.+)$/.exec(tag);
   if (!m || !VERSION_RE.test(m[1])) return [`the tag "${tag}" is not v<version>`];
-  const problems = await checkRepo(root);
-  const { releases } = await load(root);
-  if (!releases.some((r) => r.version === m[1])) {
+  const { loaded, problems } = await checkLoaded(root);
+  if (loaded.problems.length === 0 && !loaded.releases.some((r) => r.version === m[1])) {
     problems.push(`the changelog has no release ${m[1]}: run pnpm changelog release ${m[1]} first`);
   }
   return problems;

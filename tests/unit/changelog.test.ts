@@ -1,11 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { checkRepo } from "../../scripts/changelog.mjs";
+import { checkRepo, formatReleases } from "../../scripts/changelog.mjs";
 
 /**
  * The changelog commands, run as a maintainer runs them: `node scripts/changelog.mjs <command>`
@@ -28,15 +30,22 @@ const BASE_FILES: Record<string, string> = {
   "docs/changelog.md": "docs-changelog.md",
   "CHANGELOG.md": "root-changelog.md",
 };
-const COPIED = [
+/** The code under test, copied from this repository. */
+const CODE = [
   "scripts/changelog.mjs",
   "scripts/gen-changelog-index.mjs",
   "changelog/changelog-data.ts",
-  "changelog/releases.json",
-  "changelog/entries",
-  "CHANGELOG.md",
-  "docs/changelog.md",
 ];
+/**
+ * The starting state, frozen at the move: six entries, release 0.1.0 and the two rendered files.
+ * A later entry or release in this repository changes none of it; AC10 checks the live changelog.
+ */
+const START_DIR = join(REPO_ROOT, "tests/unit/fixtures/changelog-start");
+const START: Record<string, string> = {
+  "changelog/releases.json": "releases.json",
+  "CHANGELOG.md": "root-changelog.md",
+  "docs/changelog.md": "docs-changelog.md",
+};
 
 function git(root: string, ...args: string[]): string {
   return execFileSync("git", args, {
@@ -52,12 +61,23 @@ function git(root: string, ...args: string[]): string {
   });
 }
 
-/** A git checkout of the starting state: today's entries, release 0.1.0 and current files. */
+/** A git checkout of the starting state: the six entries, release 0.1.0 and the rendered files. */
 function checkout(): string {
   const root = mkdtempSync(join(tmpdir(), "brainfs-changelog-"));
-  for (const rel of COPIED) {
+  for (const rel of CODE) {
     mkdirSync(dirname(join(root, rel)), { recursive: true });
-    cpSync(join(REPO_ROOT, rel), join(root, rel), { recursive: true });
+    cpSync(join(REPO_ROOT, rel), join(root, rel));
+  }
+  for (const [rel, fixture] of Object.entries(START)) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    cpSync(join(START_DIR, fixture), join(root, rel));
+  }
+  mkdirSync(join(root, "changelog/entries"));
+  for (const name of readdirSync(join(START_DIR, "entries"))) {
+    cpSync(
+      join(START_DIR, "entries", name),
+      join(root, "changelog/entries", name.replace(/\.txt$/, "")),
+    );
   }
   writeFileSync(join(root, "package.json"), '{ "type": "module" }\n');
   writeFileSync(
@@ -208,6 +228,99 @@ describe("J1: an entry file", () => {
     expect(r.err).toContain('slug "install-from-npm" is also the slug of');
     expect(r.err).toContain("changelog/entries/2026-12-10-02-install-from-npm.ts");
   });
+
+  const source = entrySource(FASTER);
+  const IMPORT = 'import type { ChangelogEntry } from "../changelog-data.ts";';
+  const BODY =
+    '    "**Mounts start faster.** `brainfs mount` opens a workspace in under one second.",';
+  it.each<[string, string, string[] | null]>([
+    [
+      "the word satisfies in a body line",
+      source.replace("opens a workspace", "satisfies a mount"),
+      null,
+    ],
+    [
+      "an import type over three lines",
+      source.replace(IMPORT, 'import type {\n  ChangelogEntry,\n} from "../changelog-data.ts";'),
+      null,
+    ],
+    ["line ends CRLF", source.replace(/\n/g, "\r\n"), null],
+    [
+      "a value import after an import type on one line",
+      source.replace(IMPORT, `${IMPORT} import "node:fs";`),
+      [":1:", "import type only"],
+    ],
+    [
+      "a dynamic import in a body line",
+      source.replace(BODY, `${BODY}\n    (await import("node:path")).sep,`),
+      [":10:", "imports a value"],
+    ],
+    [
+      "a second satisfies after the export",
+      source.replace(
+        "} satisfies ChangelogEntry;",
+        "} satisfies ChangelogEntry;\nconst x = {} satisfies object;\nexport { x };",
+      ),
+      ["satisfies ChangelogEntry"],
+    ],
+    [
+      "a CR then a heading in one body line",
+      source.replace(BODY, '    "**A.** b.\\r## Unreleased",'),
+      ["body has a line break"],
+    ],
+    [
+      "an LF in one body line",
+      source.replace(BODY, '    "**A.** b.\\nmore",'),
+      ["body has a line break"],
+    ],
+    [
+      "a blank first body line",
+      source.replace(BODY, `    "",\n${BODY}`),
+      ["body starts or ends with a blank line"],
+    ],
+    [
+      "a tracker id in the title",
+      source.replace('"Mounts start faster"', '"Mounts start faster (BFS-38)"'),
+      ["title names the tracker id BFS-38"],
+    ],
+    [
+      "a tracker id in the body",
+      source.replace("opens a workspace", "opens a workspace (BFS-38)"),
+      ["body names the tracker id BFS-38"],
+    ],
+  ])("R1: an entry source with %s", (_case, text, words) => {
+    const root = checkout();
+    write(root, `changelog/entries/${FASTER}`, text);
+    const r = run(root, "check");
+    if (words === null) {
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+      return;
+    }
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`changelog/entries/${FASTER}`);
+    for (const w of words) expect(r.err).toContain(w);
+  });
+
+  it.each<[string, (root: string, name: string) => void]>([
+    ["a folder", (root, name) => mkdirSync(join(root, "changelog/entries", name))],
+    [
+      "a link to no file",
+      (root, name) => symlinkSync(join(root, "gone.ts"), join(root, "changelog/entries", name)),
+    ],
+  ])("R2: %s under an entry name is named with the pattern, not crashed on", (_kind, make) => {
+    const root = checkout();
+    const name = "2026-12-11-01-nested.ts";
+    make(root, name);
+    for (const command of ["check", "generate", "preview"]) {
+      const r = run(root, command);
+      expect(r.code, command).toBe(1);
+      expect(r.err).toContain(name);
+      expect(r.err).toContain("<YYYY-MM-DD>-<nn>-<slug>.ts");
+      expect(r.err).not.toContain("EISDIR");
+      expect(r.err).not.toContain("ENOENT");
+    }
+  });
 });
 
 describe("J1: the rendered files", () => {
@@ -263,6 +376,36 @@ describe("J1: the rendered files", () => {
     const heads = [...docs.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
     expect(heads).toEqual(["0.1.10 (2026-12-06)", "0.1.1 (2026-12-06)", "0.1.0 (2026-12-06)"]);
   });
+
+  it("R3: version parts past 2^53 compare as whole numbers", () => {
+    const root = checkout();
+    // Both parts are the same Number: only a whole-number compare orders them.
+    expect(Number("9007199254740993")).toBe(Number("9007199254740992"));
+    write(
+      root,
+      "changelog/releases.json",
+      JSON.stringify([
+        {
+          version: "0.1.9007199254740992",
+          date: "2026-12-06",
+          entries: ["2026-12-10-01-braingrid-scope"],
+        },
+        {
+          version: "0.1.9007199254740993",
+          date: "2026-12-06",
+          entries: ["2026-12-10-02-install-from-npm"],
+        },
+        ...releases(root),
+      ]),
+    );
+    expect(run(root, "generate").code).toBe(0);
+    const heads = [...read(root, "docs/changelog.md").matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+    expect(heads).toEqual([
+      "0.1.9007199254740993 (2026-12-06)",
+      "0.1.9007199254740992 (2026-12-06)",
+      "0.1.0 (2026-12-06)",
+    ]);
+  });
 });
 
 describe("J1: an unreleased entry", () => {
@@ -317,8 +460,17 @@ describe("J1: the check", () => {
       "2: edits the body of the 0.1.0 entry and runs generate",
       (r) => {
         const file = "changelog/entries/2026-12-06-01-shared-workspace.ts";
-        write(r, file, read(r, file).replace("Share one persistent", "Share one lasting"));
+        const was = "persistent workspace across AI turns and cloud sandboxes with";
+        const is = "lasting workspace across AI turns and cloud sandboxes with";
+        const source = read(r, file);
+        // The title holds the same words without "with": only the body line changes.
+        expect(source.split(was)).toHaveLength(2);
+        write(r, file, source.replace(was, is));
         expect(run(r, "generate").code).toBe(0);
+        for (const md of ["CHANGELOG.md", "docs/changelog.md"]) {
+          expect(read(r, md), md).toContain(`Share one ${is}`);
+          expect(read(r, md), md).not.toContain(was);
+        }
       },
       null,
     ],
@@ -433,6 +585,22 @@ describe("J1: the check", () => {
     expect(await checkRepo(root)).toEqual([expect.stringContaining("docs/HISTORY.md")]);
   });
 
+  it("R5: a changelog file is found under any name, tracked or untracked, and never when ignored", () => {
+    const root = checkout();
+    const tracked = ["docs/a\\b/NEWS.md", 'docs/\u00fc "q"/CHANGES.md', "docs/x\ny/HISTORY.md"];
+    for (const f of tracked) write(root, f, "# x\n");
+    git(root, "add", "-A");
+    write(root, "docs/untracked/RELEASES.md", "# x\n");
+    write(root, ".gitignore", `${read(root, ".gitignore")}scratch/\n`);
+    write(root, "scratch/NEWS.md", "# x\n");
+    const r = run(root, "check");
+    expect(r.code).toBe(1);
+    for (const f of [...tracked, "docs/untracked/RELEASES.md"]) {
+      expect(r.err).toContain(`- ${f} is a hand-kept changelog`);
+    }
+    expect(r.err).not.toContain("scratch/NEWS.md");
+  });
+
   it("BFS-38 AC10: the repository's own changelog passes the check", async () => {
     expect(await checkRepo(REPO_ROOT)).toEqual([]);
   });
@@ -529,6 +697,60 @@ describe("J2: a release", () => {
     expect(status(root)).toBe("");
   });
 
+  it("R6: a release with no --date is dated today in UTC", () => {
+    const root = checkout();
+    const before = new Date().toISOString().slice(0, 10);
+    expect(run(root, "release", "0.2.0").code).toBe(0);
+    const after = new Date().toISOString().slice(0, 10);
+    expect([before, after]).toContain(releases(root)[0].date);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "R6: a write that fails part way exits 1 with the rerun, and the rerun completes",
+    () => {
+      const root = checkout();
+      expect(run(root, "generate").code).toBe(0);
+      // The release list's folder takes no new file: the markdown writes, the release list fails.
+      chmodSync(join(root, "changelog"), 0o555);
+      const r = (() => {
+        try {
+          return run(root, "release", "0.2.0", "--date", "2026-12-20");
+        } finally {
+          chmodSync(join(root, "changelog"), 0o755);
+        }
+      })();
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("the release stopped part way");
+      expect(r.err).toContain("rerun pnpm changelog release 0.2.0 --date 2026-12-20");
+      expect(read(root, "docs/changelog.md")).toContain("## 0.2.0 (2026-12-20)");
+      expect(releases(root).map((x) => x.version)).toEqual(["0.1.0"]);
+      expect(run(root, "release", "0.2.0", "--date", "2026-12-20").code).toBe(0);
+      expect(run(root, "check").code).toBe(0);
+    },
+  );
+
+  it("R6: the release list is written in the layout biome keeps", () => {
+    const long = Array.from({ length: 4 }, (_, i) => `2026-12-1${i}-01-an-entry-with-a-long-name`);
+    for (const list of [
+      [{ version: "0.1.0", date: "2026-12-06", entries: ["2026-12-06-01-shared-workspace"] }],
+      [
+        { version: "0.3.0", date: "2026-12-30", entries: long },
+        { version: "0.2.0", date: "2026-12-20", entries: ["2026-12-10-02-a", "2026-12-10-01-b"] },
+        { version: "0.1.0", date: "2026-12-06", entries: ["2026-12-06-01-shared-workspace"] },
+      ],
+    ]) {
+      const text = formatReleases(list);
+      const biome = spawnSync(
+        join(REPO_ROOT, "node_modules/.bin/biome"),
+        ["format", "--stdin-file-path=changelog/releases.json"],
+        { cwd: REPO_ROOT, input: text, encoding: "utf8" },
+      );
+      expect(biome.status).toBe(0);
+      expect(biome.stdout).toBe(text);
+    }
+    expect(read(REPO_ROOT, "changelog/releases.json")).toBe(formatReleases(releases(REPO_ROOT)));
+  });
+
   it("R6: a rerun completes a release whose release list was not written", () => {
     const root = checkout();
     expect(run(root, "release", "0.2.0", "--date", "2026-12-20").code).toBe(0);
@@ -600,10 +822,10 @@ describe("the contributor docs", () => {
     ]) {
       expect(text, words).toContain(words);
     }
-    const at = text.search(/never edit/i);
-    expect(at).toBeGreaterThanOrEqual(0);
+    // The paragraph that says "never edit" names each generated file itself.
+    const never = text.split(/\n\s*\n/).find((p) => /never edit/i.test(p)) ?? "";
     for (const file of ["CHANGELOG.md", "docs/changelog.md", "changelog/index.generated.ts"]) {
-      expect(text.slice(at), file).toContain(file);
+      expect(never, file).toContain(file);
     }
   });
 });

@@ -161,6 +161,18 @@ export function checkIndex(entryFileNames, indexText) {
       }
     }
   }
+  // The file names the commands pair with each entry: the same list, in the same order. Checked
+  // last, when the exported array is otherwise sound, so one stale index reports one problem.
+  const filesArray = /GENERATED_CHANGELOG_FILES:[^=]*=\s*\[([^\]]*)\]/.exec(indexText)?.[1];
+  const files = [...(filesArray ?? "").matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+  if (
+    problems.length === 0 &&
+    (filesArray === undefined || files.join("\n") !== listed.join("\n"))
+  ) {
+    problems.push(
+      `the index's GENERATED_CHANGELOG_FILES does not name its entries in order (${REGENERATE_HINT})`,
+    );
+  }
   return problems;
 }
 
