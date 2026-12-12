@@ -443,6 +443,14 @@ describe("J1: an entry file", () => {
       [":1:", "plain data"],
     ],
     [
+      "a Unicode escape in an import alias",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as Cat\u00e9gorie, ChangelogFile as F\u{e9} } from "../changelog-data.ts";`,
+      ),
+      null,
+    ],
+    [
       "a require call in a body line",
       source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
       [":10:", "plain data"],

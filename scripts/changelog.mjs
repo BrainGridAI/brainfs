@@ -121,6 +121,12 @@ export async function loadEntries(root) {
 }
 
 const PLAIN = "an entry is plain data: strings, lists of strings, and + between strings";
+/** A `\uXXXX` or `\u{X...}` escape, which an ECMAScript identifier may spell a letter with. */
+const ESCAPE = String.raw`\\u(?:[0-9A-Fa-f]{4}|\{[0-9A-Fa-f]{1,6}\})`;
+const IDENTIFIER_RE = new RegExp(
+  String.raw`^(?:[\p{ID_Start}$_]|${ESCAPE})(?:[\p{ID_Continue}$‌‍]|${ESCAPE})*`,
+  "u",
+);
 
 /**
  * R1, the source half, as a grammar. An entry file is `import type` statements, then
@@ -158,8 +164,8 @@ export function entrySourceProblem(source) {
   };
   const word = () => {
     skip();
-    // An identifier as ECMAScript defines it, Unicode letters included.
-    return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/u.exec(source.slice(i))?.[0] ?? "";
+    // An identifier as ECMAScript defines it: Unicode letters, and `\u` escapes of them.
+    return IDENTIFIER_RE.exec(source.slice(i))?.[0] ?? "";
   };
   const here = () => {
     skip();
