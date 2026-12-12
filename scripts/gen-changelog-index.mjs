@@ -173,6 +173,10 @@ export function checkIndex(entryFileNames, indexText) {
       `the index's GENERATED_CHANGELOG_FILES does not name its entries in order (${REGENERATE_HINT})`,
     );
   }
+  // Last, the whole text: any other edit (a renamed export, a `.reverse()`) is not the generator's.
+  if (problems.length === 0 && indexText !== renderIndex(sortEntryFiles(entryFileNames))) {
+    problems.push(`the index is not the text the generator writes (${REGENERATE_HINT})`);
+  }
   return problems;
 }
 

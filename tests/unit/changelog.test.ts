@@ -288,6 +288,37 @@ describe("J1: an entry file", () => {
       source.replace("opens a workspace", "opens a workspace (BFS-38)"),
       ["body names the tracker id BFS-38"],
     ],
+    [
+      "a value import inside a template's code",
+      source.replace('"Mounts start faster"', "`Path $" + '{(await import("node:path")).sep}`'),
+      [":6:", "imports a value"],
+    ],
+    [
+      "a satisfies inside a template's code",
+      source.replace('"Mounts start faster"', "`Mounts $" + "{1 satisfies number}`"),
+      [":6:", "a second satisfies"],
+    ],
+    [
+      "the word import in a regular expression",
+      source.replace('"Mounts start faster"', '"Mounts import fast".replace(/import/g, "start")'),
+      null,
+    ],
+    [
+      "a single-quoted import type with no semicolon",
+      source.replace(IMPORT, "import type { ChangelogEntry } from '../changelog-data.ts'"),
+      null,
+    ],
+    ["a title over two lines", source.replace('"Mounts start faster"', '"Mounts\\nstart"'), null],
+    [
+      "a line of code after the default export",
+      source.replace("} satisfies ChangelogEntry;", "} satisfies ChangelogEntry;\nconst x = 1;"),
+      [':12: "const x = 1;" is code after the default export'],
+    ],
+    [
+      "a wrong slug and a blank title together",
+      source.replace('"faster-mounts"', '"quick-mounts"').replace('"Mounts start faster"', '""'),
+      ['slug "quick-mounts" is not "faster-mounts"', "title is blank"],
+    ],
   ])("R1: an entry source with %s", (_case, text, words) => {
     const root = checkout();
     write(root, `changelog/entries/${FASTER}`, text);
@@ -300,6 +331,8 @@ describe("J1: an entry file", () => {
     expect(r.code).toBe(1);
     expect(r.err).toContain(`changelog/entries/${FASTER}`);
     for (const w of words) expect(r.err).toContain(w);
+    if (words.some((w) => w.includes("code after")))
+      expect(r.err).not.toContain("second satisfies");
   });
 
   it.each<[string, (root: string, name: string) => void]>([
@@ -836,6 +869,10 @@ describe("the contributor docs", () => {
     ]) {
       expect(text, words).toContain(words);
     }
+    // The docs define the fields and the kinds, not only name them.
+    const prose = text.replace(/\s+/g, " ");
+    expect(prose).toMatch(/fields `slug`, `kind`, `title`, `date`,? (and )?`body`/);
+    expect(prose).toContain("`kind` is `feature`, `improvement` or `fix`");
     // The paragraph that says "never edit" names each generated file itself.
     const never = text.split(/\n\s*\n/).find((p) => /never edit/i.test(p)) ?? "";
     for (const file of ["CHANGELOG.md", "docs/changelog.md", "changelog/index.generated.ts"]) {

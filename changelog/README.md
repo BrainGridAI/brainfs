@@ -15,7 +15,8 @@ Add one file to `changelog/entries/`, named `<YYYY-MM-DD>-<nn>-<slug>.ts`:
 - `<nn>`: `01`, or the next free number for that day. Within a day, a higher number shows first.
 - `<slug>`: lowercase kebab-case, unique across all entries.
 
-The file default-exports one entry and ends with `} satisfies ChangelogEntry;`:
+The file default-exports one entry with the fields `slug`, `kind`, `title`, `date` and `body`,
+and ends with `} satisfies ChangelogEntry;`:
 
 ```ts
 import type { ChangelogEntry } from "../changelog-data.ts";

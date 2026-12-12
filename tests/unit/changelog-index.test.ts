@@ -1,4 +1,7 @@
+import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -86,6 +89,32 @@ describe("the generated list of entries", () => {
     expect(() => orderOf(["2026-12-07-01-zeta.ts", bad])).toThrow("<YYYY-MM-DD>-<nn>-<slug>.ts");
   });
 
+  it.each([
+    ["pnpm gen:changelog", [], 1],
+    ["the --lenient run", ["--lenient"], 0],
+  ])("R2: %s on a misnamed entry, as a command", (_run, flags, code) => {
+    const root = mkdtempSync(join(tmpdir(), "brainfs-changelog-gen-"));
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "changelog/entries"), { recursive: true });
+    copyFileSync(
+      join(REPO_ROOT, "scripts/gen-changelog-index.mjs"),
+      join(root, "scripts/gen-changelog-index.mjs"),
+    );
+    writeFileSync(join(root, "package.json"), '{ "type": "module" }\n');
+    writeFileSync(join(root, "changelog/entries/2026-12-07-01-zeta.ts"), entry("zeta"));
+    writeFileSync(join(root, "changelog/entries/2026-12-07-01-Bad.ts"), entry("bad"));
+    const r = spawnSync(process.execPath, ["scripts/gen-changelog-index.mjs", ...flags], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(r.status).toBe(code);
+    expect(r.stderr).toContain("2026-12-07-01-Bad.ts");
+    expect(r.stderr).toContain("<YYYY-MM-DD>-<nn>-<slug>.ts");
+    const index = join(root, "changelog/index.generated.ts");
+    if (code === 1) expect(existsSync(index)).toBe(false);
+    else expect(readFileSync(index, "utf8")).toContain("2026-12-07-01-zeta.ts");
+  });
+
   it("R2: a link in the entries folder is refused, even under an entry name", () => {
     const paths = scratch();
     writeFileSync(join(paths.entriesDir, "2026-12-07-01-zeta.ts"), entry("zeta"));
@@ -161,6 +190,20 @@ describe("checkIndex", () => {
     ]) {
       expect(checkIndex([A, B], bad)).toEqual([
         expect.stringContaining("GENERATED_CHANGELOG_FILES does not name its entries in order"),
+      ]);
+    }
+  });
+
+  it("R2: any other edit of the index text is refused", () => {
+    const good = renderIndex([A, B]);
+    for (const bad of [
+      good.replace("GENERATED_CHANGELOG_FILES", "NO_GENERATED_CHANGELOG_FILES"),
+      good.replace(/\];\n$/, "].reverse();\n"),
+      `${good}export const EXTRA = 1;\n`,
+    ]) {
+      expect(bad).not.toBe(good);
+      expect(checkIndex([A, B], bad)).toEqual([
+        expect.stringContaining("not the text the generator writes"),
       ]);
     }
   });

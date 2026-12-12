@@ -101,41 +101,115 @@ export async function loadEntries(root) {
   }));
 }
 
+/** Words after which a `/` starts a regular expression, never a division. */
+const REGEX_AFTER_WORD = new Set(
+  "return typeof case do else in of new delete void throw instanceof yield await".split(" "),
+);
+
 /**
- * The source with the text of every string literal and comment blanked to spaces. Quotes and line
- * breaks stay, so line numbers and the code around the strings stay where they were. Customer text
- * in a body line is then never read as code.
+ * The source with the text of every string, template, regular expression and comment blanked to
+ * spaces. Quotes, slashes, line breaks and the code inside a template's `${...}` stay, so line
+ * numbers stay where they were, customer text is never read as code, and code inside a template
+ * is. Every character of the source gives one character of the result.
  * @param {string} source
  */
 export function codeOnly(source) {
   let out = "";
-  for (let i = 0; i < source.length; i++) {
-    const c = source[i];
-    if (c === '"' || c === "'" || c === "`") {
-      out += c;
-      for (i++; i < source.length && source[i] !== c; i++) {
-        if (source[i] === "\\") {
-          out += " ";
-          i++;
-        }
-        out += source[i] === "\n" ? "\n" : " ";
+  let i = 0;
+  const blank = (/** @type {string} */ c) => (c === "\n" ? "\n" : " ");
+  const escaped = () => {
+    out += " ";
+    i++;
+    if (i < source.length) out += blank(source[i++]);
+  };
+  const quoted = (/** @type {string} */ q) => {
+    out += q;
+    i++;
+    while (i < source.length && source[i] !== q && source[i] !== "\n") {
+      if (source[i] === "\\") escaped();
+      else out += blank(source[i++]);
+    }
+    if (source[i] === q) out += source[i++];
+  };
+  const regex = () => {
+    out += "/";
+    i++;
+    let inClass = false;
+    while (i < source.length && source[i] !== "\n") {
+      const c = source[i];
+      if (c === "\\") {
+        escaped();
+        continue;
       }
-      if (i < source.length) out += c;
-    } else if (c === "/" && source[i + 1] === "/") {
-      for (; i < source.length && source[i] !== "\n"; i++) out += " ";
-      i--;
-    } else if (c === "/" && source[i + 1] === "*") {
-      const close = source.indexOf("*/", i + 2);
-      const stop = close < 0 ? source.length : close + 2;
-      for (; i < stop; i++) out += source[i] === "\n" ? "\n" : " ";
-      i--;
-    } else out += c;
-  }
+      if (c === "/" && !inClass) break;
+      if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      out += " ";
+      i++;
+    }
+    if (source[i] === "/") out += source[i++];
+  };
+  const template = () => {
+    out += "`";
+    i++;
+    while (i < source.length && source[i] !== "`") {
+      if (source[i] === "\\") escaped();
+      else if (source[i] === "$" && source[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        code(true);
+        if (i < source.length) out += source[i++];
+      } else out += blank(source[i++]);
+    }
+    if (source[i] === "`") out += source[i++];
+  };
+  /** Code to the end, or, inside a template, to the `}` that closes its `${`. */
+  const code = (/** @type {boolean} */ inTemplate) => {
+    let depth = 0;
+    let prev = "";
+    let word = "";
+    while (i < source.length) {
+      const c = source[i];
+      if (c === "}" && inTemplate && depth === 0) return;
+      if (c === '"' || c === "'") quoted(c);
+      else if (c === "`") template();
+      else if (c === "/" && source[i + 1] === "/") {
+        while (i < source.length && source[i] !== "\n") out += blank(source[i++]);
+        continue;
+      } else if (c === "/" && source[i + 1] === "*") {
+        const close = source.indexOf("*/", i + 2);
+        const stop = close < 0 ? source.length : close + 2;
+        while (i < stop) out += blank(source[i++]);
+        continue;
+      } else if (
+        c === "/" &&
+        (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev) || REGEX_AFTER_WORD.has(word))
+      )
+        regex();
+      else {
+        if (c === "{") depth++;
+        else if (c === "}") depth--;
+        out += c;
+        i++;
+        if (/\s/.test(c)) continue;
+        word = /[\w$]/.test(c) ? (/[\w$]/.test(prev) ? word : "") + c : "";
+        prev = c;
+        continue;
+      }
+      prev = c;
+      word = "";
+    }
+  };
+  code(false);
   return out;
 }
 
-/** An `import type` statement, over one line or several, in code whose strings are blanked. */
-const IMPORT_TYPE_RE = /^import\s+type\s+(?:\{[^}]*\}|[A-Za-z_$][\w$]*)\s+from\s+"[^"\n]*"\s*;/;
+/**
+ * An `import type` statement, over one line or several, in code whose strings are blanked: a
+ * named, default or namespace form, either quote, and an optional semicolon.
+ */
+const IMPORT_TYPE_RE =
+  /^import\s+type\s+(?:\{[^}]*\}|[A-Za-z_$][\w$]*|\*\s*as\s+[A-Za-z_$][\w$]*)\s*from\s*(["'])[^"'\n]*\1[ \t]*;?(?=\s|$)/;
 
 /**
  * R1, the source half: each entry file is `import type` statements, then one `export default {`
@@ -154,51 +228,53 @@ export function checkSources(root) {
   for (const file of files) {
     const at = `changelog/entries/${file}`;
     const source = readFileSync(join(entriesDir, file), "utf8").replace(/\r\n/g, "\n");
+    const shown = source.split("\n");
     const lines = codeOnly(source).trimEnd().split("\n");
     const lineOf = (/** @type {number} */ i) => `${at}:${i + 1}`;
+    const quote = (/** @type {number} */ i) => `"${shown[i].trim()}"`;
     const start = lines.indexOf("export default {");
     if (start < 0 || lines.lastIndexOf("export default {") !== start) {
       problems.push(`${at}: needs one "export default {" line`);
       continue;
     }
-    const last = lines.length - 1;
-    if (lines[last] !== SATISFIES) {
-      problems.push(`${at}: does not end with "${SATISFIES}"`);
+    // The object's own lines are indented: its first unindented line closes it.
+    const close = lines.findIndex((l, i) => i > start && /^\S/.test(l));
+    if (close < 0) {
+      problems.push(`${at}: the default export has no closing line "${SATISFIES}"`);
+      continue;
     }
-    // After `export default {`, only the object's own indented lines and its closing line.
-    const early = lines.findIndex((l, i) => i > start && i < last && /^\S/.test(l));
-    if (early >= 0) {
+    if (lines[close] !== SATISFIES) {
       problems.push(
-        `${lineOf(early)}: "${lines[early].trim()}" is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
+        `${lineOf(close)}: the default export ends ${quote(close)}; end it with "${SATISFIES}"`,
       );
     }
-    const second = lines.findIndex((l, i) => i !== last && /\bsatisfies\b/.test(l));
+    const after = lines.findIndex((l, i) => i > close && l.trim() !== "");
+    if (after >= 0) {
+      problems.push(
+        `${lineOf(after)}: ${quote(after)} is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
+      );
+    }
+    const second = lines.findIndex((l, i) => i !== close && /\bsatisfies\b/.test(l));
     if (second >= 0) {
       problems.push(
         `${lineOf(second)}: a second satisfies; only the default export satisfies ChangelogEntry`,
       );
     }
     // Before the export: `import type` statements and blank space, nothing else.
-    let head = lines.slice(0, start).join("\n");
-    let offset = 0;
+    const header = lines.slice(0, start).join("\n");
+    let rest = header;
     for (;;) {
-      const lead = /^\s*/.exec(head)?.[0].length ?? 0;
-      const m = IMPORT_TYPE_RE.exec(head.slice(lead));
+      const lead = /^\s*/.exec(rest)?.[0].length ?? 0;
+      const m = IMPORT_TYPE_RE.exec(rest.slice(lead));
       if (!m) break;
-      offset += lead + m[0].length;
-      head = head.slice(lead + m[0].length);
+      rest = rest.slice(lead + m[0].length);
     }
-    if (head.trim() !== "") {
-      const before = lines
-        .slice(0, start)
-        .join("\n")
-        .slice(0, offset + head.search(/\S/));
-      const i = before.split("\n").length - 1;
-      problems.push(
-        `${lineOf(i)}: "${source.split("\n")[i].trim()}" before the export; an entry uses import type only`,
-      );
+    if (rest.trim() !== "") {
+      const offset = header.length - rest.length + rest.search(/\S/);
+      const i = header.slice(0, offset).split("\n").length - 1;
+      problems.push(`${lineOf(i)}: ${quote(i)} before the export; an entry uses import type only`);
     }
-    // Inside the export: no value import, dynamic or required, in any field.
+    // Inside the export, template code included: no value import, dynamic or required.
     const runs = lines.findIndex((l, i) => i > start && /\bimport\b|\brequire\s*\(/.test(l));
     if (runs >= 0) {
       problems.push(
@@ -239,7 +315,6 @@ export function checkEntries(listed, kinds) {
       problems.push(`${at}: kind "${entry.kind}" is not one of ${kinds.join(", ")}`);
     if (typeof entry.title !== "string" || entry.title.trim() === "")
       problems.push(`${at}: title is blank`);
-    else if (LINE_BREAK_RE.test(entry.title)) problems.push(`${at}: title holds a line break`);
     // Customer text: the readers are the users of the npm package.
     const fields = /** @type {[string, unknown][]} */ ([
       ["title", entry.title],
