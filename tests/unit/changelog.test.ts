@@ -578,6 +578,20 @@ describe("J1: the check", () => {
     for (const w of words) expect(r.err).toContain(w);
   });
 
+  it("R5: the check of another checkout renders with that checkout's renderer, and writes only its index", async () => {
+    const root = checkout();
+    const data = "changelog/changelog-data.ts";
+    write(root, data, read(root, data).replace('"# Changelog"', '"# Release notes"'));
+    const index = join(REPO_ROOT, "changelog/index.generated.ts");
+    const before = readFileSync(index, "utf8");
+    expect(await checkRepo(root)).toEqual([
+      expect.stringContaining("docs/changelog.md differs"),
+      expect.stringContaining("CHANGELOG.md differs"),
+    ]);
+    expect(readFileSync(index, "utf8")).toBe(before);
+    expect(existsSync(join(root, "changelog/index.generated.ts"))).toBe(true);
+  });
+
   it("R5: without git metadata, the check finds a changelog file on disk", async () => {
     const root = checkout();
     execFileSync("rm", ["-rf", join(root, ".git")]);
