@@ -20,6 +20,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import module from "node:module";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { generateChangelogIndex, parseEntryFileName, ROOT } from "./gen-changelog-index.mjs";
@@ -83,6 +84,62 @@ export function isCalendarDate(value) {
   return d.toISOString().slice(0, 10) === value;
 }
 
+/** @param {unknown} err */
+const errorText = (err) => (err instanceof Error ? err.message : String(err));
+
+/** The entries folders whose files may import nothing at run time. */
+const guardedDirs = new Set();
+
+/**
+ * R1: an entry imports nothing but types. Node erases an `import type` before the entry runs, so
+ * any import an entry file still makes at run time (static, dynamic, in any expression) is a value
+ * import. This resolve hook refuses it, so a package the release job never installs is named,
+ * never crashed on.
+ * @param {string} entriesDir
+ */
+function refuseRunTimeImports(entriesDir) {
+  const prefix = `${pathToFileURL(entriesDir).href}/`;
+  if (guardedDirs.size === 0) {
+    module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const parent = context.parentURL ?? "";
+        for (const dir of guardedDirs) {
+          if (parent.startsWith(dir)) {
+            throw new Error(`imports "${specifier}" at run time; an entry uses import type only`);
+          }
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+  }
+  guardedDirs.add(prefix);
+}
+
+/**
+ * The offset of each `satisfies` operator in a TypeScript source, by Node's own type stripping:
+ * an operator is erased, a word in a string or a comment is not.
+ * @param {string} source
+ */
+function satisfiesOffsets(source) {
+  // Node marks the stripping function experimental; its warning is no problem of the entry.
+  const emit = process.emitWarning;
+  process.emitWarning = /** @type {typeof process.emitWarning} */ (
+    (/** @type {any} */ warning, /** @type {any[]} */ ...rest) =>
+      String(warning).includes("stripTypeScriptTypes")
+        ? undefined
+        : emit.call(process, warning, ...rest)
+  );
+  let code;
+  try {
+    code = module.stripTypeScriptTypes(source, { mode: "strip" });
+  } finally {
+    process.emitWarning = emit;
+  }
+  return [...source.matchAll(/\bsatisfies\b/g)]
+    .map((m) => m.index)
+    .filter((at) => code.slice(at, at + "satisfies".length).trim() === "");
+}
+
 /**
  * The entries of a root, in index order. Writes the root's index (strict) first.
  * @param {string} root
@@ -91,7 +148,24 @@ export function isCalendarDate(value) {
 export async function loadEntries(root) {
   const { entriesDir, indexPath } = paths(root);
   generateChangelogIndex({ entriesDir, indexPath });
-  const index = await import(`${pathToFileURL(indexPath).href}?t=${Date.now()}`);
+  refuseRunTimeImports(entriesDir);
+  /** @type {any} */
+  let index;
+  try {
+    index = await import(`${pathToFileURL(indexPath).href}?t=${Date.now()}`);
+  } catch (err) {
+    // Name the entry that failed: each entry module keeps its first failure.
+    for (const name of readdirSync(entriesDir)
+      .filter((n) => parseEntryFileName(n))
+      .sort()) {
+      try {
+        await import(pathToFileURL(join(entriesDir, name)).href);
+      } catch (entryErr) {
+        throw new Error(`changelog/entries/${name}: ${errorText(entryErr)}`);
+      }
+    }
+    throw err;
+  }
   /** @type {string[]} */
   const files = [...index.GENERATED_CHANGELOG_FILES];
   return files.map((file, i) => ({
@@ -108,9 +182,10 @@ const REGEX_AFTER_WORD = new Set(
 
 /**
  * The source with the text of every string, template, regular expression and comment blanked to
- * spaces. Quotes, slashes, line breaks and the code inside a template's `${...}` stay, so line
- * numbers stay where they were, customer text is never read as code, and code inside a template
- * is. Every character of the source gives one character of the result.
+ * spaces, for the layout check of an entry: a line of customer text is never read as its
+ * `export default {` or its closing line. Quotes, slashes, line breaks and the code inside a
+ * template's `${...}` stay; every character of the source gives one character of the result.
+ * It is a lexer, not a parser: imports and `satisfies` are checked by Node itself (above).
  * @param {string} source
  */
 export function codeOnly(source) {
@@ -174,7 +249,8 @@ export function codeOnly(source) {
       if (c === '"' || c === "'") quoted(c);
       else if (c === "`") template();
       else if (c === "/" && source[i + 1] === "/") {
-        while (i < source.length && source[i] !== "\n") out += blank(source[i++]);
+        while (i < source.length && !"\n\r\u2028\u2029".includes(source[i]))
+          out += blank(source[i++]);
         continue;
       } else if (c === "/" && source[i + 1] === "*") {
         const close = source.indexOf("*/", i + 2);
@@ -205,17 +281,10 @@ export function codeOnly(source) {
 }
 
 /**
- * An `import type` statement, over one line or several, in code whose strings are blanked: a
- * named, default or namespace form, either quote, and an optional semicolon.
- */
-const IMPORT_TYPE_RE =
-  /^import\s+type\s+(?:\{[^}]*\}|[A-Za-z_$][\w$]*|\*\s*as\s+[A-Za-z_$][\w$]*)\s*from\s*(["'])[^"'\n]*\1[ \t]*;?(?=\s|$)/;
-
-/**
- * R1, the source half: each entry file is `import type` statements, then one `export default {`
- * whose closing line `} satisfies ChangelogEntry;` ends the file. Read as text BEFORE any entry is
- * imported, so a value import (a package the release job never installs) is named, not crashed on.
- * A folder or a link under an entry name is left to the generator, which names it as misnamed.
+ * R1, the source half: each entry file has one `export default {` line, whose closing line
+ * `} satisfies ChangelogEntry;` ends the file, and no other `satisfies`. Read as text before any
+ * entry runs. Imports are checked when the entries load (`refuseRunTimeImports`). A folder or a
+ * link under an entry name is left to the generator, which names it as misnamed.
  * @param {string} root
  */
 export function checkSources(root) {
@@ -254,31 +323,19 @@ export function checkSources(root) {
         `${lineOf(after)}: ${quote(after)} is code after the default export; the default export must be the last statement, the one that satisfies ChangelogEntry`,
       );
     }
-    const second = lines.findIndex((l, i) => i !== close && /\bsatisfies\b/.test(l));
-    if (second >= 0) {
+    /** @type {number[]} */
+    let offsets;
+    try {
+      offsets = satisfiesOffsets(source);
+    } catch (err) {
+      problems.push(`${at}: is not TypeScript that Node runs: ${errorText(err)}`);
+      continue;
+    }
+    const lineAt = (/** @type {number} */ offset) => source.slice(0, offset).split("\n").length - 1;
+    const second = offsets.map(lineAt).find((i) => i !== close);
+    if (second !== undefined) {
       problems.push(
         `${lineOf(second)}: a second satisfies; only the default export satisfies ChangelogEntry`,
-      );
-    }
-    // Before the export: `import type` statements and blank space, nothing else.
-    const header = lines.slice(0, start).join("\n");
-    let rest = header;
-    for (;;) {
-      const lead = /^\s*/.exec(rest)?.[0].length ?? 0;
-      const m = IMPORT_TYPE_RE.exec(rest.slice(lead));
-      if (!m) break;
-      rest = rest.slice(lead + m[0].length);
-    }
-    if (rest.trim() !== "") {
-      const offset = header.length - rest.length + rest.search(/\S/);
-      const i = header.slice(0, offset).split("\n").length - 1;
-      problems.push(`${lineOf(i)}: ${quote(i)} before the export; an entry uses import type only`);
-    }
-    // Inside the export, template code included: no value import, dynamic or required.
-    const runs = lines.findIndex((l, i) => i > start && /\bimport\b|\brequire\s*\(/.test(l));
-    if (runs >= 0) {
-      problems.push(
-        `${lineOf(runs)}: imports a value inside the entry; an entry is plain data and uses import type only`,
       );
     }
   }

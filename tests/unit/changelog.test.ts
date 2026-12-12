@@ -248,12 +248,12 @@ describe("J1: an entry file", () => {
     [
       "a value import after an import type on one line",
       source.replace(IMPORT, `${IMPORT} import "node:fs";`),
-      [":1:", "import type only"],
+      ['imports "node:fs" at run time', "import type only"],
     ],
     [
       "a dynamic import in a body line",
       source.replace(BODY, `${BODY}\n    (await import("node:path")).sep,`),
-      [":10:", "imports a value"],
+      ['imports "node:path" at run time'],
     ],
     [
       "a second satisfies after the export",
@@ -291,7 +291,7 @@ describe("J1: an entry file", () => {
     [
       "a value import inside a template's code",
       source.replace('"Mounts start faster"', "`Path $" + '{(await import("node:path")).sep}`'),
-      [":6:", "imports a value"],
+      ['imports "node:path" at run time'],
     ],
     [
       "a satisfies inside a template's code",
@@ -319,6 +319,48 @@ describe("J1: an entry file", () => {
       source.replace('"faster-mounts"', '"quick-mounts"').replace('"Mounts start faster"', '""'),
       ['slug "quick-mounts" is not "faster-mounts"', "title is blank"],
     ],
+    [
+      "a value import after a non-null assertion and a division",
+      source.replace(
+        '"Mounts start faster"',
+        "`Count $" + '{[4][0]! / (await import("node:path")).sep.length / 2}`',
+      ),
+      ['imports "node:path" at run time'],
+    ],
+    [
+      "a satisfies after a non-null assertion and a division",
+      source.replace('"Mounts start faster"', "`Count $" + "{[4][0]! / (2 satisfies number) / 2}`"),
+      [":6:", "a second satisfies"],
+    ],
+    [
+      "a value import after a comment that ends at U+2028",
+      source.replace(
+        '  title: "Mounts start faster",',
+        '  title: // a note\u2028 String((await import("node:path")).sep),',
+      ),
+      ['imports "node:path" at run time'],
+    ],
+    [
+      "the word import in a regular expression after an if",
+      source.replace(
+        '"Mounts start faster"',
+        '(() => { if (true) /import/.test("a"); return "Mounts start faster" })()',
+      ),
+      null,
+    ],
+    [
+      "import type with no space before its brace, and two on one line",
+      source.replace(
+        IMPORT,
+        "import type{ChangelogEntry} from '../changelog-data.ts';import type * as T from \"../changelog-data.ts\";",
+      ),
+      null,
+    ],
+    [
+      "a require call in a body line",
+      source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
+      ["require"],
+    ],
   ])("R1: an entry source with %s", (_case, text, words) => {
     const root = checkout();
     write(root, `changelog/entries/${FASTER}`, text);
@@ -335,15 +377,24 @@ describe("J1: an entry file", () => {
       expect(r.err).not.toContain("second satisfies");
   });
 
-  it.each<[string, (root: string, name: string) => void]>([
-    ["a folder", (root, name) => mkdirSync(join(root, "changelog/entries", name))],
+  it.each<[string, string, (root: string, name: string) => void]>([
+    [
+      "a folder",
+      "2026-12-11-01-nested.ts",
+      (root, name) => mkdirSync(join(root, "changelog/entries", name)),
+    ],
     [
       "a link to no file",
+      "2026-12-11-01-nested.ts",
       (root, name) => symlinkSync(join(root, "gone.ts"), join(root, "changelog/entries", name)),
     ],
-  ])("R2: %s under an entry name is named with the pattern, not crashed on", (_kind, make) => {
+    [
+      "a file with a capital in its slug",
+      "2026-12-11-01-Faster-mounts.ts",
+      (root, name) => write(root, `changelog/entries/${name}`, entrySource(FASTER)),
+    ],
+  ])("R2: %s in the entries folder is named with the pattern, not crashed on", (_kind, name, make) => {
     const root = checkout();
-    const name = "2026-12-11-01-nested.ts";
     make(root, name);
     for (const command of ["check", "generate", "preview"]) {
       const r = run(root, command);
