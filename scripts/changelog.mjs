@@ -158,7 +158,8 @@ export function entrySourceProblem(source) {
   };
   const word = () => {
     skip();
-    return /^[A-Za-z_$][\w$]*/.exec(source.slice(i))?.[0] ?? "";
+    // An identifier as ECMAScript defines it, Unicode letters included.
+    return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/u.exec(source.slice(i))?.[0] ?? "";
   };
   const here = () => {
     skip();
@@ -221,8 +222,11 @@ export function entrySourceProblem(source) {
       if (!take("type")) fail(at, "imports a value; an entry uses import type only");
       if (punct("{")) {
         list("}", () => {
-          name(false);
+          // `A`, `A as B`, or a quoted name with its required alias: `"A" as B`.
+          const q = source[here()];
+          name(true);
           if (take("as")) name(false);
+          else if (q === '"' || q === "'") unexpected();
         });
       } else if (punct("*")) {
         if (!take("as")) unexpected();

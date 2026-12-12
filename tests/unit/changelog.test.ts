@@ -430,6 +430,19 @@ describe("J1: an entry file", () => {
       [":5:", "a comment that never closes"],
     ],
     [
+      "a quoted imported name with its alias, and a Unicode alias",
+      source.replace(
+        IMPORT,
+        'import type { "ChangelogEntry" as ChangelogEntry, ChangelogKind as Cat\u00e9gorie } from "../changelog-data.ts";',
+      ),
+      null,
+    ],
+    [
+      "a quoted imported name with no alias",
+      source.replace(IMPORT, 'import type { "ChangelogEntry" } from "../changelog-data.ts";'),
+      [":1:", "plain data"],
+    ],
+    [
       "a require call in a body line",
       source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
       [":10:", "plain data"],
