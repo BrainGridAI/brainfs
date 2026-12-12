@@ -128,7 +128,8 @@ const IDENTIFIER_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
 
 /**
  * The identifier at the start of a text, as written, or "" when there is none. A `\u` escape
- * counts as the character it spells, so `\u{0000041}` is `A` and `0` (a digit) starts none.
+ * counts as the character it spells, so `\u{0000041}` is `A`, an escape of a digit starts none,
+ * and an escape of half a surrogate pair is no character at all.
  * @param {string} text
  */
 export function identifierAt(text) {
@@ -140,7 +141,7 @@ export function identifierAt(text) {
     if (short === undefined && braced === undefined) decoded += part;
     else {
       const code = Number.parseInt(short ?? braced, 16);
-      if (!(code <= 0x10ffff)) return "";
+      if (!(code <= 0x10ffff) || (code >= 0xd800 && code <= 0xdfff)) return "";
       decoded += String.fromCodePoint(code);
     }
   }

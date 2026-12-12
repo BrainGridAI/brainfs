@@ -483,6 +483,22 @@ describe("J1: an entry file", () => {
       [":1:", "plain data"],
     ],
     [
+      "an import alias of two surrogate escapes, which spells no identifier",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as \uD801\uDC00 } from "../changelog-data.ts";`,
+      ),
+      [":1:", "plain data"],
+    ],
+    [
+      "an import alias of one braced escape past U+FFFF",
+      source.replace(
+        IMPORT,
+        String.raw`import type { ChangelogEntry, ChangelogKind as \u{10400} } from "../changelog-data.ts";`,
+      ),
+      null,
+    ],
+    [
       "a require call in a body line",
       source.replace(BODY, `${BODY}\n    String(require("node:fs")),`),
       [":10:", "plain data"],
