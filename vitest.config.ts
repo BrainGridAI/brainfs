@@ -12,6 +12,8 @@ generateChangelogIndex({ lenient: true });
 export default defineConfig({
   test: {
     passWithNoTests: true,
+    // The check run's budget of vitest workers for this machine (`kit check workers`).
+    maxWorkers: Number(process.env.KIT_TEST_WORKERS) || undefined,
     projects: [
       {
         extends: true,

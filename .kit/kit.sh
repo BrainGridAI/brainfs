@@ -7,7 +7,7 @@ set -u
 VERB="${1:-}"
 [ $# -gt 0 ] && shift
 case "$VERB" in
-  archive|dev|exit-codes|rules|setup|test|version|watchdog) RC=0 ;;
+  archive|dev|exit-codes|report-problem|rules|setup|test|version|watchdog) RC=0 ;;
   host|pr|record) RC=4 ;;
   *) RC=1 ;;
 esac
