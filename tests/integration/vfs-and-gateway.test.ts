@@ -3253,10 +3253,13 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           );
           expect(mutantExplain).toContain("idx_fs_chunks_embedding_hnsw");
 
+          // pgvector 1.0 scans the index again until the filter has its rows (hnsw.iterative_scan
+          // defaults to strict_order). The mutant models one index pass, which loses the rows.
           const mutantRows = Number(
             runPsql(
               `BEGIN;
                  SET LOCAL enable_sort = off;
+                 SET LOCAL hnsw.iterative_scan = off;
                  SELECT count(*)::int FROM (${mutantSql}) _mutant ${rowFilterSql};
                  COMMIT;`,
               ["-tAq"],
