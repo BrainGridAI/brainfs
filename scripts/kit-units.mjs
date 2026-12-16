@@ -8,8 +8,11 @@
 // The three units of `verify` together run what `pnpm verify` runs: `pnpm validate`, then the
 // unit half and the integration half of `pnpm test:all`.
 
+// It starts with the Rust lint: Clippy in a sandbox reads the Linux code only, and the macOS
+// code (the NFSv3 mount) is compiled only on the Mac.
 const INTEGRATION =
-  "node scripts/rust-gate.mjs build" +
+  "node scripts/rust-gate.mjs check" +
+  " && node scripts/rust-gate.mjs build" +
   " && RUN_INTEGRATION=1 pnpm exec vitest run --project integration --reporter=verbose" +
   " && RUN_INTEGRATION=1 node scripts/rust-gate.mjs test";
 
