@@ -4,7 +4,7 @@
   "repoUrl": "https://github.com/BrainGridAI/brainfs.git",
   "repoRef": "dev",
   "projectRoot": "/workspace/brainfs",
-  "prepare": "pnpm install --frozen-lockfile --prefer-offline",
+  "prepare": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt && $HOME/.cargo/bin/cargo clippy --version && $HOME/.cargo/bin/cargo fmt --version && pnpm install --frozen-lockfile --prefer-offline && node scripts/rust-gate.mjs dist",
   "env": {
     "LANG": "C.UTF-8",
     "KIT_SANDBOX": "modal"
@@ -19,5 +19,7 @@
   "orcaServerSha256": "e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633",
   "kitRef": "kit-v3.7.57",
   "checkShards": 2,
-  "baseImageId": "im-01M9XZW5K5FRPM4KKG0BVSJ8PM"
+  "baseImageId": "im-01M9Y2KVNS32Q02BK9S0Z5QFZX",
+  "checkShardMinutes": 30,
+  "checkUnits": ["node", "scripts/kit-units.mjs"]
 }
