@@ -17,10 +17,10 @@
   "port": 7331,
   "orcaServerVersion": "1.4.291",
   "orcaServerSha256": "e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633",
-  "kitRef": "kit-v3.7.61",
+  "kitRef": "kit-v3.7.62",
   "checkShards": 2,
-  "baseImageId": "im-01MA18KP4294V5NDZ6RY10PHT5",
+  "baseImageId": "im-01MA2MBB1B9AV842D01FSSXXXQ",
   "checkShardMinutes": 30,
   "checkUnits": ["node", "scripts/kit-units.mjs"],
-  "baseImageKit": "3.7.61"
+  "baseImageKit": "3.7.62"
 }
