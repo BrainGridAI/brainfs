@@ -8,11 +8,18 @@
 // The three units of `verify` together run what `pnpm verify` runs: `pnpm validate`, then the
 // unit half and the integration half of `pnpm test:all`.
 
+// A Mac shard runs no setup hook, and a new checkout has no CLI binary under `target/`: each Mac
+// unit builds the binaries its tests read (`rust-gate.mjs test-binaries`) before it runs them.
+const TEST_BINARIES = "node scripts/rust-gate.mjs test-binaries";
+const DOCKER_REASON =
+  "needs Docker (the test Postgres and the FUSE3 container) and the ngrok endpoint; a sandbox has neither";
+
 // It starts with the Rust lint: Clippy in a sandbox reads the Linux code only, and the macOS
 // code (the NFSv3 mount) is compiled only on the Mac.
 const INTEGRATION =
   "node scripts/rust-gate.mjs check" +
   " && node scripts/rust-gate.mjs build" +
+  ` && ${TEST_BINARIES}` +
   " && RUN_INTEGRATION=1 pnpm exec vitest run --project integration --reporter=verbose" +
   " && RUN_INTEGRATION=1 node scripts/rust-gate.mjs test";
 
@@ -34,22 +41,25 @@ const UNITS = [
     estSecs: 720,
     argv: ["sh", "-c", INTEGRATION],
     place: "mac",
+    placeReason: DOCKER_REASON,
   },
   {
     id: "test:e2e:console",
     kind: "e2e",
     check: "test:e2e:console",
     estSecs: 150,
-    argv: ["pnpm", "test:e2e:console"],
+    argv: ["sh", "-c", `${TEST_BINARIES} && pnpm test:e2e:console`],
     place: "mac",
+    placeReason: DOCKER_REASON,
   },
   {
     id: "e2e",
     kind: "e2e",
     check: "test:e2e:gate",
     estSecs: 150,
-    argv: ["pnpm", "test:e2e:gate"],
+    argv: ["sh", "-c", `${TEST_BINARIES} && pnpm test:e2e:gate`],
     place: "mac",
+    placeReason: DOCKER_REASON,
   },
 ];
 
