@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
-import { platform } from "node:os";
+import { arch, platform } from "node:os";
 
 const mode = process.argv[2] ?? "check";
 if (!existsSync("Cargo.toml")) {
@@ -70,8 +70,38 @@ function buildDist() {
   );
 }
 
+/**
+ * Builds the CLI binaries that the integration and e2e tests read from `target/`: the release CLI
+ * of this host, the static x86_64 Linux CLI (the cloud sandboxes) and the static Linux CLI of this
+ * host's architecture (the FUSE3 container). A new checkout has none of them, and the live
+ * benchmark otherwise falls back to the release CLI of the main checkout, which can be older.
+ */
+function buildTestBinaries() {
+  const linuxArch = arch() === "arm64" ? "aarch64" : "x86_64";
+  runCargo(["build", "--release", "--locked", "-p", "brainfs-cli"]);
+  runCargo([
+    "zigbuild",
+    "--release",
+    "--locked",
+    "--target",
+    "x86_64-unknown-linux-musl",
+    "-p",
+    "brainfs-cli",
+  ]);
+  runCargo([
+    "zigbuild",
+    "--locked",
+    "--target",
+    `${linuxArch}-unknown-linux-musl`,
+    "-p",
+    "brainfs-cli",
+  ]);
+}
+
 if (mode === "build") {
   buildNativeAddon();
+} else if (mode === "test-binaries") {
+  buildTestBinaries();
 } else if (mode === "dist") {
   buildDist();
 } else if (mode === "check") {
