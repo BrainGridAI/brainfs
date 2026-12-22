@@ -309,11 +309,192 @@ struct JsProjectionSpec {
     input_schema: Value,
 }
 
+/// Cached row-level security mode of a dbAdapter store: not read yet, off, or on.
+const RLS_UNKNOWN: u8 = 0;
+const RLS_OFF: u8 = 1;
+const RLS_ON: u8 = 2;
+
 struct JsDbAdapterStore {
     cb: Arc<BridgeCallback>,
+    /// The row-level security mode, read once (on first use or by `migrate`) and cached.
+    /// RLS off runs inline workspace-scoped SQL; RLS on runs the `app_*` RPCs.
+    rls_mode: std::sync::atomic::AtomicU8,
 }
 
 impl JsDbAdapterStore {
+    /// RLS off: dev's statements, one per call, so an adapter that wraps a statement in a CTE
+    /// still runs them. The digest comes from the bytes, and the reference count counts each
+    /// (commit, path) change once, as app_stage_inline_blob does.
+    async fn stage_blob_inline_sql(
+        &self,
+        workspace_id: &str,
+        bytes: &[u8],
+        object_store: Option<&dyn ObjectStoreBackend>,
+        digest: String,
+        byte_size: u64,
+    ) -> std::result::Result<BlobInfo, BrainFsError> {
+        self.execute(
+            "INSERT INTO fs_workspaces (workspace_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1) ON CONFLICT (workspace_id) DO NOTHING",
+            vec![json!(workspace_id)],
+        )
+        .await?;
+        let ws_refs_rows = self
+            .query_rows(
+                "SELECT (
+                   (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                   + (
+                     SELECT count(*) FROM (
+                       SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
+                       UNION
+                       SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
+                     ) u
+                   )
+                 ) AS ws_refs",
+                vec![json!(workspace_id), json!(digest)],
+            )
+            .await?;
+        let ws_refs = ws_refs_rows.first().map_or(0, |r| row_i64(r, "ws_refs"));
+
+        let info = if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
+            self.execute(
+                "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                 VALUES ($1, $2::bigint, $3, NULL, 0, now() + interval '15 minutes', NULL)
+                 ON CONFLICT (sha256) DO UPDATE
+                 SET content = EXCLUDED.content,
+                     gc_locked_until = NULL,
+                     pending_until = GREATEST(
+                       COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+                       now() + interval '15 minutes'
+                     )",
+                vec![
+                    json!(digest),
+                    json!(byte_size.to_string()),
+                    json!({ "__brainfsB64": B64.encode(bytes) }),
+                ],
+            )
+            .await?;
+            BlobInfo {
+                sha256: digest.clone(),
+                byte_size,
+                inline_bytes: bytes.len(),
+                storage_key: None,
+                ref_count: ws_refs,
+            }
+        } else {
+            let Some(store) = object_store else {
+                return Err(BrainFsError::Storage(format!(
+                    "blob '{digest}' ({byte_size} bytes) exceeds inline threshold {} and no objectStore is configured",
+                    K1_INLINE_BLOB_THRESHOLD
+                )));
+            };
+            let rows = self
+                .query_rows(
+                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                     VALUES ($1, $2::bigint, NULL, $3, 0, now() + interval '15 minutes', NULL)
+                     ON CONFLICT (sha256) DO UPDATE
+                     SET pending_until = GREATEST(
+                       COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+                       now() + interval '15 minutes'
+                     )
+                     RETURNING storage_key, (gc_locked_until IS NOT NULL) AS is_gc_locked",
+                    vec![json!(digest), json!(byte_size.to_string()), json!(digest)],
+                )
+                .await?;
+            let existing_key = rows.first().and_then(|r| row_opt_str(r, "storage_key"));
+            let is_gc_locked = rows
+                .first()
+                .and_then(|r| r.get("is_gc_locked"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let final_key = if is_gc_locked {
+                let fresh_key = format!("{digest}-{}", uuid::Uuid::new_v4().simple());
+                store.put(&fresh_key, bytes).await?;
+                self.execute(
+                    "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                     VALUES ($1, $2::bigint, NULL, $3, 0, now() + interval '15 minutes', NULL)
+                     ON CONFLICT (sha256) DO UPDATE
+                     SET storage_key = $3,
+                         gc_locked_until = NULL,
+                         pending_until = now() + interval '15 minutes'",
+                    vec![json!(digest), json!(byte_size.to_string()), json!(fresh_key)],
+                )
+                .await?;
+                fresh_key
+            } else {
+                let key = existing_key.unwrap_or_else(|| digest.clone());
+                store.put(&key, bytes).await?;
+                key
+            };
+            BlobInfo {
+                sha256: digest.clone(),
+                byte_size,
+                inline_bytes: 0,
+                storage_key: Some(final_key),
+                ref_count: ws_refs,
+            }
+        };
+
+        self.execute(
+            "INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+             VALUES ($1, $2, now(), now() + interval '15 minutes')
+             ON CONFLICT (workspace_id, sha256) DO UPDATE
+             SET staged_at = now(),
+                 pending_until = now() + interval '15 minutes'",
+            vec![json!(workspace_id), json!(digest)],
+        )
+        .await?;
+        Ok(info)
+    }
+
+    fn new(cb: BridgeCallback) -> Self {
+        Self {
+            cb: Arc::new(cb),
+            rls_mode: std::sync::atomic::AtomicU8::new(RLS_UNKNOWN),
+        }
+    }
+
+    /// Reads whether row-level security is enabled and caches the answer. Fails closed
+    /// (SQLSTATE 42501) when the ledger and the tenant tables disagree; a failure is not
+    /// cached. A database without this release's guard function has no RLS.
+    async fn read_rls_state(&self) -> std::result::Result<bool, BrainFsError> {
+        let guard = self
+            .query_rows(
+                "SELECT to_regprocedure('_brainfs_assert_rls_consistent()') IS NOT NULL AS present",
+                vec![],
+            )
+            .await?;
+        let present = guard
+            .first()
+            .and_then(|r| r.get("present"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let on = if present {
+            let rows = self
+                .query_rows("SELECT _brainfs_assert_rls_consistent() AS rls", vec![])
+                .await?;
+            rows.first()
+                .and_then(|r| r.get("rls"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        self.rls_mode.store(
+            if on { RLS_ON } else { RLS_OFF },
+            std::sync::atomic::Ordering::Release,
+        );
+        Ok(on)
+    }
+
+    /// Whether this store runs the `app_*` RPCs (RLS on) or inline SQL (RLS off), read once.
+    async fn rls(&self) -> std::result::Result<bool, BrainFsError> {
+        match self.rls_mode.load(std::sync::atomic::Ordering::Acquire) {
+            RLS_ON => Ok(true),
+            RLS_OFF => Ok(false),
+            _ => self.read_rls_state().await,
+        }
+    }
+
     async fn query_rows(
         &self,
         sql: &str,
@@ -503,6 +684,8 @@ impl BrainFsStore for JsDbAdapterStore {
         // One DO statement: atomic on a single pooled connection, even through dbAdapter.query.
         self.execute(&build_migration_script(opts), Vec::new())
             .await?;
+        // A migrate can turn RLS on: refresh the cached mode.
+        self.read_rls_state().await?;
         Ok(())
     }
 
@@ -511,12 +694,17 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         max_bytes: u64,
     ) -> std::result::Result<WorkspaceStat, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at
+             FROM app_ensure_workspace($1, $2::bigint)"
+        } else {
+            "INSERT INTO fs_workspaces (workspace_id, max_bytes)
+             VALUES ($1, $2::bigint)
+             ON CONFLICT (workspace_id) DO UPDATE SET max_bytes = fs_workspaces.max_bytes
+             RETURNING workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at"
+        };
         let rows = self
-            .query_rows(
-                "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at
-                 FROM app_ensure_workspace($1, $2::bigint)",
-                vec![json!(workspace_id), json!(max_bytes.to_string())],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(max_bytes.to_string())])
             .await?;
         let r = rows
             .first()
@@ -535,13 +723,14 @@ impl BrainFsStore for JsDbAdapterStore {
         &self,
         workspace_id: &str,
     ) -> std::result::Result<Option<WorkspaceStat>, BrainFsError> {
-        let rows = self
-            .query_rows(
-                "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at
-                 FROM app_get_workspace($1)",
-                vec![json!(workspace_id)],
-            )
-            .await?;
+        let sql = if self.rls().await? {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at
+             FROM app_get_workspace($1)"
+        } else {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, to_json(updated_at)#>>'{}' AS updated_at
+             FROM fs_workspaces WHERE workspace_id = $1"
+        };
+        let rows = self.query_rows(sql, vec![json!(workspace_id)]).await?;
         Ok(rows.first().map(|r| WorkspaceStat {
             workspace_id: row_str(r, "workspace_id"),
             max_bytes: row_u64(r, "max_bytes"),
@@ -560,6 +749,11 @@ impl BrainFsStore for JsDbAdapterStore {
     ) -> std::result::Result<BlobInfo, BrainFsError> {
         let digest = sha256_hex(bytes);
         let byte_size = bytes.len() as u64;
+        if !self.rls().await? {
+            return self
+                .stage_blob_inline_sql(workspace_id, bytes, object_store, digest, byte_size)
+                .await;
+        }
         if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
             let rows = self
                 .query_rows(
@@ -644,12 +838,36 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         sha256: &str,
     ) -> std::result::Result<Option<BlobInfo>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT sha256, byte_size, inline_bytes, storage_key, ws_refs AS ref_count
+             FROM app_inspect_blob($1, $2)"
+        } else {
+            "SELECT b.sha256,
+                    b.byte_size,
+                    COALESCE(octet_length(b.content), 0) AS inline_bytes,
+                    b.storage_key,
+                    (
+                      (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                      + (
+                        SELECT count(*) FROM (
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
+                          UNION
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
+                        ) u
+                      )
+                    ) AS ref_count
+             FROM fs_blobs b
+             WHERE b.sha256 = $2
+               AND b.gc_locked_until IS NULL
+               AND (
+                 EXISTS (SELECT 1 FROM fs_workspace_blobs wb WHERE wb.workspace_id = $1 AND wb.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
+               )"
+        };
         let rows = self
-            .query_rows(
-                "SELECT sha256, byte_size, inline_bytes, storage_key, ws_refs AS ref_count
-                 FROM app_inspect_blob($1, $2)",
-                vec![json!(workspace_id), json!(sha256)],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(sha256)])
             .await?;
         Ok(rows.first().map(|r| BlobInfo {
             sha256: row_str(r, "sha256"),
@@ -666,9 +884,16 @@ impl BrainFsStore for JsDbAdapterStore {
         session_id: &str,
         turn_id: &str,
     ) -> std::result::Result<i32, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT app_max_checkpoint_seq($1, $2, $3) AS max_seq"
+        } else {
+            "SELECT COALESCE(MAX(checkpoint_seq), 0) AS max_seq
+             FROM fs_commits
+             WHERE workspace_id = $1 AND session_id = $2 AND turn_id = $3"
+        };
         let rows = self
             .query_rows(
-                "SELECT app_max_checkpoint_seq($1, $2, $3) AS max_seq",
+                sql,
                 vec![json!(workspace_id), json!(session_id), json!(turn_id)],
             )
             .await?;
@@ -682,12 +907,22 @@ impl BrainFsStore for JsDbAdapterStore {
         range: Option<(u64, u64)>,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> std::result::Result<Vec<u8>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT byte_size, content, storage_key
+             FROM app_read_blob_slice($1, $2, NULL::int4, NULL::int4)"
+        } else {
+            "SELECT b.byte_size, b.content, b.storage_key
+             FROM fs_blobs b
+             WHERE b.sha256 = $2
+               AND b.gc_locked_until IS NULL
+               AND (
+                 EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
+               )"
+        };
         let rows = self
-            .query_rows(
-                "SELECT byte_size, content, storage_key
-                 FROM app_read_blob_slice($1, $2, NULL::int4, NULL::int4)",
-                vec![json!(workspace_id), json!(sha256)],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(sha256)])
             .await?;
         let Some(r) = rows.first() else {
             return Err(BrainFsError::NotFound {
@@ -730,12 +965,15 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         rel_path: &str,
     ) -> std::result::Result<Option<FileEntry>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, to_json(updated_at)#>>'{}' AS updated_at
+             FROM app_get_files_batch($1, ARRAY[$2::text])"
+        } else {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, to_json(updated_at)#>>'{}' AS updated_at
+             FROM fs_files WHERE workspace_id = $1 AND path = $2"
+        };
         let rows = self
-            .query_rows(
-                "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, to_json(updated_at)#>>'{}' AS updated_at
-                 FROM app_get_files_batch($1, ARRAY[$2::text])",
-                vec![json!(workspace_id), json!(rel_path)],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(rel_path)])
             .await?;
         Ok(rows.first().map(|r| FileEntry {
             workspace_id: row_str(r, "workspace_id"),
@@ -754,13 +992,28 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         rel_prefix: Option<&str>,
     ) -> std::result::Result<Vec<FileEntry>, BrainFsError> {
+        let rls = self.rls().await?;
         let rows = match rel_prefix {
             Some(prefix) if !prefix.is_empty() => {
                 let exact = prefix.trim_end_matches('/').to_string();
-                self.query_rows(
+                let sql = if rls {
                     "SELECT $1::text AS workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id,
                             to_json(updated_at)#>>'{}' AS updated_at
-                     FROM app_list_files($1, $2, $3, $4)",
+                     FROM app_list_files($1, $2, $3, $4)"
+                } else {
+                    "(SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id,
+                             to_json(updated_at)#>>'{}' AS updated_at
+                      FROM fs_files
+                      WHERE workspace_id = $1 AND path = $2)
+                     UNION ALL
+                     (SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id,
+                             to_json(updated_at)#>>'{}' AS updated_at
+                      FROM fs_files
+                      WHERE workspace_id = $1 AND path ~>=~ $3 AND path ~<~ $4
+                      ORDER BY path USING ~<~)"
+                };
+                self.query_rows(
+                    sql,
                     vec![
                         json!(workspace_id),
                         json!(exact),
@@ -771,13 +1024,18 @@ impl BrainFsStore for JsDbAdapterStore {
                 .await?
             }
             _ => {
-                self.query_rows(
+                let sql = if rls {
                     "SELECT $1::text AS workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id,
                             to_json(updated_at)#>>'{}' AS updated_at
-                     FROM app_list_files($1, NULL, NULL, NULL)",
-                    vec![json!(workspace_id)],
-                )
-                .await?
+                     FROM app_list_files($1, NULL, NULL, NULL)"
+                } else {
+                    "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id,
+                            to_json(updated_at)#>>'{}' AS updated_at
+                     FROM fs_files
+                     WHERE workspace_id = $1
+                     ORDER BY path USING ~<~"
+                };
+                self.query_rows(sql, vec![json!(workspace_id)]).await?
             }
         };
         Ok(rows
@@ -945,11 +1203,16 @@ impl BrainFsStore for JsDbAdapterStore {
     ) -> std::result::Result<Vec<u8>, BrainFsError> {
         validate_scope(scope_id)?;
         validate_digest(sha256)?;
+        let sql = if self.rls().await? {
+            "SELECT byte_size, content, storage_key FROM app_read_pinned_blob($1, $2)"
+        } else {
+            "SELECT b.byte_size, b.content, b.storage_key
+             FROM fs_blobs b
+             JOIN fs_blob_pins p ON p.sha256 = b.sha256
+             WHERE p.scope_id = $1 AND b.sha256 = $2 AND b.gc_locked_until IS NULL"
+        };
         let rows = self
-            .query_rows(
-                "SELECT byte_size, content, storage_key FROM app_read_pinned_blob($1, $2)",
-                vec![json!(scope_id), json!(sha256)],
-            )
+            .query_rows(sql, vec![json!(scope_id), json!(sha256)])
             .await?;
         let Some(r) = rows.first() else {
             return Err(blob_not_found(vec![sha256.to_string()]));
@@ -1105,9 +1368,19 @@ impl BrainFsStore for JsDbAdapterStore {
         claim_id: Uuid,
         session_id: Option<&str>,
     ) -> std::result::Result<bool, BrainFsError> {
+        let rls = self.rls().await?;
+        // RLS off: dev's DELETE ... RETURNING, a plain statement that an adapter may wrap.
+        let sql = if rls {
+            "SELECT app_release_claim($1, $2::uuid, $3) AS released"
+        } else {
+            "DELETE FROM fs_path_claims
+             WHERE workspace_id = $1 AND claim_id = $2::uuid
+               AND ($3::text IS NULL OR session_id = $3::text)
+             RETURNING claim_id::text AS claim_id"
+        };
         let rows = self
             .query_rows(
-                "SELECT app_release_claim($1, $2::uuid, $3) AS released",
+                sql,
                 vec![
                     json!(workspace_id),
                     json!(claim_id.to_string()),
@@ -1115,22 +1388,31 @@ impl BrainFsStore for JsDbAdapterStore {
                 ],
             )
             .await?;
-        Ok(rows.first().is_some_and(|r| row_i64(r, "released") > 0))
+        if rls {
+            Ok(rows.first().is_some_and(|r| row_i64(r, "released") > 0))
+        } else {
+            Ok(!rows.is_empty())
+        }
     }
 
     async fn list_active_claims(
         &self,
         workspace_id: &str,
     ) -> std::result::Result<Vec<PathClaim>, BrainFsError> {
-        let rows = self
-            .query_rows(
-                "SELECT claim_id::text AS claim_id, workspace_id, session_id, pattern,
-                        to_json(expires_at)#>>'{}' AS expires_at,
-                        to_json(created_at)#>>'{}' AS created_at
-                 FROM app_list_active_claims($1)",
-                vec![json!(workspace_id)],
-            )
-            .await?;
+        let sql = if self.rls().await? {
+            "SELECT claim_id::text AS claim_id, workspace_id, session_id, pattern,
+                    to_json(expires_at)#>>'{}' AS expires_at,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM app_list_active_claims($1)"
+        } else {
+            "SELECT claim_id::text AS claim_id, workspace_id, session_id, pattern,
+                    to_json(expires_at)#>>'{}' AS expires_at,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM fs_path_claims
+             WHERE workspace_id = $1 AND expires_at > now()
+             ORDER BY created_at ASC"
+        };
+        let rows = self.query_rows(sql, vec![json!(workspace_id)]).await?;
         Ok(rows
             .iter()
             .map(|r| PathClaim {
@@ -1150,12 +1432,22 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         limit: usize,
     ) -> std::result::Result<Vec<CommitSummary>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT commit_id, workspace_id, parent_commit_id, session_id, turn_id,
+                    checkpoint_seq, is_checkpoint, superseded_by, message,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM app_list_commits($1, $2::bigint)"
+        } else {
+            "SELECT commit_id, workspace_id, parent_commit_id, session_id, turn_id,
+                    checkpoint_seq, is_checkpoint, superseded_by, message,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM fs_commits
+             WHERE workspace_id = $1 AND superseded_by IS NULL
+             ORDER BY commit_id DESC LIMIT $2::bigint"
+        };
         let rows = self
             .query_rows(
-                "SELECT commit_id, workspace_id, parent_commit_id, session_id, turn_id,
-                        checkpoint_seq, is_checkpoint, superseded_by, message,
-                        to_json(created_at)#>>'{}' AS created_at
-                 FROM app_list_commits($1, $2::bigint)",
+                sql,
                 vec![json!(workspace_id), json!(limit.max(1).to_string())],
             )
             .await?;
@@ -1191,6 +1483,29 @@ impl BrainFsStore for JsDbAdapterStore {
         rel_path: &str,
         limit: usize,
     ) -> std::result::Result<Vec<FileRevision>, BrainFsError> {
+        // The inline join matches on (workspace_id, commit_id), as the RPC does.
+        let sql = if self.rls().await? {
+            "SELECT commit_id, path, previous_path, op, sha256, byte_size, mode, message,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM app_file_history_page($1, $2, $3::bigint, $4::bigint)"
+        } else {
+            "SELECT cc.commit_id, cc.path, cc.previous_path, cc.op, cc.sha256,
+                    cc.byte_size, cc.mode, c.message, to_json(c.created_at)#>>'{}' AS created_at
+             FROM fs_commit_changes cc
+             JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
+             WHERE cc.workspace_id = $1 AND cc.path = $2
+               AND cc.commit_id < $3::bigint
+               AND (
+                 c.superseded_by IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM fs_commit_changes cc2
+                   WHERE cc2.workspace_id = cc.workspace_id
+                     AND cc2.commit_id = c.superseded_by
+                     AND cc2.path = cc.path
+                 )
+               )
+             ORDER BY cc.commit_id DESC LIMIT $4::bigint"
+        };
         let mut current = rel_path.to_string();
         let mut before_commit = i64::MAX;
         let mut out = Vec::new();
@@ -1198,9 +1513,7 @@ impl BrainFsStore for JsDbAdapterStore {
             let rem = (limit.max(1) - out.len()) as i64;
             let rows = self
                 .query_rows(
-                    "SELECT commit_id, path, previous_path, op, sha256, byte_size, mode, message,
-                            to_json(created_at)#>>'{}' AS created_at
-                     FROM app_file_history_page($1, $2, $3::bigint, $4::bigint)",
+                    sql,
                     vec![
                         json!(workspace_id),
                         json!(current),
@@ -1253,13 +1566,19 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         commit_id: i64,
     ) -> std::result::Result<Vec<CommitChange>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT commit_id, workspace_id, path, previous_path, op, sha256,
+                    previous_sha256, mode, symlink_target, byte_size
+             FROM app_commit_changes($1, $2::bigint)"
+        } else {
+            "SELECT commit_id, workspace_id, path, previous_path, op, sha256,
+                    previous_sha256, mode, symlink_target, byte_size
+             FROM fs_commit_changes
+             WHERE workspace_id = $1 AND commit_id = $2::bigint
+             ORDER BY path ASC"
+        };
         let rows = self
-            .query_rows(
-                "SELECT commit_id, workspace_id, path, previous_path, op, sha256,
-                        previous_sha256, mode, symlink_target, byte_size
-                 FROM app_commit_changes($1, $2::bigint)",
-                vec![json!(workspace_id), json!(commit_id.to_string())],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(commit_id.to_string())])
             .await?;
         Ok(rows
             .iter()
@@ -1284,12 +1603,42 @@ impl BrainFsStore for JsDbAdapterStore {
         since_commit_id: i64,
         limit: usize,
     ) -> std::result::Result<Vec<CommitEvent>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT commit_id, workspace_id, session_id, turn_id, message,
+                    to_json(created_at)#>>'{}' AS created_at,
+                    path, previous_path, op, sha256, previous_sha256, mode, symlink_target, byte_size
+             FROM app_commits_since($1, $2::bigint, $3::bigint)"
+        } else {
+            "WITH target_commits AS (
+               SELECT c.commit_id, c.workspace_id, c.session_id, c.turn_id, c.message, c.created_at
+               FROM fs_commits c
+               WHERE c.workspace_id = $1
+                 AND c.commit_id > $2::bigint
+                 AND EXISTS (
+                   SELECT 1 FROM fs_commit_changes ch
+                   WHERE ch.workspace_id = c.workspace_id
+                     AND ch.commit_id = c.commit_id
+                     AND NOT ch.is_coalesced
+                 )
+               ORDER BY c.commit_id ASC
+               LIMIT $3::bigint
+             )
+             SELECT tc.commit_id, tc.workspace_id, tc.session_id, tc.turn_id, tc.message,
+                    to_json(tc.created_at)#>>'{}' AS created_at,
+                    ch.path,
+                    CASE WHEN ch.physical_op IS NOT NULL THEN NULL ELSE ch.previous_path END AS previous_path,
+                    COALESCE(ch.physical_op, ch.op) AS op,
+                    ch.sha256, ch.previous_sha256, ch.mode, ch.symlink_target, ch.byte_size
+             FROM target_commits tc
+             JOIN fs_commit_changes ch
+               ON ch.workspace_id = tc.workspace_id
+              AND ch.commit_id = tc.commit_id
+              AND NOT ch.is_coalesced
+             ORDER BY tc.commit_id ASC, ch.path ASC"
+        };
         let rows = self
             .query_rows(
-                "SELECT commit_id, workspace_id, session_id, turn_id, message,
-                        to_json(created_at)#>>'{}' AS created_at,
-                        path, previous_path, op, sha256, previous_sha256, mode, symlink_target, byte_size
-                 FROM app_commits_since($1, $2::bigint, $3::bigint)",
+                sql,
                 vec![
                     json!(workspace_id),
                     json!(since_commit_id.to_string()),
@@ -1334,13 +1683,38 @@ impl BrainFsStore for JsDbAdapterStore {
         session_id: &str,
         max_expires_at: DateTime<Utc>,
     ) -> std::result::Result<GatewaySessionRecord, BrainFsError> {
+        let rls = self.rls().await?;
+        if !rls {
+            self.execute(
+                "INSERT INTO fs_workspaces (workspace_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1) ON CONFLICT (workspace_id) DO NOTHING",
+                vec![json!(workspace_id)],
+            )
+            .await?;
+        }
+        // RLS off: dev's upsert, with the RPC's rule that a revoked session keeps its expiry.
+        let sql = if rls {
+            "SELECT workspace_id, session_id,
+                    to_json(max_expires_at)#>>'{}' AS max_expires_at,
+                    to_json(revoked_at)#>>'{}' AS revoked_at,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM app_upsert_gateway_session($1, $2, $3::timestamptz)"
+        } else {
+            "INSERT INTO fs_gateway_sessions (workspace_id, session_id, max_expires_at)
+             VALUES ($1, $2, $3::timestamptz)
+             ON CONFLICT (workspace_id, session_id) DO UPDATE
+             SET max_expires_at = CASE
+                   WHEN fs_gateway_sessions.revoked_at IS NULL THEN EXCLUDED.max_expires_at
+                   ELSE fs_gateway_sessions.max_expires_at
+                 END,
+                 revoked_at = fs_gateway_sessions.revoked_at
+             RETURNING workspace_id, session_id,
+                       to_json(max_expires_at)#>>'{}' AS max_expires_at,
+                       to_json(revoked_at)#>>'{}' AS revoked_at,
+                       to_json(created_at)#>>'{}' AS created_at"
+        };
         let rows = self
             .query_rows(
-                "SELECT workspace_id, session_id,
-                        to_json(max_expires_at)#>>'{}' AS max_expires_at,
-                        to_json(revoked_at)#>>'{}' AS revoked_at,
-                        to_json(created_at)#>>'{}' AS created_at
-                 FROM app_upsert_gateway_session($1, $2, $3::timestamptz)",
+                sql,
                 vec![
                     json!(workspace_id),
                     json!(session_id),
@@ -1371,15 +1745,22 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         session_id: &str,
     ) -> std::result::Result<Option<GatewaySessionRecord>, BrainFsError> {
+        let sql = if self.rls().await? {
+            "SELECT workspace_id, session_id,
+                    to_json(max_expires_at)#>>'{}' AS max_expires_at,
+                    to_json(revoked_at)#>>'{}' AS revoked_at,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM app_get_gateway_session($1, $2)"
+        } else {
+            "SELECT workspace_id, session_id,
+                    to_json(max_expires_at)#>>'{}' AS max_expires_at,
+                    to_json(revoked_at)#>>'{}' AS revoked_at,
+                    to_json(created_at)#>>'{}' AS created_at
+             FROM fs_gateway_sessions
+             WHERE workspace_id = $1 AND session_id = $2"
+        };
         let rows = self
-            .query_rows(
-                "SELECT workspace_id, session_id,
-                        to_json(max_expires_at)#>>'{}' AS max_expires_at,
-                        to_json(revoked_at)#>>'{}' AS revoked_at,
-                        to_json(created_at)#>>'{}' AS created_at
-                 FROM app_get_gateway_session($1, $2)",
-                vec![json!(workspace_id), json!(session_id)],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(session_id)])
             .await?;
         Ok(rows.first().map(|r| GatewaySessionRecord {
             workspace_id: row_str(r, "workspace_id"),
@@ -1395,13 +1776,24 @@ impl BrainFsStore for JsDbAdapterStore {
         workspace_id: &str,
         session_id: &str,
     ) -> std::result::Result<bool, BrainFsError> {
+        let rls = self.rls().await?;
+        // RLS off: dev's UPDATE ... RETURNING, a plain statement that an adapter may wrap.
+        let sql = if rls {
+            "SELECT app_revoke_gateway_session($1, $2) AS revoked"
+        } else {
+            "UPDATE fs_gateway_sessions
+             SET revoked_at = COALESCE(revoked_at, now())
+             WHERE workspace_id = $1 AND session_id = $2
+             RETURNING session_id"
+        };
         let rows = self
-            .query_rows(
-                "SELECT app_revoke_gateway_session($1, $2) AS revoked",
-                vec![json!(workspace_id), json!(session_id)],
-            )
+            .query_rows(sql, vec![json!(workspace_id), json!(session_id)])
             .await?;
-        Ok(rows.first().is_some_and(|r| row_i64(r, "revoked") > 0))
+        if rls {
+            Ok(rows.first().is_some_and(|r| row_i64(r, "revoked") > 0))
+        } else {
+            Ok(!rows.is_empty())
+        }
     }
 
     async fn index_file_chunks(
@@ -1456,14 +1848,30 @@ impl BrainFsStore for JsDbAdapterStore {
     ) -> std::result::Result<Vec<SearchHit>, BrainFsError> {
         let candidate_cap = (limit.max(1) * 4).max(20);
         let canonical_roots = scope.canonical_prefixes();
+        let rls = self.rls().await?;
         let fts_candidates: Vec<(String, i32, String, String)> = if query.trim().is_empty() {
             Vec::new()
         } else {
             let rows = match canonical_roots.as_deref() {
                 None => {
-                    self.query_rows(
+                    let sql = if rls {
                         "SELECT path, chunk_index, sha256, content
-                         FROM app_search_fts($1, $2, $3::bigint, NULL::text[])",
+                         FROM app_search_fts($1, $2, $3::bigint, NULL::text[])"
+                    } else {
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM fs_chunks c
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = c.workspace_id
+                          AND f.path = c.path
+                          AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
+                         WHERE c.workspace_id = $1
+                           AND c.tsv @@ websearch_to_tsquery('english', $2)
+                         ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint"
+                    };
+                    self.query_rows(
+                        sql,
                         vec![
                             json!(workspace_id),
                             json!(query),
@@ -1476,9 +1884,29 @@ impl BrainFsStore for JsDbAdapterStore {
                     let roots_json = serde_json::to_string(roots).map_err(|e| {
                         BrainFsError::Storage(format!("serialize search roots failed: {e}"))
                     })?;
-                    self.query_rows(
+                    let sql = if rls {
                         "SELECT path, chunk_index, sha256, content
-                         FROM app_search_fts($1, $2, $3::bigint, ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))",
+                         FROM app_search_fts($1, $2, $3::bigint, ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))"
+                    } else {
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM jsonb_array_elements_text($4::jsonb) AS r(root)
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
+                          AND (
+                            f.path = r.root
+                            OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                          )
+                         INNER JOIN fs_chunks c
+                           ON c.workspace_id = f.workspace_id
+                          AND c.path = f.path
+                          AND c.sha256 = f.sha256
+                         WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                         ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint"
+                    };
+                    self.query_rows(
+                        sql,
                         vec![
                             json!(workspace_id),
                             json!(query),
@@ -1506,9 +1934,24 @@ impl BrainFsStore for JsDbAdapterStore {
             let lit = format_pgvector_literal(&norm);
             let rows = match canonical_roots.as_deref() {
                 None => {
-                    self.query_rows(
+                    let sql = if rls {
                         "SELECT path, chunk_index, sha256, content
-                         FROM app_search_vec($1, $2, $3::bigint, NULL::text[])",
+                         FROM app_search_vec($1, $2, $3::bigint, NULL::text[])"
+                    } else {
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM fs_chunks c
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = c.workspace_id
+                          AND f.path = c.path
+                          AND f.sha256 = c.sha256
+                          AND f.symlink_target IS NULL
+                         WHERE c.workspace_id = $1
+                           AND c.embedding IS NOT NULL
+                         ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint"
+                    };
+                    self.query_rows(
+                        sql,
                         vec![
                             json!(workspace_id),
                             json!(lit),
@@ -1521,9 +1964,29 @@ impl BrainFsStore for JsDbAdapterStore {
                     let roots_json = serde_json::to_string(roots).map_err(|e| {
                         BrainFsError::Storage(format!("serialize search roots failed: {e}"))
                     })?;
-                    self.query_rows(
+                    let sql = if rls {
                         "SELECT path, chunk_index, sha256, content
-                         FROM app_search_vec($1, $2, $3::bigint, ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))",
+                         FROM app_search_vec($1, $2, $3::bigint, ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))"
+                    } else {
+                        "SELECT c.path, c.chunk_index, c.sha256, c.content
+                         FROM jsonb_array_elements_text($4::jsonb) AS r(root)
+                         INNER JOIN fs_files f
+                           ON f.workspace_id = $1
+                          AND f.symlink_target IS NULL
+                          AND (
+                            f.path = r.root
+                            OR (f.path ~>=~ (r.root || '/') AND f.path ~<~ (r.root || '0'))
+                          )
+                         INNER JOIN fs_chunks c
+                           ON c.workspace_id = f.workspace_id
+                          AND c.path = f.path
+                          AND c.sha256 = f.sha256
+                         WHERE c.embedding IS NOT NULL
+                         ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
+                         LIMIT $3::bigint"
+                    };
+                    self.query_rows(
+                        sql,
                         vec![
                             json!(workspace_id),
                             json!(lit),
@@ -1600,7 +2063,7 @@ impl NativeBrainFs {
             let store_arc: Arc<dyn BrainFsStore> = Arc::new(pg);
             builder = builder.store(store_arc);
         } else if let Some(qcb) = db_query_cb {
-            let adapter_store = JsDbAdapterStore { cb: Arc::new(qcb) };
+            let adapter_store = JsDbAdapterStore::new(qcb);
             if cfg.migrate {
                 adapter_store
                     .migrate_with_options(MigrateOptions {
@@ -1609,34 +2072,8 @@ impl NativeBrainFs {
                     })
                     .await
                     .map_err(to_napi_err)?;
-            } else if cfg.with_rls {
-                let guard = adapter_store
-                    .query_rows(
-                        "SELECT to_regprocedure('_brainfs_assert_rls_consistent()') IS NOT NULL AS present",
-                        vec![],
-                    )
-                    .await
-                    .map_err(to_napi_err)?;
-                let present = guard
-                    .first()
-                    .and_then(|r| r.get("present"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let enabled = if present {
-                    let rows = adapter_store
-                        .query_rows("SELECT _brainfs_assert_rls_consistent() AS rls", vec![])
-                        .await
-                        .map_err(to_napi_err)?;
-                    rows.first()
-                        .and_then(|r| r.get("rls"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                if !enabled {
-                    return Err(to_napi_err(rls_not_enabled_error()));
-                }
+            } else if cfg.with_rls && !adapter_store.read_rls_state().await.map_err(to_napi_err)? {
+                return Err(to_napi_err(rls_not_enabled_error()));
             }
             let store_arc: Arc<dyn BrainFsStore> = Arc::new(adapter_store);
             builder = builder.store(store_arc);

@@ -3211,7 +3211,7 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           };
         };
 
-        // The search SQL now runs inside `_brainfs_definer_search` behind the `app_search_*`
+        // With RLS on, the search SQL runs inside `_brainfs_definer_search` behind the `app_search_*`
         // RPCs, so the plans are read from auto_explain's nested-statement output.
         const runPsqlCapture = (sqlInput: string): { stdout: string; stderr: string } => {
           const db = testDb;
@@ -3297,6 +3297,70 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           expect(mutantPlan.rows).toBe(0);
         };
 
+        // With RLS off the stores run the search SQL inline (no app_search_* RPC), so the
+        // plan checks also run on the bound inline SQL, as on dev.
+        const assertScopedSqlBypassesHnswAndFalsifiesMutant = (
+          boundSql: string,
+          rowFilterSql = "",
+        ) => {
+          const defaultExplain = runPsql(`EXPLAIN (FORMAT TEXT) ${boundSql};`, ["-tAq"]);
+          expect(defaultExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+          // Force index-ordered vector plans to model large production tables where HNSW beats Sort.
+          const forcedExplain = runPsql(
+            `BEGIN;
+               SET LOCAL enable_sort = off;
+               EXPLAIN (FORMAT TEXT) ${boundSql};
+               COMMIT;`,
+            ["-tAq"],
+          );
+          expect(forcedExplain).not.toContain("idx_fs_chunks_embedding_hnsw");
+
+          const prodRows = Number(
+            runPsql(
+              `BEGIN;
+                 SET LOCAL enable_sort = off;
+                 SELECT count(*)::int FROM (${boundSql}) _prod ${rowFilterSql};
+                 COMMIT;`,
+              ["-tAq"],
+            )
+              .trim()
+              .split("\n")
+              .filter((line) => /^\d+$/.test(line.trim()))
+              .pop() ?? "-1",
+          );
+          expect(prodRows).toBe(3);
+
+          const mutantSql = boundSql.replace(/\)\s*\+\s*0\s+ASC/g, ") ASC");
+          expect(mutantSql).not.toBe(boundSql);
+          const mutantExplain = runPsql(
+            `BEGIN;
+               SET LOCAL enable_sort = off;
+               EXPLAIN (FORMAT TEXT) ${mutantSql};
+               COMMIT;`,
+            ["-tAq"],
+          );
+          expect(mutantExplain).toContain("idx_fs_chunks_embedding_hnsw");
+
+          // pgvector 1.0 scans the index again until the filter has its rows (hnsw.iterative_scan
+          // defaults to strict_order). The mutant models one index pass, which loses the rows.
+          const mutantRows = Number(
+            runPsql(
+              `BEGIN;
+                 SET LOCAL enable_sort = off;
+                 SET LOCAL hnsw.iterative_scan = off;
+                 SELECT count(*)::int FROM (${mutantSql}) _mutant ${rowFilterSql};
+                 COMMIT;`,
+              ["-tAq"],
+            )
+              .trim()
+              .split("\n")
+              .filter((line) => /^\d+$/.test(line.trim()))
+              .pop() ?? "-1",
+          );
+          expect(mutantRows).toBe(0);
+        };
+
         const unscopedAdapter = createPsqlDbAdapter();
         const unscopedAdp = await BrainFs.open({
           workspaceId: ws,
@@ -3311,9 +3375,20 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(unscopedVecHits).toHaveLength(10);
         expect(unscopedVecHits.every((h) => h.path.startsWith("projects/b/"))).toBe(true);
         expect(unscopedAdapter.log).toHaveLength(1);
-        expect(unscopedAdapter.log[0]?.sql).toContain("app_search_vec(");
-        expect(unscopedAdapter.log[0]?.sql).toContain("NULL::text[]");
+        expect(unscopedAdapter.log[0]?.sql).not.toMatch(/\bapp_search_\w+\s*\(/);
         const vecLiteral = String(unscopedAdapter.log[0]?.params[1] ?? "");
+        const unscopedBoundSql = bindAdapterSql(
+          unscopedAdapter.log[0]?.sql ?? "",
+          unscopedAdapter.log[0]?.params,
+        );
+        const unscopedExplain = runPsql(
+          `BEGIN;
+             SET LOCAL enable_sort = off;
+             EXPLAIN (FORMAT TEXT) ${unscopedBoundSql};
+             COMMIT;`,
+          ["-tAq"],
+        );
+        expect(unscopedExplain).toContain("idx_fs_chunks_embedding_hnsw");
         const unscopedPlan = explainNested(
           `SELECT * FROM app_search_vec(${formatSqlLiteral(ws)}, ${formatSqlLiteral(vecLiteral)}, 40, NULL::text[])`,
           { forceIndexOrder: true, mutant: false },
@@ -3338,8 +3413,16 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
             "projects/a/q3.md",
           ]);
           expect(pgVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
-          const pgVecRawSql = wireTap.findSql("app_search_vec(");
-          expect(pgVecRawSql).toContain("app_search_vec($1, $2, $3, $4::text[])");
+          expect(wireTap.findSql("app_search_vec(")).toBe("");
+          const pgVecRawSql = wireTap.findSql("unnest($4::text[])");
+          expect(pgVecRawSql).toContain("unnest($4::text[])");
+          expect(pgVecRawSql.endsWith("LIMIT $3")).toBe(true);
+          const pgVecBoundSql = pgVecRawSql
+            .replace(/\$4::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgVecBoundSql);
 
           const pgHybridHits = await scopedPg.search("invoice", {
             embedding: BFS8_QUERY_EMB,
@@ -3349,8 +3432,16 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
           expect(pgHybridHits.every((h) => h.path.startsWith("projects/a/"))).toBe(true);
           expect(pgHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
           expect(pgHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
-          const pgHybridRawSql = wireTap.findSql("app_search_hybrid(");
-          expect(pgHybridRawSql).toContain("app_search_hybrid($1, $2, $3, $4, $5::text[])");
+          expect(wireTap.findSql("app_search_hybrid(")).toBe("");
+          const pgHybridRawSql = wireTap.findSql("WITH scoped_files AS");
+          expect(pgHybridRawSql).toContain("WITH scoped_files AS");
+          expect(pgHybridRawSql.endsWith("ORDER BY src ASC, ord ASC")).toBe(true);
+          const pgHybridBoundSql = pgHybridRawSql
+            .replace(/\$5::text\[\]/g, "ARRAY['projects/a']::text[]")
+            .replace(/\$(\d+)/g, (_, n: string) =>
+              formatSqlLiteral([ws, "invoice", vecLiteral, 40][Number(n) - 1]),
+            );
+          assertScopedSqlBypassesHnswAndFalsifiesMutant(pgHybridBoundSql, "WHERE src = 2");
         } finally {
           await wireTap.close();
         }
@@ -3373,8 +3464,10 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         ]);
         expect(adpVecHits.map((h) => h.vectorRank)).toEqual([1, 2, 3]);
         expect(adapter.log).toHaveLength(1);
-        expect(adapter.log[0]?.sql).toContain("app_search_vec(");
+        expect(adapter.log[0]?.sql).not.toMatch(/\bapp_search_\w+\s*\(/);
         expect(adapter.log[0]?.params[3]).toBe(JSON.stringify(["projects/a"]));
+        const scopedVecBoundSql = bindAdapterSql(adapter.log[0]?.sql ?? "", adapter.log[0]?.params);
+        assertScopedSqlBypassesHnswAndFalsifiesMutant(scopedVecBoundSql);
 
         adapter.log.length = 0;
         const adpHybridHits = await scopedAdp.search("invoice", {
@@ -3386,7 +3479,12 @@ describe("BrainFS Postgres VFS integration scenarios", () => {
         expect(adpHybridHits.map((h) => h.vectorRank).sort()).toEqual([1, 2, 3]);
         expect(adpHybridHits.map((h) => h.ftsRank).sort()).toEqual([1, 2, 3]);
         expect(adapter.log).toHaveLength(2);
-        expect(adapter.log[1]?.sql).toContain("app_search_vec(");
+        expect(adapter.log[1]?.sql).not.toMatch(/\bapp_search_\w+\s*\(/);
+        const scopedHybridVecBoundSql = bindAdapterSql(
+          adapter.log[1]?.sql ?? "",
+          adapter.log[1]?.params,
+        );
+        assertScopedSqlBypassesHnswAndFalsifiesMutant(scopedHybridVecBoundSql);
       }, 180_000);
 
       async function createSymlinkWorkspace(seedKind: "index_via_link" | "raw_link_chunk") {
