@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-// @ts-expect-error: plain ESM script without type declarations
 import * as bench from "../../scripts/bench-postgres.mjs";
 
 interface Sample {

@@ -1,24 +1,25 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BrainFs, type BrainFsObjectStore } from "brainfs";
-import { createGatewayHandler, mintGatewayToken, revokeGatewaySession } from "brainfs/gateway";
+import { BrainFs, type BrainFsObjectStore } from "@braingrid/brainfs";
+import {
+  createGatewayHandler,
+  mintGatewayToken,
+  revokeGatewaySession,
+} from "@braingrid/brainfs/gateway";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { ident, withDatabase } from "./helpers/global-setup-postgres.js";
 
 // BIGINT columns come back as numbers, as the Rust adapter expects.
 pg.types.setTypeParser(20, (v: string) => Number(v));
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI_BIN = join(REPO_ROOT, "target/debug/brainfs");
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
 const GW_SECRET = "bfs9-rls-gateway-secret-0123456789abcdef";
 const PW = "pw";
 
@@ -92,73 +93,115 @@ class InMemoryObjectStore implements BrainFsObjectStore {
 // Containers and connections
 // ---------------------------------------------------------------------------
 
+// BFS-36: the suite runs on the run's shared Postgres server (helpers/global-setup-postgres.ts).
+// Roles are cluster-wide, and brainfs_app and brainfs_admin have fixed names, so the suite holds
+// a session advisory lock in the server's `postgres` database for its whole run: RLS suites of
+// two runs on one server never overlap. It creates and drops only the databases and roles that
+// it reserves below, and the reset drops them between sections that need a clean role state.
+
 interface PgContainer {
-  id: string;
+  adminUrl: string;
+  host: string;
   port: number;
 }
 
-const startedContainers: string[] = [];
+const SUITE_DBS = [
+  "rls_main",
+  "rls_ac3",
+  "rls_ac42",
+  "rls_ac43",
+  "rls_ac143",
+  "rls_ac145",
+  "rls_ac9",
+  "rls_gc",
+  "rls_pins",
+  "rls_plan_off",
+  "rls_plan_on",
+  "rls_iso_a",
+  "rls_iso_b",
+  "rls_iso_c",
+  "rls_hard_a",
+  "rls_hard_off",
+  "rls_hard_empty",
+  "rls_hard_upgrade",
+] as const;
+type SuiteDb = (typeof SUITE_DBS)[number];
 
-function startPgContainer(prefix: string): PgContainer {
-  const name = `${prefix}-${randomUUID().slice(0, 8)}`;
-  const id = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--name",
-      name,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=postgres",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-      "-c",
-      "max_connections=400",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-  startedContainers.push(id);
-  const portLine = execFileSync("docker", ["port", id, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const port = Number(portLine.split("\n")[0]?.split(":").pop());
-  if (!Number.isFinite(port) || port <= 0) {
-    throw new Error(`no mapped port for container ${id}: ${portLine}`);
+// Login roles first, then the group, then the brainfs roles they may hold.
+const SUITE_ROLES = [
+  "rls_migrator",
+  "rls_tenant_app",
+  "rls_gc_worker",
+  "rls_ungranted",
+  "rls_legacy_reader",
+  "rls_plain",
+  "rls_nogrants",
+  "rls_reader",
+  "rls_rotated",
+  "rls_sneaky",
+  "rls_group",
+] as const;
+const BRAINFS_ROLES = ["brainfs_app", "brainfs_admin"] as const;
+const SUITE_LOCK_KEY = "brainfs-bfs9-postgres-rls-suite";
+
+function sharedServer(): PgContainer {
+  const shared = inject("brainfsTestPg");
+  if (!shared) {
+    throw new Error("no shared test Postgres: run this file in the vitest integration project");
   }
-  return { id, port };
+  const u = new URL(shared.adminUrl);
+  return { adminUrl: shared.adminUrl, host: u.hostname, port: Number(u.port || 5432) };
 }
 
-async function waitForPg(c: PgContainer): Promise<void> {
-  const deadline = Date.now() + 40_000;
-  let lastErr: unknown = null;
-  while (Date.now() < deadline) {
-    const client = new pg.Client({ connectionString: superUrl(c, "postgres") });
-    try {
-      await client.connect();
-      await client.query("SELECT 1");
-      await client.end();
-      return;
-    } catch (err) {
-      lastErr = err;
-      await client.end().catch(() => undefined);
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error(`Postgres container ${c.id} not ready: ${String(lastErr)}`);
+let lockClient: pg.Client | null = null;
+
+/** Takes the suite lock on a connection that stays open until releaseSuiteLock. */
+async function takeSuiteLock(c: PgContainer): Promise<void> {
+  const client = new pg.Client({ connectionString: superUrl(c, "postgres") });
+  client.on("error", () => {});
+  await client.connect();
+  await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [SUITE_LOCK_KEY]);
+  lockClient = client;
 }
+
+async function releaseSuiteLock(): Promise<void> {
+  const client = lockClient;
+  lockClient = null;
+  if (!client) return;
+  await client
+    .query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [SUITE_LOCK_KEY])
+    .catch(() => undefined);
+  await client.end().catch(() => undefined);
+}
+
+/**
+ * Drops the given suite databases, then the given suite roles, then (with `brainfsRoles`)
+ * brainfs_app and brainfs_admin. Only names this suite reserves; a role that still has a
+ * dependency elsewhere fails the drop and names it.
+ */
+async function resetSuite(
+  c: PgContainer,
+  opts: { dbs: readonly SuiteDb[]; roles: readonly string[]; brainfsRoles: boolean },
+): Promise<void> {
+  const su = superUrl(c, "postgres");
+  for (const db of opts.dbs) {
+    await sql(su, `DROP DATABASE IF EXISTS ${ident(db)} WITH (FORCE)`);
+  }
+  const roles = [...opts.roles, ...(opts.brainfsRoles ? BRAINFS_ROLES : [])];
+  for (const role of roles) {
+    await sql(su, `DROP ROLE IF EXISTS ${ident(role)}`);
+  }
+}
+
+const resetAll = (c: PgContainer) =>
+  resetSuite(c, { dbs: SUITE_DBS, roles: SUITE_ROLES, brainfsRoles: true });
 
 function superUrl(c: PgContainer, db: string): string {
-  return `postgresql://postgres:postgres@127.0.0.1:${c.port}/${db}`;
+  return withDatabase(c.adminUrl, db);
 }
 
 function roleUrl(c: PgContainer, role: string, db: string): string {
-  return `postgresql://${role}:${PW}@127.0.0.1:${c.port}/${db}`;
+  return `postgresql://${role}:${PW}@${c.host}:${c.port}/${db}`;
 }
 
 async function withClient<T>(url: string, fn: (client: pg.Client) => Promise<T>): Promise<T> {
@@ -190,8 +233,16 @@ async function expectSqlState(p: Promise<unknown>, code: string): Promise<Error>
   throw new Error(`expected SQLSTATE ${code}, but the statement succeeded`);
 }
 
-async function createDatabase(c: PgContainer, db: string, owner: string): Promise<void> {
-  await sql(superUrl(c, "postgres"), `CREATE DATABASE ${db} OWNER ${owner}`);
+/**
+ * Creates a suite database from template0 with the vector extension, which only a superuser may
+ * create: the shared server's template1 stays untouched.
+ */
+async function createDatabase(c: PgContainer, db: SuiteDb, owner?: string): Promise<void> {
+  await sql(
+    superUrl(c, "postgres"),
+    `CREATE DATABASE ${ident(db)} TEMPLATE template0${owner ? ` OWNER ${ident(owner)}` : ""}`,
+  );
+  await sql(superUrl(c, db), "CREATE EXTENSION IF NOT EXISTS vector");
 }
 
 function runCli(args: string[]): { status: number; stdout: string; stderr: string } {
@@ -267,11 +318,11 @@ function pgAdapter(client: pg.Client) {
 // Postgres v3 wire round-trip counter (same method as the BFS-7 wire budgets)
 // ---------------------------------------------------------------------------
 
-async function startPgWireCounterProxy(targetPort: number) {
+async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
   const stats = { roundTrips: 0 };
   const sockets = new Set<net.Socket>();
   const server = net.createServer({ noDelay: true }, (clientSock) => {
-    const upstream = net.connect({ host: "127.0.0.1", port: targetPort, noDelay: true });
+    const upstream = net.connect({ host: targetHost, port: targetPort, noDelay: true });
     sockets.add(clientSock);
     sockets.add(upstream);
     let startupDone = false;
@@ -392,12 +443,12 @@ function ensureMainFixture(): Promise<MainFixture> {
       // AC7.7 precondition: a pre-existing role holds column SELECT on fs_blobs and
       // EXECUTE on every helper before RLS is enabled.
       await withClient(migratorUrl, async (c) => {
-        await c.query("GRANT SELECT (content) ON fs_blobs TO legacy_reader");
+        await c.query("GRANT SELECT (content) ON fs_blobs TO rls_legacy_reader");
         const helpers = await c.query(
           "SELECT p.oid::regprocedure::text AS sig FROM pg_proc p WHERE p.proname LIKE '\\_brainfs\\_definer\\_%'",
         );
         for (const h of helpers.rows) {
-          await c.query(`GRANT EXECUTE ON FUNCTION ${String(h.sig)} TO legacy_reader`);
+          await c.query(`GRANT EXECUTE ON FUNCTION ${String(h.sig)} TO rls_legacy_reader`);
         }
       });
       const legacyRows = await sql(
@@ -415,9 +466,9 @@ function ensureMainFixture(): Promise<MainFixture> {
 
       // Runtime logins: tenant-only and GC worker memberships.
       const su = superUrl(main, MAIN_DB);
-      await sql(su, "GRANT brainfs_app TO tenant_app WITH INHERIT FALSE, SET TRUE");
-      await sql(su, "GRANT brainfs_app TO gc_worker WITH INHERIT FALSE, SET TRUE");
-      await sql(su, "GRANT brainfs_admin TO gc_worker WITH INHERIT FALSE, SET TRUE");
+      await sql(su, "GRANT brainfs_app TO rls_tenant_app WITH INHERIT FALSE, SET TRUE");
+      await sql(su, "GRANT brainfs_app TO rls_gc_worker WITH INHERIT FALSE, SET TRUE");
+      await sql(su, "GRANT brainfs_admin TO rls_gc_worker WITH INHERIT FALSE, SET TRUE");
 
       const rival = await sql(
         su,
@@ -556,30 +607,443 @@ async function exerciseKernos(fs: BrainFs, label: string): Promise<void> {
 
 describe("BFS-9 Postgres row-level security", () => {
   beforeAll(async () => {
-    main = startPgContainer("brainfs-rls");
-    await waitForPg(main);
+    main = sharedServer();
+    await takeSuiteLock(main);
+    // A run that crashed may have left the suite's databases and roles.
+    await resetAll(main);
+    // Login roles and the main database. brainfs_app and brainfs_admin stay absent until the
+    // first --with-rls migrate of the main fixture, after the isolated sections.
     const su = superUrl(main, "postgres");
-    await sql(superUrl(main, "template1"), "CREATE EXTENSION IF NOT EXISTS vector");
-    await sql(su, `CREATE ROLE migrator LOGIN PASSWORD '${PW}' NOSUPERUSER CREATEROLE`);
-    await sql(su, `CREATE ROLE tenant_app LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
-    await sql(su, `CREATE ROLE gc_worker LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
-    await sql(su, `CREATE ROLE ungranted LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-    await sql(su, `CREATE ROLE legacy_reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-    await createDatabase(main, MAIN_DB, "migrator");
-    migratorUrl = roleUrl(main, "migrator", MAIN_DB);
-    tenantUrl = roleUrl(main, "tenant_app", MAIN_DB);
-    ungrantedUrl = roleUrl(main, "ungranted", MAIN_DB);
-    legacyUrl = roleUrl(main, "legacy_reader", MAIN_DB);
+    await sql(su, `CREATE ROLE rls_migrator LOGIN PASSWORD '${PW}' NOSUPERUSER CREATEROLE`);
+    await sql(su, `CREATE ROLE rls_tenant_app LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
+    await sql(su, `CREATE ROLE rls_gc_worker LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
+    await sql(su, `CREATE ROLE rls_ungranted LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+    await sql(su, `CREATE ROLE rls_legacy_reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+    await createDatabase(main, MAIN_DB, "rls_migrator");
+    migratorUrl = roleUrl(main, "rls_migrator", MAIN_DB);
+    tenantUrl = roleUrl(main, "rls_tenant_app", MAIN_DB);
+    ungrantedUrl = roleUrl(main, "rls_ungranted", MAIN_DB);
+    legacyUrl = roleUrl(main, "rls_legacy_reader", MAIN_DB);
+  }, 30 * 60_000);
+
+  afterAll(async () => {
+    try {
+      if (main) await resetAll(main);
+    } finally {
+      await releaseSuiteLock();
+    }
   });
 
-  afterAll(() => {
-    for (const id of startedContainers) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", id], { stdio: "ignore", env: DOCKER_ENV });
-      } catch {
-        // already removed
+  // The isolated sections need brainfs_app and brainfs_admin absent, so they run before the main
+  // fixture creates them, and each drops its databases, its roles and the brainfs roles after.
+  describe("Isolated container: NOCREATEROLE migrations", () => {
+    let iso: PgContainer;
+    const isoUrl = (db: string) => roleUrl(iso, "rls_plain", db);
+    const ISO_DBS = ["rls_iso_a", "rls_iso_b", "rls_iso_c"] as const;
+
+    beforeAll(async () => {
+      iso = main;
+      const su = superUrl(iso, "postgres");
+      await sql(su, `CREATE ROLE rls_plain LOGIN PASSWORD '${PW}' NOSUPERUSER NOCREATEROLE`);
+      await sql(su, `CREATE ROLE rls_nogrants LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      for (const db of ISO_DBS) {
+        await createDatabase(iso, db, "rls_plain");
       }
-    }
+    });
+
+    afterAll(async () => {
+      await resetSuite(main, {
+        dbs: ISO_DBS,
+        roles: ["rls_plain", "rls_nogrants"],
+        brainfsRoles: true,
+      });
+    });
+
+    it("BFS-9 AC4.5: withRls without brainfs roles on a NOCREATEROLE login fails naming CREATE ROLE", async () => {
+      const err = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: isoUrl("rls_iso_a"),
+        migrate: true,
+        withSearch: true,
+        withRls: true,
+      }).then(
+        () => null,
+        (e: Error) => e,
+      );
+      expect(err).not.toBeNull();
+      expect(err?.message).toContain("CREATE ROLE brainfs_admin");
+      expect(err?.message).toContain("CREATE ROLE brainfs_app");
+      // The migration is one atomic statement: nothing was left behind.
+      const left = await sql(
+        isoUrl("rls_iso_a"),
+        "SELECT to_regclass('fs_files') IS NULL AS clean",
+      );
+      expect(left[0]?.clean).toBe(true);
+    });
+
+    it("BFS-9 AC14.1: default migrate on a NOCREATEROLE login keeps RLS off and every operation works", async () => {
+      const url = isoUrl("rls_iso_b");
+      const report = cliMigrate(url, ["--with-search"]);
+      expect(report).toEqual({ ok: true, withSearch: true, withRls: false, rlsEnabled: false });
+      const roles = await sql(
+        url,
+        "SELECT count(*)::int AS n FROM pg_roles WHERE rolname LIKE 'brainfs\\_%'",
+      );
+      expect(roles[0]?.n).toBe(0);
+      await expectRlsOffEverywhere(url);
+      const state = await rlsState(url);
+      for (const t of K1_TABLES) expect(state.has(t)).toBe(true);
+
+      const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url, withSearch: true });
+      await fs.writeFile("doc.txt", "kernos invoice doc\n");
+      await fs.writeFile("tmp/orphan.txt", `orphan ${randomUUID()}\n`);
+      const orphanSha = (await fs.statFile("tmp/orphan.txt"))?.sha256;
+      const del = fs.beginTurn({ sessionId: "s", turnId: "del-orphan" });
+      await del.deleteFile("tmp/orphan.txt");
+      await del.commit("delete orphan");
+      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos invoice doc\n");
+      await fs.indexFile("doc.txt", { embedding: angleEmbedding(0.4) });
+      expect((await fs.search("invoice", { limit: 5 })).map((h) => h.path)).toContain("doc.txt");
+      const gc = await fs.gcBlobs({ retainCommits: 0 });
+      expect(gc.deletedBlobs).toContain(orphanSha);
+    });
+
+    it("BFS-9 AC14.2: OFF-mode RPCs are SECURITY INVOKER and grant an unprivileged login nothing", async () => {
+      const url = roleUrl(iso, "rls_nogrants", "rls_iso_b");
+      await sql(superUrl(iso, "rls_iso_b"), "GRANT USAGE ON SCHEMA public TO rls_nogrants");
+      await withClient(url, async (c) => {
+        await expectSqlState(
+          c.query("SELECT * FROM app_read_files_batch('kernos', ARRAY['doc.txt'])"),
+          "42501",
+        );
+        await expectSqlState(c.query("SELECT app_gc_prune_and_collect('kernos', 0)"), "42501");
+      });
+      const secdef = await sql(
+        superUrl(iso, "rls_iso_b"),
+        "SELECT count(*)::int AS n FROM pg_proc WHERE (proname LIKE 'app\\_%' OR proname LIKE '\\_brainfs\\_%') AND prosecdef",
+      );
+      expect(secdef[0]?.n).toBe(0);
+    });
+
+    it("BFS-9 AC4.4: DBA-bootstrapped roles let a NOCREATEROLE login enable RLS", async () => {
+      const su = superUrl(iso, "postgres");
+      await sql(
+        su,
+        "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
+      );
+      await sql(
+        su,
+        "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
+      );
+      await sql(su, "GRANT brainfs_admin TO rls_plain WITH INHERIT FALSE, SET TRUE");
+      await sql(su, "GRANT brainfs_app TO rls_plain WITH INHERIT FALSE, SET TRUE");
+      const url = isoUrl("rls_iso_c");
+      const fs = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: url,
+        migrate: true,
+        withSearch: true,
+        withRls: true,
+      });
+      await fs.writeFile("doc.txt", "kernos doc\n");
+      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos doc\n");
+      await expectRlsOn(url, K1_TABLES);
+      const plain = await sql(
+        url,
+        "SELECT rolcreaterole FROM pg_roles WHERE rolname = 'rls_plain'",
+      );
+      expect(plain[0]?.rolcreaterole).toBe(false);
+    });
+  });
+
+  describe("Isolated container: unsafe roles, host policies, and repeated migrations", () => {
+    let hard: PgContainer;
+    const DB = "rls_hard_a" as const;
+    const su = (db: string) => superUrl(hard, db);
+    const migrateCli = (db: string, timeoutMs = 60_000) => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.BRAINFS_DATABASE_URL;
+      return spawnSync(CLI_BIN, ["--database-url", su(db), "migrate", "--with-rls"], {
+        encoding: "utf8",
+        env,
+        timeout: timeoutMs,
+      });
+    };
+
+    beforeAll(async () => {
+      hard = main;
+      await createDatabase(hard, DB);
+      await createDatabase(hard, "rls_hard_off");
+      await createDatabase(hard, "rls_hard_empty");
+      await sql(su("postgres"), `CREATE ROLE rls_reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+    });
+
+    afterAll(async () => {
+      await resetSuite(main, {
+        dbs: [DB, "rls_hard_off", "rls_hard_empty", "rls_hard_upgrade"],
+        roles: ["rls_reader", "rls_rotated", "rls_sneaky", "rls_group"],
+        brainfsRoles: true,
+      });
+    });
+
+    it("BFS-9 AC4.4: a brainfs_app with BYPASSRLS, or a login that inherits brainfs_admin through a group, blocks --with-rls", async () => {
+      const pgSu = su("postgres");
+      await sql(pgSu, "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
+      await sql(pgSu, "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER BYPASSRLS");
+      const bypass = migrateCli(DB);
+      expect(bypass.status).not.toBe(0);
+      expect(bypass.stderr).toContain("ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS");
+      expect((await sql(su(DB), "SELECT to_regclass('fs_files') IS NULL AS clean"))[0]?.clean).toBe(
+        true,
+      );
+
+      await sql(pgSu, "ALTER ROLE brainfs_app NOBYPASSRLS");
+      await sql(pgSu, "CREATE ROLE rls_group NOLOGIN INHERIT");
+      await sql(pgSu, "GRANT brainfs_admin TO rls_group WITH INHERIT TRUE");
+      await sql(pgSu, `CREATE ROLE rls_sneaky LOGIN PASSWORD '${PW}' NOSUPERUSER INHERIT`);
+      await sql(pgSu, "GRANT rls_group TO rls_sneaky WITH INHERIT TRUE");
+      const inherited = migrateCli(DB);
+      expect(inherited.status).not.toBe(0);
+      expect(inherited.stderr).toContain("role rls_sneaky inherits brainfs_admin");
+      expect(inherited.stderr).toContain("REVOKE rls_group FROM rls_sneaky;");
+
+      await sql(pgSu, "REVOKE rls_group FROM rls_sneaky");
+      const ok = migrateCli(DB);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(JSON.parse(ok.stdout.trim().split("\n").pop() ?? "{}")).toMatchObject({
+        rlsEnabled: true,
+      });
+      await expectRlsOn(su(DB), CORE_K1_TABLES);
+    });
+
+    it("BFS-9 AC1.3: a host policy USING (true) on fs_files does not widen workspace isolation", async () => {
+      for (const ws of ["kernos", "rival"]) {
+        const fs = await BrainFs.open({ workspaceId: ws, databaseUrl: su(DB) });
+        await fs.writeFile("secret.txt", `${ws} secret\n`);
+      }
+      await sql(su(DB), "CREATE POLICY legacy_allow ON fs_files USING (true) WITH CHECK (true)");
+      await sql(su("postgres"), "GRANT brainfs_app TO rls_reader WITH INHERIT FALSE, SET TRUE");
+      const policies = await sql(
+        su(DB),
+        "SELECT polname, polpermissive FROM pg_policy WHERE polrelid = 'fs_files'::regclass ORDER BY polname",
+      );
+      expect(policies).toEqual([
+        { polname: "brainfs_workspace_isolation", polpermissive: true },
+        { polname: "brainfs_workspace_isolation_strict", polpermissive: false },
+        { polname: "legacy_allow", polpermissive: true },
+      ]);
+      await withClient(roleUrl(hard, "rls_reader", DB), async (c) => {
+        await c.query("BEGIN");
+        await c.query("SET LOCAL ROLE brainfs_app");
+        await c.query("SELECT set_config('app.workspace_id', 'kernos', true)");
+        const seen = await c.query("SELECT DISTINCT workspace_id FROM fs_files ORDER BY 1");
+        expect(seen.rows).toEqual([{ workspace_id: "kernos" }]);
+        await expectSqlState(
+          c.query(
+            "UPDATE fs_files SET workspace_id = 'rival' WHERE workspace_id = 'kernos' RETURNING 1",
+          ),
+          "42501",
+        );
+        await c.query("ROLLBACK");
+      });
+    });
+
+    it("BFS-9 AC4.1: a repeated --with-rls migrate needs no ACCESS EXCLUSIVE lock and any login reads the ledger", async () => {
+      await withClient(su(DB), async (holder) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT count(*) FROM fs_files");
+        // Before the change-only DDL, the migrate queued behind this open transaction.
+        const again = migrateCli(DB, 30_000);
+        expect(again.error, "migrate blocked on a table lock").toBeUndefined();
+        expect(again.status, again.stderr).toBe(0);
+        await holder.query("COMMIT");
+      });
+      const ledger = await sql(
+        roleUrl(hard, "rls_reader", DB),
+        "SELECT version FROM fs_schema_migrations WHERE version = '20261207145519_workspace_rls'",
+      );
+      expect(ledger).toHaveLength(1);
+      await withClient(roleUrl(hard, "rls_reader", DB), async (c) => {
+        await expectSqlState(
+          c.query("INSERT INTO fs_schema_migrations (version) VALUES ('forged')"),
+          "42501",
+        );
+      });
+    });
+
+    it("BFS-9 AC4.7: a second login without brainfs_admin that runs migrate on an RLS database fails naming the GRANT", async () => {
+      await sql(su("postgres"), `CREATE ROLE rls_rotated LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      const res = spawnSync(
+        CLI_BIN,
+        ["--database-url", roleUrl(hard, "rls_rotated", DB), "migrate"],
+        {
+          encoding: "utf8",
+          timeout: 60_000,
+        },
+      );
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain("role rls_rotated cannot assume it");
+      expect(res.stderr).toContain(
+        "GRANT brainfs_admin TO rls_rotated WITH INHERIT FALSE, SET TRUE;",
+      );
+    });
+
+    it("BFS-9 AC14.4: an upgrade migrate that meets a live transaction fails in seconds, changes nothing, and succeeds on retry", async () => {
+      await createDatabase(hard, "rls_hard_upgrade");
+      const url = su("rls_hard_upgrade");
+      const plainMigrate = () =>
+        spawnSync(CLI_BIN, ["--database-url", url, "migrate"], {
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+      expect(plainMigrate().status).toBe(0);
+      const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url });
+      await fs.writeFile("doc.txt", "kernos doc\n");
+      // Back to the schema before the RPC migration: no composite keys, no ledger row.
+      await sql(url, "ALTER TABLE fs_files DROP CONSTRAINT fs_files_workspace_commit_fkey");
+      await sql(
+        url,
+        "ALTER TABLE fs_commit_changes DROP CONSTRAINT fs_commit_changes_workspace_commit_fkey",
+      );
+      await sql(url, "ALTER TABLE fs_commits DROP CONSTRAINT fs_commits_workspace_commit_key");
+      await sql(
+        url,
+        "DELETE FROM fs_schema_migrations WHERE version = '20261207145518_workspace_rpcs'",
+      );
+
+      await withClient(url, async (holder) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT count(*) FROM fs_files");
+        const started = Date.now();
+        const blocked = plainMigrate();
+        expect(blocked.error, "migrate queued behind the open transaction").toBeUndefined();
+        expect(blocked.status).not.toBe(0);
+        expect(blocked.stderr).toContain(
+          "could not lock fs_commits, fs_files and fs_commit_changes",
+        );
+        expect(Date.now() - started).toBeLessThan(20_000);
+        await holder.query("COMMIT");
+      });
+      const keyCount = async () =>
+        (
+          await sql(
+            url,
+            "SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'fs_commits_workspace_commit_key'",
+          )
+        )[0]?.n;
+      expect(await keyCount()).toBe(0);
+
+      expect(plainMigrate().status).toBe(0);
+      expect(await keyCount()).toBe(1);
+      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos doc\n");
+    });
+
+    it("BFS-9 AC14.6: withRls without migrate needs a Postgres backend and a database that already has RLS", async () => {
+      const onDb = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su(DB),
+        withRls: true,
+      });
+      expect((await onDb.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
+
+      await BrainFs.open({ workspaceId: "kernos", databaseUrl: su("rls_hard_off"), migrate: true });
+      const offErr = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su("rls_hard_off"),
+        withRls: true,
+      }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(offErr?.code).toBe("invalid_argument");
+      expect(offErr?.message).toContain("row-level security is not enabled on this database");
+
+      const memErr = await BrainFs.open({ workspaceId: "kernos", withRls: true }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(memErr?.code).toBe("invalid_argument");
+      expect(memErr?.message).toContain("withRls needs a Postgres backend");
+
+      // A database that never ran this release's migrate has no guard function: still a
+      // clear invalid_argument, not an undefined-function storage error.
+      const emptyErr = await BrainFs.open({
+        workspaceId: "kernos",
+        databaseUrl: su("rls_hard_empty"),
+        withRls: true,
+      }).then(
+        () => null,
+        (e: Error & { code?: string }) => e,
+      );
+      expect(emptyErr?.code).toBe("invalid_argument");
+
+      // The dbAdapter branch runs its own check.
+      for (const [db, rlsOn] of [
+        [DB, true],
+        ["rls_hard_off", false],
+        ["rls_hard_empty", false],
+      ] as const) {
+        await withClient(su(db), async (client) => {
+          const opened = BrainFs.open({
+            workspaceId: "kernos",
+            dbAdapter: pgAdapter(client),
+            withRls: true,
+          });
+          if (rlsOn) {
+            const fs = await opened;
+            expect((await fs.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
+          } else {
+            await expect(opened).rejects.toMatchObject({ code: "invalid_argument" });
+          }
+        });
+      }
+    });
+
+    it("BFS-9 AC4.4: brainfs_app or brainfs_admin with SUPERUSER or LOGIN, or brainfs_app inheriting brainfs_admin, blocks migrate", async () => {
+      const pgSu = su("postgres");
+      const cases = [
+        [
+          "brainfs_app",
+          "SUPERUSER",
+          "NOSUPERUSER",
+          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
+        ],
+        [
+          "brainfs_app",
+          "LOGIN",
+          "NOLOGIN",
+          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
+        ],
+        [
+          "brainfs_admin",
+          "SUPERUSER",
+          "NOSUPERUSER",
+          "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;",
+        ],
+        ["brainfs_admin", "LOGIN", "NOLOGIN", "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;"],
+      ] as const;
+      for (const [role, bad, good, fix] of cases) {
+        await sql(pgSu, `ALTER ROLE ${role} ${bad}`);
+        try {
+          const res = migrateCli(DB);
+          expect(res.status, `${role} ${bad}`).not.toBe(0);
+          expect(res.stderr).toContain(fix);
+        } finally {
+          await sql(pgSu, `ALTER ROLE ${role} ${good}`);
+        }
+      }
+
+      await sql(pgSu, "GRANT brainfs_admin TO brainfs_app WITH INHERIT TRUE");
+      try {
+        const res = migrateCli(DB);
+        expect(res.status).not.toBe(0);
+        expect(res.stderr).toContain("role brainfs_app inherits brainfs_admin");
+        expect(res.stderr).toContain("REVOKE brainfs_admin FROM brainfs_app;");
+      } finally {
+        await sql(pgSu, "REVOKE brainfs_admin FROM brainfs_app");
+      }
+      expect(migrateCli(DB).status).toBe(0);
+    });
   });
 
   describe("R1: opt-in workspace row-level security", () => {
@@ -683,8 +1147,8 @@ describe("BFS-9 Postgres row-level security", () => {
 
       beforeAll(async () => {
         await ensureMainFixture();
-        await createDatabase(main, DB, "migrator");
-        url = roleUrl(main, "migrator", DB);
+        await createDatabase(main, DB, "rls_migrator");
+        url = roleUrl(main, "rls_migrator", DB);
         cliMigrate(url, ["--with-search", "--with-rls"]);
         const k = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url });
         await k.writeFile("shared/config.json", '{"owner":"kernos"}');
@@ -794,7 +1258,7 @@ describe("BFS-9 Postgres row-level security", () => {
       await expectRlsOn(migratorUrl, K1_TABLES);
       const roles = await sql(
         migratorUrl,
-        "SELECT rolname, rolsuper, rolcreaterole FROM pg_roles WHERE rolname = 'migrator'",
+        "SELECT rolname, rolsuper, rolcreaterole FROM pg_roles WHERE rolname = 'rls_migrator'",
       );
       expect(roles[0]).toMatchObject({ rolsuper: false, rolcreaterole: true });
     });
@@ -802,8 +1266,8 @@ describe("BFS-9 Postgres row-level security", () => {
     it("BFS-9 AC4.2: withRls on core-only, then deferred withSearch protects fs_chunks, then a no-op", async () => {
       await ensureMainFixture();
       const DB = "rls_ac42";
-      await createDatabase(main, DB, "migrator");
-      const url = roleUrl(main, "migrator", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      const url = roleUrl(main, "rls_migrator", DB);
       await BrainFs.open({ workspaceId: "kernos", databaseUrl: url, migrate: true, withRls: true });
       await expectRlsOn(url, CORE_K1_TABLES);
       expect((await rlsState(url)).has("fs_chunks")).toBe(false);
@@ -853,8 +1317,8 @@ describe("BFS-9 Postgres row-level security", () => {
     it("BFS-9 AC4.3: dbAdapter migration with withSearch and withRls succeeds twice", async () => {
       await ensureMainFixture();
       const DB = "rls_ac43";
-      await createDatabase(main, DB, "migrator");
-      const url = roleUrl(main, "migrator", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      const url = roleUrl(main, "rls_migrator", DB);
       await withClient(url, async (client) => {
         for (let i = 0; i < 2; i += 1) {
           const fs = await BrainFs.open({
@@ -912,14 +1376,14 @@ describe("BFS-9 Postgres row-level security", () => {
       await ensureMainFixture();
       await expect(
         BrainFs.open({ workspaceId: "kernos", databaseUrl: ungrantedUrl }),
-      ).rejects.toThrow("GRANT brainfs_app TO ungranted WITH INHERIT FALSE, SET TRUE;");
+      ).rejects.toThrow("GRANT brainfs_app TO rls_ungranted WITH INHERIT FALSE, SET TRUE;");
     });
 
     it("BFS-9 AC14.3: deferred withSearch in default mode installs search RPCs and keeps RLS off", async () => {
       await ensureMainFixture();
       const DB = "rls_ac143";
-      await createDatabase(main, DB, "migrator");
-      const url = roleUrl(main, "migrator", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      const url = roleUrl(main, "rls_migrator", DB);
       await BrainFs.open({ workspaceId: "kernos", databaseUrl: url, migrate: true });
       expect((await rlsState(url)).has("fs_chunks")).toBe(false);
       const fs = await BrainFs.open({
@@ -982,8 +1446,8 @@ describe("BFS-9 Postgres row-level security", () => {
     it("BFS-9 AC14.5: disabling RLS on fs_files makes open and gcBlobs fail closed until --with-rls repairs it", async () => {
       await ensureMainFixture();
       const DB = "rls_ac145";
-      await createDatabase(main, DB, "migrator");
-      const url = roleUrl(main, "migrator", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      const url = roleUrl(main, "rls_migrator", DB);
       cliMigrate(url, ["--with-search", "--with-rls"]);
       const handle = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url });
       await handle.writeFile("doc.txt", "kernos doc\n");
@@ -1035,390 +1499,6 @@ describe("BFS-9 Postgres row-level security", () => {
     }, 600_000);
   });
 
-  describe("Isolated container: NOCREATEROLE migrations", () => {
-    let iso: PgContainer;
-    const isoUrl = (db: string) => roleUrl(iso, "plain", db);
-
-    beforeAll(async () => {
-      iso = startPgContainer("brainfs-rls-iso");
-      await waitForPg(iso);
-      const su = superUrl(iso, "postgres");
-      await sql(superUrl(iso, "template1"), "CREATE EXTENSION IF NOT EXISTS vector");
-      await sql(su, `CREATE ROLE plain LOGIN PASSWORD '${PW}' NOSUPERUSER NOCREATEROLE`);
-      await sql(su, `CREATE ROLE nogrants LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-      for (const db of ["iso_a", "iso_b", "iso_c"]) {
-        await createDatabase(iso, db, "plain");
-      }
-    });
-
-    it("BFS-9 AC4.5: withRls without brainfs roles on a NOCREATEROLE login fails naming CREATE ROLE", async () => {
-      const err = await BrainFs.open({
-        workspaceId: "kernos",
-        databaseUrl: isoUrl("iso_a"),
-        migrate: true,
-        withSearch: true,
-        withRls: true,
-      }).then(
-        () => null,
-        (e: Error) => e,
-      );
-      expect(err).not.toBeNull();
-      expect(err?.message).toContain("CREATE ROLE brainfs_admin");
-      expect(err?.message).toContain("CREATE ROLE brainfs_app");
-      // The migration is one atomic statement: nothing was left behind.
-      const left = await sql(isoUrl("iso_a"), "SELECT to_regclass('fs_files') IS NULL AS clean");
-      expect(left[0]?.clean).toBe(true);
-    });
-
-    it("BFS-9 AC14.1: default migrate on a NOCREATEROLE login keeps RLS off and every operation works", async () => {
-      const url = isoUrl("iso_b");
-      const report = cliMigrate(url, ["--with-search"]);
-      expect(report).toEqual({ ok: true, withSearch: true, withRls: false, rlsEnabled: false });
-      const roles = await sql(
-        url,
-        "SELECT count(*)::int AS n FROM pg_roles WHERE rolname LIKE 'brainfs\\_%'",
-      );
-      expect(roles[0]?.n).toBe(0);
-      await expectRlsOffEverywhere(url);
-      const state = await rlsState(url);
-      for (const t of K1_TABLES) expect(state.has(t)).toBe(true);
-
-      const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url, withSearch: true });
-      await fs.writeFile("doc.txt", "kernos invoice doc\n");
-      await fs.writeFile("tmp/orphan.txt", `orphan ${randomUUID()}\n`);
-      const orphanSha = (await fs.statFile("tmp/orphan.txt"))?.sha256;
-      const del = fs.beginTurn({ sessionId: "s", turnId: "del-orphan" });
-      await del.deleteFile("tmp/orphan.txt");
-      await del.commit("delete orphan");
-      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos invoice doc\n");
-      await fs.indexFile("doc.txt", { embedding: angleEmbedding(0.4) });
-      expect((await fs.search("invoice", { limit: 5 })).map((h) => h.path)).toContain("doc.txt");
-      const gc = await fs.gcBlobs({ retainCommits: 0 });
-      expect(gc.deletedBlobs).toContain(orphanSha);
-    });
-
-    it("BFS-9 AC14.2: OFF-mode RPCs are SECURITY INVOKER and grant an unprivileged login nothing", async () => {
-      const url = roleUrl(iso, "nogrants", "iso_b");
-      await sql(superUrl(iso, "iso_b"), "GRANT USAGE ON SCHEMA public TO nogrants");
-      await withClient(url, async (c) => {
-        await expectSqlState(
-          c.query("SELECT * FROM app_read_files_batch('kernos', ARRAY['doc.txt'])"),
-          "42501",
-        );
-        await expectSqlState(c.query("SELECT app_gc_prune_and_collect('kernos', 0)"), "42501");
-      });
-      const secdef = await sql(
-        superUrl(iso, "iso_b"),
-        "SELECT count(*)::int AS n FROM pg_proc WHERE (proname LIKE 'app\\_%' OR proname LIKE '\\_brainfs\\_%') AND prosecdef",
-      );
-      expect(secdef[0]?.n).toBe(0);
-    });
-
-    it("BFS-9 AC4.4: DBA-bootstrapped roles let a NOCREATEROLE login enable RLS", async () => {
-      const su = superUrl(iso, "postgres");
-      await sql(
-        su,
-        "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
-      );
-      await sql(
-        su,
-        "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
-      );
-      await sql(su, "GRANT brainfs_admin TO plain WITH INHERIT FALSE, SET TRUE");
-      await sql(su, "GRANT brainfs_app TO plain WITH INHERIT FALSE, SET TRUE");
-      const url = isoUrl("iso_c");
-      const fs = await BrainFs.open({
-        workspaceId: "kernos",
-        databaseUrl: url,
-        migrate: true,
-        withSearch: true,
-        withRls: true,
-      });
-      await fs.writeFile("doc.txt", "kernos doc\n");
-      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos doc\n");
-      await expectRlsOn(url, K1_TABLES);
-      const plain = await sql(url, "SELECT rolcreaterole FROM pg_roles WHERE rolname = 'plain'");
-      expect(plain[0]?.rolcreaterole).toBe(false);
-    });
-  });
-
-  describe("Isolated container: unsafe roles, host policies, and repeated migrations", () => {
-    let hard: PgContainer;
-    const DB = "hard_a";
-    const su = (db: string) => superUrl(hard, db);
-    const migrateCli = (db: string, timeoutMs = 60_000) => {
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      delete env.BRAINFS_DATABASE_URL;
-      return spawnSync(CLI_BIN, ["--database-url", su(db), "migrate", "--with-rls"], {
-        encoding: "utf8",
-        env,
-        timeout: timeoutMs,
-      });
-    };
-
-    beforeAll(async () => {
-      hard = startPgContainer("brainfs-rls-hard");
-      await waitForPg(hard);
-      await sql(su("postgres"), `CREATE DATABASE ${DB}`);
-      await sql(su("postgres"), "CREATE DATABASE hard_off");
-      await sql(su("postgres"), "CREATE DATABASE hard_empty");
-      await sql(su("postgres"), `CREATE ROLE reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-    });
-
-    it("BFS-9 AC4.4: a brainfs_app with BYPASSRLS, or a login that inherits brainfs_admin through a group, blocks --with-rls", async () => {
-      const pgSu = su("postgres");
-      await sql(pgSu, "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
-      await sql(pgSu, "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER BYPASSRLS");
-      const bypass = migrateCli(DB);
-      expect(bypass.status).not.toBe(0);
-      expect(bypass.stderr).toContain("ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS");
-      expect((await sql(su(DB), "SELECT to_regclass('fs_files') IS NULL AS clean"))[0]?.clean).toBe(
-        true,
-      );
-
-      await sql(pgSu, "ALTER ROLE brainfs_app NOBYPASSRLS");
-      await sql(pgSu, "CREATE ROLE bfs_group NOLOGIN INHERIT");
-      await sql(pgSu, "GRANT brainfs_admin TO bfs_group WITH INHERIT TRUE");
-      await sql(pgSu, `CREATE ROLE sneaky LOGIN PASSWORD '${PW}' NOSUPERUSER INHERIT`);
-      await sql(pgSu, "GRANT bfs_group TO sneaky WITH INHERIT TRUE");
-      const inherited = migrateCli(DB);
-      expect(inherited.status).not.toBe(0);
-      expect(inherited.stderr).toContain("role sneaky inherits brainfs_admin");
-      expect(inherited.stderr).toContain("REVOKE bfs_group FROM sneaky;");
-
-      await sql(pgSu, "REVOKE bfs_group FROM sneaky");
-      const ok = migrateCli(DB);
-      expect(ok.status, ok.stderr).toBe(0);
-      expect(JSON.parse(ok.stdout.trim().split("\n").pop() ?? "{}")).toMatchObject({
-        rlsEnabled: true,
-      });
-      await expectRlsOn(su(DB), CORE_K1_TABLES);
-    });
-
-    it("BFS-9 AC1.3: a host policy USING (true) on fs_files does not widen workspace isolation", async () => {
-      for (const ws of ["kernos", "rival"]) {
-        const fs = await BrainFs.open({ workspaceId: ws, databaseUrl: su(DB) });
-        await fs.writeFile("secret.txt", `${ws} secret\n`);
-      }
-      await sql(su(DB), "CREATE POLICY legacy_allow ON fs_files USING (true) WITH CHECK (true)");
-      await sql(su("postgres"), "GRANT brainfs_app TO reader WITH INHERIT FALSE, SET TRUE");
-      const policies = await sql(
-        su(DB),
-        "SELECT polname, polpermissive FROM pg_policy WHERE polrelid = 'fs_files'::regclass ORDER BY polname",
-      );
-      expect(policies).toEqual([
-        { polname: "brainfs_workspace_isolation", polpermissive: true },
-        { polname: "brainfs_workspace_isolation_strict", polpermissive: false },
-        { polname: "legacy_allow", polpermissive: true },
-      ]);
-      await withClient(roleUrl(hard, "reader", DB), async (c) => {
-        await c.query("BEGIN");
-        await c.query("SET LOCAL ROLE brainfs_app");
-        await c.query("SELECT set_config('app.workspace_id', 'kernos', true)");
-        const seen = await c.query("SELECT DISTINCT workspace_id FROM fs_files ORDER BY 1");
-        expect(seen.rows).toEqual([{ workspace_id: "kernos" }]);
-        await expectSqlState(
-          c.query(
-            "UPDATE fs_files SET workspace_id = 'rival' WHERE workspace_id = 'kernos' RETURNING 1",
-          ),
-          "42501",
-        );
-        await c.query("ROLLBACK");
-      });
-    });
-
-    it("BFS-9 AC4.1: a repeated --with-rls migrate needs no ACCESS EXCLUSIVE lock and any login reads the ledger", async () => {
-      await withClient(su(DB), async (holder) => {
-        await holder.query("BEGIN");
-        await holder.query("SELECT count(*) FROM fs_files");
-        // Before the change-only DDL, the migrate queued behind this open transaction.
-        const again = migrateCli(DB, 30_000);
-        expect(again.error, "migrate blocked on a table lock").toBeUndefined();
-        expect(again.status, again.stderr).toBe(0);
-        await holder.query("COMMIT");
-      });
-      const ledger = await sql(
-        roleUrl(hard, "reader", DB),
-        "SELECT version FROM fs_schema_migrations WHERE version = '20261207145519_workspace_rls'",
-      );
-      expect(ledger).toHaveLength(1);
-      await withClient(roleUrl(hard, "reader", DB), async (c) => {
-        await expectSqlState(
-          c.query("INSERT INTO fs_schema_migrations (version) VALUES ('forged')"),
-          "42501",
-        );
-      });
-    });
-
-    it("BFS-9 AC4.7: a second login without brainfs_admin that runs migrate on an RLS database fails naming the GRANT", async () => {
-      await sql(su("postgres"), `CREATE ROLE rotated LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-      const res = spawnSync(CLI_BIN, ["--database-url", roleUrl(hard, "rotated", DB), "migrate"], {
-        encoding: "utf8",
-        timeout: 60_000,
-      });
-      expect(res.status).not.toBe(0);
-      expect(res.stderr).toContain("role rotated cannot assume it");
-      expect(res.stderr).toContain("GRANT brainfs_admin TO rotated WITH INHERIT FALSE, SET TRUE;");
-    });
-
-    it("BFS-9 AC14.4: an upgrade migrate that meets a live transaction fails in seconds, changes nothing, and succeeds on retry", async () => {
-      await sql(su("postgres"), "CREATE DATABASE hard_upgrade");
-      const url = su("hard_upgrade");
-      const plainMigrate = () =>
-        spawnSync(CLI_BIN, ["--database-url", url, "migrate"], {
-          encoding: "utf8",
-          timeout: 60_000,
-        });
-      expect(plainMigrate().status).toBe(0);
-      const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: url });
-      await fs.writeFile("doc.txt", "kernos doc\n");
-      // Back to the schema before the RPC migration: no composite keys, no ledger row.
-      await sql(url, "ALTER TABLE fs_files DROP CONSTRAINT fs_files_workspace_commit_fkey");
-      await sql(
-        url,
-        "ALTER TABLE fs_commit_changes DROP CONSTRAINT fs_commit_changes_workspace_commit_fkey",
-      );
-      await sql(url, "ALTER TABLE fs_commits DROP CONSTRAINT fs_commits_workspace_commit_key");
-      await sql(
-        url,
-        "DELETE FROM fs_schema_migrations WHERE version = '20261207145518_workspace_rpcs'",
-      );
-
-      await withClient(url, async (holder) => {
-        await holder.query("BEGIN");
-        await holder.query("SELECT count(*) FROM fs_files");
-        const started = Date.now();
-        const blocked = plainMigrate();
-        expect(blocked.error, "migrate queued behind the open transaction").toBeUndefined();
-        expect(blocked.status).not.toBe(0);
-        expect(blocked.stderr).toContain(
-          "could not lock fs_commits, fs_files and fs_commit_changes",
-        );
-        expect(Date.now() - started).toBeLessThan(20_000);
-        await holder.query("COMMIT");
-      });
-      const keyCount = async () =>
-        (
-          await sql(
-            url,
-            "SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'fs_commits_workspace_commit_key'",
-          )
-        )[0]?.n;
-      expect(await keyCount()).toBe(0);
-
-      expect(plainMigrate().status).toBe(0);
-      expect(await keyCount()).toBe(1);
-      expect((await fs.readFile("doc.txt")).toString("utf8")).toBe("kernos doc\n");
-    });
-
-    it("BFS-9 AC14.6: withRls without migrate needs a Postgres backend and a database that already has RLS", async () => {
-      const onDb = await BrainFs.open({
-        workspaceId: "kernos",
-        databaseUrl: su(DB),
-        withRls: true,
-      });
-      expect((await onDb.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
-
-      await BrainFs.open({ workspaceId: "kernos", databaseUrl: su("hard_off"), migrate: true });
-      const offErr = await BrainFs.open({
-        workspaceId: "kernos",
-        databaseUrl: su("hard_off"),
-        withRls: true,
-      }).then(
-        () => null,
-        (e: Error & { code?: string }) => e,
-      );
-      expect(offErr?.code).toBe("invalid_argument");
-      expect(offErr?.message).toContain("row-level security is not enabled on this database");
-
-      const memErr = await BrainFs.open({ workspaceId: "kernos", withRls: true }).then(
-        () => null,
-        (e: Error & { code?: string }) => e,
-      );
-      expect(memErr?.code).toBe("invalid_argument");
-      expect(memErr?.message).toContain("withRls needs a Postgres backend");
-
-      // A database that never ran this release's migrate has no guard function: still a
-      // clear invalid_argument, not an undefined-function storage error.
-      const emptyErr = await BrainFs.open({
-        workspaceId: "kernos",
-        databaseUrl: su("hard_empty"),
-        withRls: true,
-      }).then(
-        () => null,
-        (e: Error & { code?: string }) => e,
-      );
-      expect(emptyErr?.code).toBe("invalid_argument");
-
-      // The dbAdapter branch runs its own check.
-      for (const [db, rlsOn] of [
-        [DB, true],
-        ["hard_off", false],
-        ["hard_empty", false],
-      ] as const) {
-        await withClient(su(db), async (client) => {
-          const opened = BrainFs.open({
-            workspaceId: "kernos",
-            dbAdapter: pgAdapter(client),
-            withRls: true,
-          });
-          if (rlsOn) {
-            const fs = await opened;
-            expect((await fs.readFile("secret.txt")).toString("utf8")).toBe("kernos secret\n");
-          } else {
-            await expect(opened).rejects.toMatchObject({ code: "invalid_argument" });
-          }
-        });
-      }
-    });
-
-    it("BFS-9 AC4.4: brainfs_app or brainfs_admin with SUPERUSER or LOGIN, or brainfs_app inheriting brainfs_admin, blocks migrate", async () => {
-      const pgSu = su("postgres");
-      const cases = [
-        [
-          "brainfs_app",
-          "SUPERUSER",
-          "NOSUPERUSER",
-          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
-        ],
-        [
-          "brainfs_app",
-          "LOGIN",
-          "NOLOGIN",
-          "ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS;",
-        ],
-        [
-          "brainfs_admin",
-          "SUPERUSER",
-          "NOSUPERUSER",
-          "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;",
-        ],
-        ["brainfs_admin", "LOGIN", "NOLOGIN", "ALTER ROLE brainfs_admin NOSUPERUSER NOLOGIN;"],
-      ] as const;
-      for (const [role, bad, good, fix] of cases) {
-        await sql(pgSu, `ALTER ROLE ${role} ${bad}`);
-        try {
-          const res = migrateCli(DB);
-          expect(res.status, `${role} ${bad}`).not.toBe(0);
-          expect(res.stderr).toContain(fix);
-        } finally {
-          await sql(pgSu, `ALTER ROLE ${role} ${good}`);
-        }
-      }
-
-      await sql(pgSu, "GRANT brainfs_admin TO brainfs_app WITH INHERIT TRUE");
-      try {
-        const res = migrateCli(DB);
-        expect(res.status).not.toBe(0);
-        expect(res.stderr).toContain("role brainfs_app inherits brainfs_admin");
-        expect(res.stderr).toContain("REVOKE brainfs_admin FROM brainfs_app;");
-      } finally {
-        await sql(pgSu, "REVOKE brainfs_admin FROM brainfs_app");
-      }
-      expect(migrateCli(DB).status).toBe(0);
-    });
-  });
-
   describe("R2: store RPCs scope every transaction", () => {
     it("BFS-9 AC5.1: SDK over a superuser databaseUrl operates cleanly on kernos", async () => {
       await ensureMainFixture();
@@ -1435,7 +1515,7 @@ describe("BFS-9 Postgres row-level security", () => {
       await ensureMainFixture();
       const grants = await sql(
         superUrl(main, MAIN_DB),
-        "SELECT count(*)::int AS n FROM information_schema.role_table_grants WHERE grantee = 'tenant_app'",
+        "SELECT count(*)::int AS n FROM information_schema.role_table_grants WHERE grantee = 'rls_tenant_app'",
       );
       expect(grants[0]?.n).toBe(0);
       await exerciseKernos(await openTenant("kernos"), "tenant");
@@ -1466,7 +1546,7 @@ describe("BFS-9 Postgres row-level security", () => {
         const after = await client.query(
           "SELECT current_user AS u, current_setting('role') AS r, current_setting('app.workspace_id', true) AS ws",
         );
-        expect(after.rows[0]).toEqual({ u: "tenant_app", r: "none", ws: "rival" });
+        expect(after.rows[0]).toEqual({ u: "rls_tenant_app", r: "none", ws: "rival" });
         await client.query("RESET app.workspace_id");
       });
     });
@@ -1643,7 +1723,7 @@ describe("BFS-9 Postgres row-level security", () => {
         const idle = await client.query(
           "SELECT current_user AS u, COALESCE(current_setting('app.workspace_id', true), '') AS ws",
         );
-        expect(idle.rows[0]).toEqual({ u: "migrator", ws: "" });
+        expect(idle.rows[0]).toEqual({ u: "rls_migrator", ws: "" });
       });
     });
   });
@@ -1833,11 +1913,11 @@ describe("BFS-9 Postgres row-level security", () => {
 
     beforeAll(async () => {
       await ensureMainFixture();
-      await createDatabase(main, DB, "migrator");
-      url = roleUrl(main, "migrator", DB);
-      tenantPinsUrl = roleUrl(main, "tenant_app", DB);
-      gcPinsUrl = roleUrl(main, "gc_worker", DB);
-      ungrantedPinsUrl = roleUrl(main, "ungranted", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      url = roleUrl(main, "rls_migrator", DB);
+      tenantPinsUrl = roleUrl(main, "rls_tenant_app", DB);
+      gcPinsUrl = roleUrl(main, "rls_gc_worker", DB);
+      ungrantedPinsUrl = roleUrl(main, "rls_ungranted", DB);
       cliMigrate(url, ["--with-rls"]);
     });
 
@@ -1968,8 +2048,8 @@ describe("BFS-9 Postgres row-level security", () => {
 
     beforeAll(async () => {
       await ensureMainFixture();
-      await createDatabase(main, DB, "migrator");
-      url = roleUrl(main, "migrator", DB);
+      await createDatabase(main, DB, "rls_migrator");
+      url = roleUrl(main, "rls_migrator", DB);
       cliMigrate(url, ["--with-search", "--with-rls"]);
     });
 
@@ -2094,8 +2174,8 @@ describe("BFS-9 Postgres row-level security", () => {
 
       beforeAll(async () => {
         await ensureMainFixture();
-        await createDatabase(main, DB9, "migrator");
-        url9 = roleUrl(main, "migrator", DB9);
+        await createDatabase(main, DB9, "rls_migrator");
+        url9 = roleUrl(main, "rls_migrator", DB9);
         cliMigrate(url9, ["--with-search", "--with-rls"]);
         for (const ws of ["kernos", "rival"]) {
           const fs = await BrainFs.open({ workspaceId: ws, databaseUrl: url9 });
@@ -2122,7 +2202,7 @@ describe("BFS-9 Postgres row-level security", () => {
       });
 
       it("BFS-9 AC9.2: a dedicated GC login runs gcBlobs and leaves current_user restored", async () => {
-        await withClient(roleUrl(main, "gc_worker", DB9), async (client) => {
+        await withClient(roleUrl(main, "rls_gc_worker", DB9), async (client) => {
           const fs = await BrainFs.open({ workspaceId: "kernos", dbAdapter: pgAdapter(client) });
           const res = await fs.gcBlobs({ retainCommits: 0 });
           expect(res.deletedBlobs).toContain(orphans.kernos);
@@ -2130,14 +2210,14 @@ describe("BFS-9 Postgres row-level security", () => {
           const who = await client.query(
             "SELECT current_user AS u, current_setting('role') AS r, COALESCE(current_setting('app.workspace_id', true), '') AS ws",
           );
-          expect(who.rows[0]).toEqual({ u: "gc_worker", r: "none", ws: "" });
+          expect(who.rows[0]).toEqual({ u: "rls_gc_worker", r: "none", ws: "" });
         });
       });
 
       it("BFS-9 AC9.3: a tenant-only login writes, reads, and searches kernos only", async () => {
         const fs = await BrainFs.open({
           workspaceId: "kernos",
-          databaseUrl: roleUrl(main, "tenant_app", DB9),
+          databaseUrl: roleUrl(main, "rls_tenant_app", DB9),
           withSearch: true,
         });
         await fs.writeFile("tenant.txt", "tenant invoice write\n");
@@ -2150,7 +2230,7 @@ describe("BFS-9 Postgres row-level security", () => {
       });
 
       it("BFS-9 AC9.4: a tenant-only login cannot SET LOCAL ROLE brainfs_admin", async () => {
-        await withClient(roleUrl(main, "tenant_app", DB9), async (c) => {
+        await withClient(roleUrl(main, "rls_tenant_app", DB9), async (c) => {
           await c.query("BEGIN");
           await expectSqlState(c.query("SET LOCAL ROLE brainfs_admin"), "42501");
           await c.query("ROLLBACK");
@@ -2160,7 +2240,7 @@ describe("BFS-9 Postgres row-level security", () => {
       it("BFS-9 AC9.5: a tenant-only login running gcBlobs fails naming brainfs_admin", async () => {
         const fs = await BrainFs.open({
           workspaceId: "rival",
-          databaseUrl: roleUrl(main, "tenant_app", DB9),
+          databaseUrl: roleUrl(main, "rls_tenant_app", DB9),
         });
         await expect(fs.gcBlobs({ retainCommits: 0 })).rejects.toThrow("brainfs_admin");
         const still = await sql(superUrl(main, DB9), "SELECT 1 FROM fs_blobs WHERE sha256 = $1", [
@@ -2174,9 +2254,9 @@ describe("BFS-9 Postgres row-level security", () => {
   describe("R5: wire budgets and index plans", () => {
     it("BFS-9 AC10: readFiles and writeFiles + commit keep their wire budgets with RLS active", async () => {
       await ensureMainFixture();
-      const proxy = await startPgWireCounterProxy(main.port);
+      const proxy = await startPgWireCounterProxy(main.host, main.port);
       try {
-        const proxied = `postgresql://tenant_app:${PW}@127.0.0.1:${proxy.port}/${MAIN_DB}`;
+        const proxied = `postgresql://rls_tenant_app:${PW}@127.0.0.1:${proxy.port}/${MAIN_DB}`;
         const fs = await BrainFs.open({ workspaceId: "kernos-wire", databaseUrl: proxied });
         const filePath = (i: number) =>
           `packages/pkg_${Math.floor(i / 200)}/src/mod_${String(i).padStart(4, "0")}.ts`;
@@ -2222,9 +2302,9 @@ describe("BFS-9 Postgres row-level security", () => {
     });
 
     describe("AC11 plans", () => {
-      async function seedPlanDb(db: string, withRls: boolean): Promise<string> {
-        await createDatabase(main, db, "migrator");
-        const url = roleUrl(main, "migrator", db);
+      async function seedPlanDb(db: SuiteDb, withRls: boolean): Promise<string> {
+        await createDatabase(main, db, "rls_migrator");
+        const url = roleUrl(main, "rls_migrator", db);
         cliMigrate(url, withRls ? ["--with-search", "--with-rls"] : ["--with-search"]);
         const fs = await BrainFs.open({
           workspaceId: "kernos",

@@ -1,0 +1,26 @@
+{
+  "modalEnvironment": "braingrid-dev",
+  "modalApp": "orca-brainfs",
+  "repoUrl": "https://github.com/BrainGridAI/brainfs.git",
+  "repoRef": "dev",
+  "projectRoot": "/workspace/brainfs",
+  "prepare": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt && $HOME/.cargo/bin/cargo clippy --version && $HOME/.cargo/bin/cargo fmt --version && pnpm install --frozen-lockfile --prefer-offline && node scripts/rust-gate.mjs dist",
+  "env": {
+    "LANG": "C.UTF-8",
+    "KIT_SANDBOX": "modal"
+  },
+  "cpu": 8,
+  "memoryMiB": 16384,
+  "checkCpu": 8,
+  "checkMemoryMiB": 16384,
+  "sandboxTimeoutSeconds": 86400,
+  "port": 7331,
+  "orcaServerVersion": "1.4.291",
+  "orcaServerSha256": "e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633",
+  "kitRef": "kit-v4.0.8",
+  "checkShards": 2,
+  "baseImageId": "im-01MACZKCCQTM2CXHM542JAAHF9",
+  "checkShardMinutes": 30,
+  "checkUnits": ["node", "scripts/kit-units.mjs"],
+  "baseImageKit": "4.0.8"
+}

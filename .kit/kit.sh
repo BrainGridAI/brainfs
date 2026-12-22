@@ -7,7 +7,7 @@ set -u
 VERB="${1:-}"
 [ $# -gt 0 ] && shift
 case "$VERB" in
-  archive|dev|exit-codes|rules|setup|test|version|watchdog) RC=0 ;;
+  advise|archive|dev|exit-codes|report-problem|rules|setup|test|version|watchdog) RC=0 ;;
   host|pr|record) RC=4 ;;
   *) RC=1 ;;
 esac
@@ -20,8 +20,9 @@ fi
 if [ -z "$KIT" ] || [ ! -f "$KIT" ]; then
   MSG="[kit shim] KIT MISSING: no kit launcher at ${KIT_HOME:-$HOME/.kit}/bin/kit and none on the PATH. '$VERB' did nothing (exit $RC). Repair: run install.sh in a clone of the skills repository."
   printf '%s\n' "$MSG" >&2
-  mkdir -p .context 2>/dev/null || true
-  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MSG" >> .context/kit-errors.log 2>/dev/null || true
+  D=.context; if [ -d .kit/state ] || [ ! -d .context ]; then D=.kit/state; fi # SKL-339: an old checkout keeps .context
+  mkdir -p "$D" 2>/dev/null && { [ -e "$D/.gitignore" ] || printf "# The kit's state and logs: never committed.\n*\n" > "$D/.gitignore"; } 2>/dev/null
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$MSG" >> "$D/kit-errors.log" 2>/dev/null || true
   exit "$RC"
 fi
 case "$VERB" in

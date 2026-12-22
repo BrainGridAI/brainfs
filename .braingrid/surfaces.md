@@ -15,8 +15,8 @@ A new surface is added here first, in the change that creates it.
 
 | Surface | Tag | What it is | Code | A scenario on it runs as |
 |---|---|---|---|---|
-| Node SDK | `@sdk` | The unscoped `brainfs` npm package (`brainfs` core SDK and `brainfs/ai` Vercel AI SDK ToolSet) backed by `napi-rs` | `packages/brainfs/` | `@unit` or `@integration` |
-| Mount Gateway | `@gateway` | Stateless HTTPS + SSE Mount Gateway (`brainfs/gateway` Fetch handler and `crates/brainfs-gateway/`) | `crates/brainfs-gateway/`, `packages/brainfs/src/gateway/` | `@integration` |
+| Node SDK | `@sdk` | The scoped `@braingrid/brainfs` npm package (`@braingrid/brainfs` core SDK and `@braingrid/brainfs/ai` Vercel AI SDK ToolSet) backed by `napi-rs` | `packages/brainfs/` | `@unit` or `@integration` |
+| Mount Gateway | `@gateway` | Stateless HTTPS + SSE Mount Gateway (`@braingrid/brainfs/gateway` Fetch handler and `crates/brainfs-gateway/`) | `crates/brainfs-gateway/`, `packages/brainfs/src/gateway/` | `@integration` |
 | CLI and Mount | `@cli` | The static `brainfs` CLI binary (`mount`, `sync`, `migrate`, `serve`, `token`, `shell`, `exec`, `push`, `pull`, `ls`, `tree`, `cat`, `log`, `diff`, `restore`, `flush`, `status`, `unmount`) | `crates/brainfs-cli/`, `crates/brainfs-mount/` | `@integration` |
 
 The project has no web app, no mobile app, no browser extension and no hosted MCP server in v1.

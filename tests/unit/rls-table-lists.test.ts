@@ -43,5 +43,11 @@ describe("BFS-9 RLS table lists", () => {
     expect(guardBody).toContain(`version = '${RLS}'`);
     const storeRs = readFileSync(resolve(REPO_ROOT, "crates/brainfs-core/src/store.rs"), "utf8");
     expect(storeRs).toContain(`RLS_MIGRATION_VERSION: &str = "${RLS}"`);
+    // The shared test template is migrated without --with-rls, so its check skips this version.
+    const setup = readFileSync(
+      resolve(REPO_ROOT, "tests/integration/helpers/global-setup-postgres.ts"),
+      "utf8",
+    );
+    expect(setup).toContain(`OPT_IN_MIGRATIONS: readonly string[] = ["${RLS}"]`);
   });
 });
