@@ -11,7 +11,7 @@ this file with it. `CLAUDE.md` holds only `@AGENTS.md` and the kit note: write e
 |---|---|
 | Repo | `BrainGridAI/brainfs` |
 | Tracker | radial.build, workspace `braingrid`, team **`BFS`** |
-| Packages | npm `@braingrid/brainfs` · crates `brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs` |
+| Packages | npm `@braingrid/brainfs` · crates `brainfs-core`, `brainfs-shell`, `brainfs-gateway`, `brainfs-mount`, `brainfs-cli` (binary `brainfs`) |
 
 Root `orca.yaml` calls the shared kit for setup/archive and waits for setup before agent startup.
 Provisioning runs through `.kit/kit.sh` and `.kit/kit.env`; read failures in `.kit/state/kit-errors.log`, or in `.context/kit-errors.log` when the checkout
@@ -32,7 +32,7 @@ a path lease is a `claim` (`fs_path_claims`), and a synthetic host-backed subtre
 
 ## Stack
 
-Rust 2024 workspace (`crates/*`) + TypeScript/Node 24 monorepo (`packages/brainfs`), `pnpm` 12
+Rust 2024 workspace (`crates/*`) + TypeScript/Node 22 monorepo (`packages/brainfs`), `pnpm` 12
 (`savePrefix: ""`), Biome, Vitest (`unit` + `integration`), Cargo (`clippy -D warnings`), and
 Postgres (`pgvector` optional for hybrid RRF search).
 
@@ -84,12 +84,16 @@ Postgres (`pgvector` optional for hybrid RRF search).
 
 ## The guards: a rule and the test that pins it
 
-| Guard | What it refuses |
-|---|---|
-| migration-timestamps | Non-`YYYYMMDDHHMMSS_<snake>.sql` files or `search_path = public` in `migrations/` |
-| console-in-server | `console.*` calls inside `packages/brainfs/src/` |
-| no-test-retry | `retry` in `vitest.config.ts` |
-| agent-rules-files | A `CLAUDE.md` that holds more than `@AGENTS.md` and the kit note, or an `AGENTS.md` without the rule sections (`tests/unit/agent-rules-files.test.ts`) |
+The first four are kit guards, listed in `KIT_GUARDS` in `.kit/kit.env`; `pnpm validate` runs them
+(`sh .kit/kit.sh guards`). The last one is a repository test.
+
+| Guard | What it refuses | Pinned by |
+|---|---|---|
+| migration-timestamps | Non-`YYYYMMDDHHMMSS_<snake>.sql` files or `search_path = public` in `migrations/` | kit guard |
+| console-in-server | `console.*` calls inside `packages/brainfs/src/` | kit guard |
+| no-test-retry | `retry` in `vitest.config.ts` | kit guard |
+| test-workers | A vitest config that does not take its workers from `KIT_TEST_WORKERS` | kit guard |
+| agent-rules-files | A `CLAUDE.md` that holds more than `@AGENTS.md` and the kit note, or an `AGENTS.md` without the rule sections | `tests/unit/agent-rules-files.test.ts` |
 
 ## Copy rules
 
@@ -112,8 +116,8 @@ Customer material is banned everywhere; the demo tenant for examples is `kernos`
 
 ## Verification gates
 
-- `pnpm verify` is the binding check (`sh .kit/kit.sh check run`); a VERIFIED verdict requires it
-  passed at the named tree.
+- `kit check run` (`sh .kit/kit.sh check run`) is the binding check; a VERIFIED verdict requires
+  it passed at the named tree. `pnpm verify` (`pnpm validate && pnpm test:all`) is a local run.
 - A push runs no test (`.husky/pre-push` exits 0); `git push --no-verify` is banned. A merge goes
   through `sh .kit/kit.sh merge <n>`.
 
