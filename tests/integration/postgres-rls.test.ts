@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
@@ -21,7 +21,12 @@ pg.types.setTypeParser(20, (v: string) => Number(v));
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI_BIN = join(REPO_ROOT, "target/debug/brainfs");
 const GW_SECRET = "bfs9-rls-gateway-secret-0123456789abcdef";
-const PW = "pw";
+// A fresh password for each run, and every suite login expires 3 hours after the run starts, so a
+// login that an interrupted run leaves on a shared server is neither guessable nor lasting.
+const PW = randomBytes(18).toString("hex");
+const ROLE_VALID_UNTIL = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+/** The comment the suite puts on each database and role it creates; it drops nothing else. */
+const SUITE_MARK = "brainfs-bfs9-rls-suite";
 
 const K1_TABLES = [
   "fs_workspaces",
@@ -174,22 +179,69 @@ async function releaseSuiteLock(): Promise<void> {
   await client.end().catch(() => undefined);
 }
 
+/** Puts the suite mark on each named role that exists. */
+async function markRoles(c: PgContainer, roles: readonly string[]): Promise<void> {
+  const su = superUrl(c, "postgres");
+  for (const role of roles) {
+    const exists = await sql(su, "SELECT 1 FROM pg_roles WHERE rolname = $1", [role]);
+    if (exists.length > 0) {
+      await sql(su, `COMMENT ON ROLE ${ident(role)} IS '${SUITE_MARK}'`);
+    }
+  }
+}
+
+/** Creates a suite login with the run's password, its expiry and the suite mark. */
+async function createLoginRole(c: PgContainer, role: string, attrs: string): Promise<void> {
+  await sql(
+    superUrl(c, "postgres"),
+    `CREATE ROLE ${ident(role)} LOGIN PASSWORD '${PW}' VALID UNTIL '${ROLE_VALID_UNTIL}' ${attrs}`,
+  );
+  await markRoles(c, [role]);
+}
+
 /**
  * Drops the given suite databases, then the given suite roles, then (with `brainfsRoles`)
- * brainfs_app and brainfs_admin. Only names this suite reserves; a role that still has a
- * dependency elsewhere fails the drop and names it.
+ * brainfs_app and brainfs_admin. It drops only an object that carries the suite mark, so a
+ * database or role of the same name that this suite did not create stays, and the reset fails
+ * naming it. A role that still has a dependency elsewhere fails the drop and names it.
  */
 async function resetSuite(
   c: PgContainer,
   opts: { dbs: readonly SuiteDb[]; roles: readonly string[]; brainfsRoles: boolean },
 ): Promise<void> {
   const su = superUrl(c, "postgres");
+  const foreign: string[] = [];
   for (const db of opts.dbs) {
-    await sql(su, `DROP DATABASE IF EXISTS ${ident(db)} WITH (FORCE)`);
+    const rows = await sql(
+      su,
+      "SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1",
+      [db],
+    );
+    if (rows.length === 0) continue;
+    if (rows[0]?.mark !== SUITE_MARK) {
+      foreign.push(`database ${db}`);
+      continue;
+    }
+    await sql(su, `DROP DATABASE ${ident(db)} WITH (FORCE)`);
   }
   const roles = [...opts.roles, ...(opts.brainfsRoles ? BRAINFS_ROLES : [])];
   for (const role of roles) {
-    await sql(su, `DROP ROLE IF EXISTS ${ident(role)}`);
+    const rows = await sql(
+      su,
+      "SELECT shobj_description(oid, 'pg_authid') AS mark FROM pg_roles WHERE rolname = $1",
+      [role],
+    );
+    if (rows.length === 0) continue;
+    if (rows[0]?.mark !== SUITE_MARK) {
+      foreign.push(`role ${role}`);
+      continue;
+    }
+    await sql(su, `DROP ROLE ${ident(role)}`);
+  }
+  if (foreign.length > 0) {
+    throw new Error(
+      `the RLS suite did not create ${foreign.join(", ")} on this server and drops nothing it did not create: run it on a server without them`,
+    );
   }
 }
 
@@ -242,6 +294,7 @@ async function createDatabase(c: PgContainer, db: SuiteDb, owner?: string): Prom
     superUrl(c, "postgres"),
     `CREATE DATABASE ${ident(db)} TEMPLATE template0${owner ? ` OWNER ${ident(owner)}` : ""}`,
   );
+  await sql(superUrl(c, "postgres"), `COMMENT ON DATABASE ${ident(db)} IS '${SUITE_MARK}'`);
   await sql(superUrl(c, db), "CREATE EXTENSION IF NOT EXISTS vector");
 }
 
@@ -463,6 +516,8 @@ function ensureMainFixture(): Promise<MainFixture> {
         cliMigrate(migratorUrl, ["--with-search", "--with-rls"]),
       ];
       const plainReportAfterRls = cliMigrate(migratorUrl, []);
+      // The first --with-rls migrate created brainfs_app and brainfs_admin.
+      await markRoles(main, BRAINFS_ROLES);
 
       // Runtime logins: tenant-only and GC worker memberships.
       const su = superUrl(main, MAIN_DB);
@@ -613,12 +668,11 @@ describe("BFS-9 Postgres row-level security", () => {
     await resetAll(main);
     // Login roles and the main database. brainfs_app and brainfs_admin stay absent until the
     // first --with-rls migrate of the main fixture, after the isolated sections.
-    const su = superUrl(main, "postgres");
-    await sql(su, `CREATE ROLE rls_migrator LOGIN PASSWORD '${PW}' NOSUPERUSER CREATEROLE`);
-    await sql(su, `CREATE ROLE rls_tenant_app LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
-    await sql(su, `CREATE ROLE rls_gc_worker LOGIN PASSWORD '${PW}' NOSUPERUSER NOINHERIT`);
-    await sql(su, `CREATE ROLE rls_ungranted LOGIN PASSWORD '${PW}' NOSUPERUSER`);
-    await sql(su, `CREATE ROLE rls_legacy_reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+    await createLoginRole(main, "rls_migrator", "NOSUPERUSER CREATEROLE");
+    await createLoginRole(main, "rls_tenant_app", "NOSUPERUSER NOINHERIT");
+    await createLoginRole(main, "rls_gc_worker", "NOSUPERUSER NOINHERIT");
+    await createLoginRole(main, "rls_ungranted", "NOSUPERUSER");
+    await createLoginRole(main, "rls_legacy_reader", "NOSUPERUSER");
     await createDatabase(main, MAIN_DB, "rls_migrator");
     migratorUrl = roleUrl(main, "rls_migrator", MAIN_DB);
     tenantUrl = roleUrl(main, "rls_tenant_app", MAIN_DB);
@@ -634,6 +688,46 @@ describe("BFS-9 Postgres row-level security", () => {
     }
   });
 
+  describe("Suite safety on a shared server", () => {
+    it("the reset keeps a database and a role of a reserved name that the suite did not create", async () => {
+      const su = superUrl(main, "postgres");
+      // Made by someone else: no suite mark.
+      await sql(su, "CREATE DATABASE rls_hard_upgrade TEMPLATE template0");
+      await sql(su, "CREATE ROLE rls_rotated NOLOGIN");
+      try {
+        await expect(
+          resetSuite(main, {
+            dbs: ["rls_hard_upgrade"],
+            roles: ["rls_rotated"],
+            brainfsRoles: false,
+          }),
+        ).rejects.toThrow(
+          "the RLS suite did not create database rls_hard_upgrade, role rls_rotated on this server",
+        );
+        const db = await sql(su, "SELECT 1 FROM pg_database WHERE datname = 'rls_hard_upgrade'");
+        const role = await sql(su, "SELECT 1 FROM pg_roles WHERE rolname = 'rls_rotated'");
+        expect(db).toHaveLength(1);
+        expect(role).toHaveLength(1);
+      } finally {
+        await sql(su, "DROP DATABASE IF EXISTS rls_hard_upgrade WITH (FORCE)");
+        await sql(su, "DROP ROLE IF EXISTS rls_rotated");
+      }
+    });
+
+    it("the suite logins have a fresh password and expire", async () => {
+      expect(PW).toMatch(/^[0-9a-f]{36}$/);
+      const rows = await sql(
+        superUrl(main, "postgres"),
+        "SELECT rolvaliduntil, shobj_description(oid, 'pg_authid') AS mark FROM pg_roles WHERE rolname = 'rls_migrator'",
+      );
+      expect(rows[0]?.rolvaliduntil).not.toBeNull();
+      expect(new Date(String(rows[0]?.rolvaliduntil)).getTime()).toBeLessThanOrEqual(
+        Date.now() + 3 * 60 * 60 * 1000,
+      );
+      expect(rows[0]?.mark).toBe(SUITE_MARK);
+    });
+  });
+
   // The isolated sections need brainfs_app and brainfs_admin absent, so they run before the main
   // fixture creates them, and each drops its databases, its roles and the brainfs roles after.
   describe("Isolated container: NOCREATEROLE migrations", () => {
@@ -643,9 +737,8 @@ describe("BFS-9 Postgres row-level security", () => {
 
     beforeAll(async () => {
       iso = main;
-      const su = superUrl(iso, "postgres");
-      await sql(su, `CREATE ROLE rls_plain LOGIN PASSWORD '${PW}' NOSUPERUSER NOCREATEROLE`);
-      await sql(su, `CREATE ROLE rls_nogrants LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      await createLoginRole(main, "rls_plain", "NOSUPERUSER NOCREATEROLE");
+      await createLoginRole(main, "rls_nogrants", "NOSUPERUSER");
       for (const db of ISO_DBS) {
         await createDatabase(iso, db, "rls_plain");
       }
@@ -735,6 +828,7 @@ describe("BFS-9 Postgres row-level security", () => {
         su,
         "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
       );
+      await markRoles(iso, BRAINFS_ROLES);
       await sql(su, "GRANT brainfs_admin TO rls_plain WITH INHERIT FALSE, SET TRUE");
       await sql(su, "GRANT brainfs_app TO rls_plain WITH INHERIT FALSE, SET TRUE");
       const url = isoUrl("rls_iso_c");
@@ -775,7 +869,7 @@ describe("BFS-9 Postgres row-level security", () => {
       await createDatabase(hard, DB);
       await createDatabase(hard, "rls_hard_off");
       await createDatabase(hard, "rls_hard_empty");
-      await sql(su("postgres"), `CREATE ROLE rls_reader LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      await createLoginRole(main, "rls_reader", "NOSUPERUSER");
     });
 
     afterAll(async () => {
@@ -790,6 +884,7 @@ describe("BFS-9 Postgres row-level security", () => {
       const pgSu = su("postgres");
       await sql(pgSu, "CREATE ROLE brainfs_admin NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS");
       await sql(pgSu, "CREATE ROLE brainfs_app NOLOGIN NOINHERIT NOSUPERUSER BYPASSRLS");
+      await markRoles(hard, BRAINFS_ROLES);
       const bypass = migrateCli(DB);
       expect(bypass.status).not.toBe(0);
       expect(bypass.stderr).toContain("ALTER ROLE brainfs_app NOSUPERUSER NOLOGIN NOBYPASSRLS");
@@ -799,8 +894,9 @@ describe("BFS-9 Postgres row-level security", () => {
 
       await sql(pgSu, "ALTER ROLE brainfs_app NOBYPASSRLS");
       await sql(pgSu, "CREATE ROLE rls_group NOLOGIN INHERIT");
+      await markRoles(hard, ["rls_group"]);
       await sql(pgSu, "GRANT brainfs_admin TO rls_group WITH INHERIT TRUE");
-      await sql(pgSu, `CREATE ROLE rls_sneaky LOGIN PASSWORD '${PW}' NOSUPERUSER INHERIT`);
+      await createLoginRole(main, "rls_sneaky", "NOSUPERUSER INHERIT");
       await sql(pgSu, "GRANT rls_group TO rls_sneaky WITH INHERIT TRUE");
       const inherited = migrateCli(DB);
       expect(inherited.status).not.toBe(0);
@@ -872,7 +968,7 @@ describe("BFS-9 Postgres row-level security", () => {
     });
 
     it("BFS-9 AC4.7: a second login without brainfs_admin that runs migrate on an RLS database fails naming the GRANT", async () => {
-      await sql(su("postgres"), `CREATE ROLE rls_rotated LOGIN PASSWORD '${PW}' NOSUPERUSER`);
+      await createLoginRole(main, "rls_rotated", "NOSUPERUSER");
       const res = spawnSync(
         CLI_BIN,
         ["--database-url", roleUrl(hard, "rls_rotated", DB), "migrate"],
