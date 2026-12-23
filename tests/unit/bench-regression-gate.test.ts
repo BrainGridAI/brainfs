@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import * as bench from "../../scripts/bench-postgres.mjs";
 
 interface Sample {
@@ -87,23 +90,30 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
   });
 
   it("BFS-9 AC13.3: rounds in a different order aggregate by ID, never by index", () => {
-    const round1 = samples(CORE, BASE_MS);
-    const round2 = [...samples(CORE, BASE_MS)].reverse();
-    const round3 = samples(CORE, BASE_MS);
-    const base = aggregateRuns([{ results: round1 }, { results: round2 }, { results: round3 }]);
+    // Round 2 arrives reversed (W9 first) and holds the middle value of every workload, so it
+    // alone sets each median: pairing samples by index changes every median but W5's.
+    const scaled = (k: number, w1 = k) =>
+      samples(CORE, (id, i) => BASE_MS(id, i) * (id === "W1" ? w1 : k));
+    const base = aggregateRuns([
+      { results: scaled(1.0) },
+      { results: [...scaled(1.1)].reverse() },
+      { results: scaled(1.2) },
+    ]);
     expect(base.map((s) => s.id)).toEqual([...CORE]);
-    for (const [i, s] of base.entries()) expect(s.p50Ms).toBe(100 + i * 10);
+    for (const [i, s] of base.entries()) expect(s.p50Ms).toBeCloseTo(1.1 * (100 + i * 10), 9);
 
-    const c1 = samples(CORE, (id, i) => BASE_MS(id, i) * (id === "W1" ? 1.02 : 1));
-    const c2 = [...samples(CORE, (id, i) => BASE_MS(id, i) * (id === "W1" ? 1.02 : 1.0))].reverse();
-    const c3 = samples(CORE, (id, i) => BASE_MS(id, i) * (id === "W9" ? 1.02 : 1));
-    const cand = aggregateRuns([{ results: c1 }, { results: c2 }, { results: c3 }]);
+    const cand = aggregateRuns([
+      { results: scaled(0.9) },
+      { results: [...scaled(1.1, 1.122)].reverse() },
+      { results: scaled(1.3) },
+    ]);
+    for (const [i, s] of cand.entries()) {
+      expect(s.p50Ms).toBeCloseTo((i === 0 ? 1.122 : 1.1) * (100 + i * 10), 9);
+    }
     const gate = evaluateRegressionGate(base, cand, { maxRegressionPct: 5 });
     expect(gate.passed).toBe(true);
     const w1 = gate.rows.find((r) => r.id === "W1");
     expect(w1?.deltaPct).toBeCloseTo(2.0, 5);
-    // Round 2 arrives reversed (W9 first): an index-based aggregation would pair W1 with W9
-    // and report about +80%, so this maximum proves aggregation by workload ID.
     expect(Math.max(...gate.rows.map((r) => r.deltaPct))).toBeCloseTo(2.0, 5);
   });
 
@@ -339,5 +349,66 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
       expect(flat.passed).toBe(false);
       expect(flat.failures[0]).toContain(`invalid threshold flatMaxRegressionPct=${String(bad)}`);
     }
+  });
+});
+
+describe("BFS-9 R5: the bench CLI refuses a gate input its mode would not use", () => {
+  type CliOpts = { withRls: boolean; compareJson: string };
+  const parseArgs = bench.parseArgs as (argv: string[]) => CliOpts;
+  const checkGateArgs = bench.checkGateArgs as (opts: CliOpts) => void;
+  const multiScaleChildArgs = bench.multiScaleChildArgs as (
+    opts: CliOpts,
+    dbUrl: string,
+    fileCount: number,
+    outPath: string,
+  ) => string[];
+  const check =
+    (...args: string[]) =>
+    () =>
+      checkGateArgs(parseArgs(["node", "bench-postgres.mjs", ...args]));
+  const dir = mkdtempSync(join(tmpdir(), "bfs9-bench-args-"));
+  const baseline = join(dir, "baseline.json");
+  writeFileSync(baseline, '{"results":[]}\n');
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("BFS-9 R5: an assertion with a missing --compare file fails instead of skipping the gate", () => {
+    const missing = join(dir, "missing.json");
+    expect(check("--compare", missing, "--assert-max-regression-pct", "5")).toThrow(
+      `--compare baseline not found: ${missing}`,
+    );
+    expect(
+      check("--search-bench", "--compare", missing, "--assert-max-regression-pct", "10"),
+    ).toThrow("--compare baseline not found");
+    expect(check("--assert-max-regression-pct", "5")).toThrow("needs a baseline");
+    expect(check("--compare", baseline, "--assert-max-regression-pct", "5")).not.toThrow();
+  });
+
+  it("BFS-9 R5: --scale-list refuses --compare and an assertion, and its children keep --with-rls", () => {
+    expect(check("--scale-list", "1000,5000", "--assert-max-regression-pct", "30")).toThrow(
+      "--scale-list does not compare runs",
+    );
+    expect(check("--scale-list", "1000,5000", "--compare", baseline)).toThrow(
+      "--scale-list does not compare runs",
+    );
+    const opts = parseArgs([
+      "node",
+      "bench-postgres.mjs",
+      "--scale-list",
+      "1000,5000",
+      "--with-rls",
+    ]);
+    expect(() => checkGateArgs(opts)).not.toThrow();
+    expect(multiScaleChildArgs(opts, "postgresql://x", 1000, join(dir, "o.json"))).toContain(
+      "--with-rls",
+    );
+  });
+
+  it("BFS-9 R5: an A/B run refuses --compare and keeps its own assertion", () => {
+    expect(check("--ab-baseline-root", dir, "--compare", baseline)).toThrow(
+      "--compare does not apply to an A/B run",
+    );
+    expect(
+      check("--ab-baseline-root", dir, "--with-rls", "--assert-max-regression-pct", "30"),
+    ).not.toThrow();
   });
 });

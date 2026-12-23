@@ -57,7 +57,7 @@ const SELF_PATH = fileURLToPath(import.meta.url);
 /** Largest W1 (100-file commit) median of this tree, as a share of the A/B baseline median. */
 const W1_MAX_RATIO = 1.05;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     repoRoot: process.cwd(),
     abMode: false,
@@ -150,6 +150,60 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+/**
+ * Refuses a gate input that the selected mode would not use, so a requested regression gate
+ * never ends green without being evaluated.
+ */
+export function checkGateArgs(opts) {
+  if (opts.scaleList.length > 0 && !opts.abMode && !opts.searchBench) {
+    if (opts.compareJson || opts.assertMaxRegressionPct !== null) {
+      throw new Error(
+        "--scale-list does not compare runs: drop --compare and --assert-max-regression-pct, or run one --tree-files size",
+      );
+    }
+    return;
+  }
+  if (opts.abMode) {
+    if (opts.compareJson) {
+      throw new Error(
+        "--compare does not apply to an A/B run, which gates against its own baseline rounds",
+      );
+    }
+    return;
+  }
+  if (opts.assertMaxRegressionPct !== null && !opts.compareJson) {
+    throw new Error(
+      "--assert-max-regression-pct needs a baseline: pass --compare <file.json> or --ab-baseline-root <dir>",
+    );
+  }
+  if (opts.compareJson && !existsSync(opts.compareJson)) {
+    throw new Error(`--compare baseline not found: ${opts.compareJson}`);
+  }
+}
+
+/** The argv of one multi-scale child run. */
+export function multiScaleChildArgs(opts, dbUrl, fileCount, outPath) {
+  const args = [
+    SELF_PATH,
+    "--skip-build",
+    "--quiet",
+    "--repo-root",
+    opts.repoRoot,
+    "--db-url",
+    dbUrl,
+    "--tree-files",
+    String(fileCount),
+    "--scale",
+    String(opts.scale),
+    "--label",
+    `scale-${fileCount}`,
+    "--json-out",
+    outPath,
+  ];
+  if (opts.withRls) args.push("--with-rls");
+  return args;
 }
 
 function printHelp() {
@@ -1133,27 +1187,10 @@ async function runMultiScale(opts) {
     for (const fileCount of opts.scaleList) {
       resetPostgresSchema(containerRef, dbUrl);
       const outPath = path.join(tmpDir, `scale-${fileCount}.json`);
-      execFileSync(
-        process.execPath,
-        [
-          SELF_PATH,
-          "--skip-build",
-          "--quiet",
-          "--repo-root",
-          opts.repoRoot,
-          "--db-url",
-          dbUrl,
-          "--tree-files",
-          String(fileCount),
-          "--scale",
-          String(opts.scale),
-          "--label",
-          `scale-${fileCount}`,
-          "--json-out",
-          outPath,
-        ],
-        { cwd: opts.repoRoot, stdio: "inherit" },
-      );
+      execFileSync(process.execPath, multiScaleChildArgs(opts, dbUrl, fileCount, outPath), {
+        cwd: opts.repoRoot,
+        stdio: "inherit",
+      });
       scalePayloads.push(JSON.parse(readFileSync(outPath, "utf8")));
     }
 
@@ -1429,7 +1466,7 @@ async function runSearchOnlyBench(opts) {
     );
 
     let baselineMap = null;
-    if (opts.compareJson && existsSync(opts.compareJson)) {
+    if (opts.compareJson) {
       const parsed = JSON.parse(readFileSync(opts.compareJson, "utf8"));
       const baseList = parsed.results ?? parsed.baseline ?? [];
       baselineMap = new Map(baseList.map((r) => [r.id, r]));
@@ -1479,6 +1516,7 @@ async function main() {
     printHelp();
     return;
   }
+  checkGateArgs(opts);
   if (opts.abMode) {
     await runAlternatingAb(opts);
     return;
@@ -2124,7 +2162,7 @@ async function main() {
     }
 
     let baselineMap = null;
-    if (opts.compareJson && existsSync(opts.compareJson)) {
+    if (opts.compareJson) {
       const parsed = JSON.parse(readFileSync(opts.compareJson, "utf8"));
       const baseList = parsed.results ?? parsed.baseline ?? [];
       baselineMap = new Map(baseList.map((r) => [r.id, r]));
