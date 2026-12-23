@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -423,5 +423,24 @@ describe("BFS-9 R5: the bench CLI refuses a gate input its mode would not use", 
       expect(run.status, entry.join(" ")).toBe(1);
       expect(run.stderr).toContain(`--compare baseline not found: ${missing}`);
     }
+  });
+
+  it("BFS-9 R5: a Node release without import.meta.main still finds the entry point", () => {
+    const isEntryPoint = bench.isEntryPoint as (
+      meta: { url: string; main?: boolean },
+      argv1: string | undefined,
+    ) => boolean;
+    const script = fileURLToPath(new URL("../../scripts/bench-postgres.mjs", import.meta.url));
+    const url = pathToFileURL(script).href;
+    const link = join(dir, "bench-link.mjs");
+    symlinkSync(script, link);
+    expect(isEntryPoint({ url }, script)).toBe(true);
+    expect(isEntryPoint({ url }, url)).toBe(true);
+    expect(isEntryPoint({ url }, link)).toBe(true);
+    expect(isEntryPoint({ url }, pathToFileURL(link).href)).toBe(true);
+    expect(isEntryPoint({ url }, join(dir, "other.mjs"))).toBe(false);
+    expect(isEntryPoint({ url }, undefined)).toBe(false);
+    expect(isEntryPoint({ url, main: false }, script)).toBe(false);
+    expect(isEntryPoint({ url, main: true }, undefined)).toBe(true);
   });
 });

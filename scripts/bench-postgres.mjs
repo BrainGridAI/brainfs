@@ -46,7 +46,14 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import { platform } from "node:os";
 import path from "node:path";
@@ -2210,9 +2217,24 @@ async function main() {
   }
 }
 
-// Run only as a script, so tests can import aggregateRuns and evaluateRegressionGate. Node sets
-// import.meta.main for a path and for --entry-url alike, where argv[1] is a file URL.
-if (import.meta.main === true) {
+/**
+ * True when Node started this module as its entry point. Node 22.18+ and 24.2+ set
+ * import.meta.main; on a release without it, argv[1] is the entry as a path or, with
+ * --entry-url, as a file URL, and Node runs the real path of a symlink.
+ */
+export function isEntryPoint(meta, argv1) {
+  if (typeof meta.main === "boolean") return meta.main;
+  if (!argv1) return false;
+  try {
+    const entry = argv1.startsWith("file:") ? fileURLToPath(argv1) : path.resolve(argv1);
+    return realpathSync(entry) === realpathSync(fileURLToPath(meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// Run only as a script, so tests can import aggregateRuns and evaluateRegressionGate.
+if (isEntryPoint(import.meta, process.argv[1])) {
   main().catch((err) => {
     process.stderr.write(`bench-postgres failed: ${err?.stack ?? err}\n`);
     process.exit(1);
