@@ -204,6 +204,24 @@ $gate$, v_schema);
   END IF;
   EXECUTE format('GRANT EXECUTE ON FUNCTION %I._brainfs_inline_mode() TO PUBLIC', v_schema);
 
+  -- 5b. RLS-mode marker of the commit RPCs: `SELECT true` sends every commit through the
+  -- workspace context and the _brainfs_definer_* helpers. The replacement also invalidates
+  -- cached plans that inlined `SELECT false`.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.pronamespace = v_ns AND p.proname = '_brainfs_rls_on' AND p.pronargs = 0
+      AND p.prosrc ~ '^\s*SELECT\s+true\s*$'
+  ) THEN
+    EXECUTE format($mode$
+CREATE OR REPLACE FUNCTION %I._brainfs_rls_on()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+AS $body$ SELECT true $body$
+$mode$, v_schema);
+  END IF;
+  EXECUTE format('GRANT EXECUTE ON FUNCTION %I._brainfs_rls_on() TO PUBLIC', v_schema);
+
   SELECT n.nspname INTO v_vector_schema
   FROM pg_catalog.pg_extension e
   JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace

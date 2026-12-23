@@ -102,6 +102,18 @@ LANGUAGE sql
 STABLE
 AS $$ SELECT true $$;
 
+-- RLS-mode marker for the commit RPCs. `SELECT false` inlines to a constant, so the commit
+-- learns "RLS off" with no catalog query; the RLS migration replaces it with `SELECT true`
+-- (which also invalidates every cached plan that used it). With RLS off the commit does its
+-- blob staging, authorization and reference counting inline, as origin/dev did, with the
+-- BFS-9 isolation checks; with RLS on it enters the workspace and calls the
+-- _brainfs_definer_* helpers.
+CREATE OR REPLACE FUNCTION _brainfs_rls_on()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+AS $$ SELECT false $$;
+
 -- ---------------------------------------------------------------------------
 -- RLS consistency guard. The schema name is bound when the function is created, so
 -- the function still works after the RLS migration pins its search_path.
@@ -225,7 +237,8 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- _brainfs_definer_* helpers: the only code paths that touch fs_blobs.
+-- _brainfs_definer_* helpers: with RLS on, the only code paths that touch fs_blobs. With
+-- RLS off the commit RPCs run the same blob steps inline (see _brainfs_rls_on).
 -- ---------------------------------------------------------------------------
 
 -- Stages verified inline blobs and authorizes them for the workspace.
@@ -2039,8 +2052,18 @@ DECLARE
   v_written_shas text[];
   v_ref_shas text[];
   v_cp_shas text[];
+  v_touched_shas text[];
+  v_rls boolean := _brainfs_rls_on();
+  -- RLS off: the digests this call stages. The wrapper verified each one against its bytes,
+  -- so the commit may reference them (the RLS-on helper records the same authorization as
+  -- fs_workspace_blobs rows).
+  v_staged_shas text[] := COALESCE(p_blob_shas, ARRAY[]::text[]);
 BEGIN
-  PERFORM _brainfs_require_workspace(p_workspace_id);
+  IF v_rls THEN
+    PERFORM _brainfs_require_workspace(p_workspace_id);
+  ELSIF p_workspace_id IS NULL OR btrim(p_workspace_id) = '' THEN
+    RAISE EXCEPTION 'brainfs: workspace id must not be blank' USING ERRCODE = '22023';
+  END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0));
 
   v_req_sha := encode(
@@ -2176,7 +2199,39 @@ BEGIN
         ORDER BY s
       ) INTO v_cp_shas;
 
-      PERFORM _brainfs_definer_recompute_blob_ref_counts(v_cp_shas, ARRAY[]::text[]);
+      IF v_rls THEN
+        PERFORM _brainfs_definer_recompute_blob_ref_counts(v_cp_shas, ARRAY[]::text[]);
+      ELSIF array_length(v_cp_shas, 1) IS NOT NULL THEN
+        -- RLS off: the helper's recount, inline, with no digest to clear. v_cp_shas is
+        -- distinct and sorted.
+        PERFORM 1
+        FROM fs_blobs
+        WHERE sha256 = ANY(v_cp_shas)
+        ORDER BY sha256
+        FOR NO KEY UPDATE;
+
+        WITH computed AS (
+          SELECT
+            s AS sha256,
+            (
+              (SELECT count(*) FROM fs_files f WHERE f.sha256 = s)
+              -- Each change row counts once: (commit_id, path) is the primary key, so one scan
+              -- with OR (a BitmapOr of the two partial indexes) equals the UNION of both sides.
+              + (
+                SELECT count(*) FROM fs_commit_changes cc
+                WHERE cc.sha256 = s OR cc.previous_sha256 = s
+              )
+              + (SELECT count(*) FROM fs_blob_pins p WHERE p.sha256 = s)
+            ) AS new_refs
+          FROM unnest(v_cp_shas) AS s
+        )
+        UPDATE fs_blobs b
+        SET ref_count = c.new_refs
+        FROM computed c
+        WHERE b.sha256 = ANY(v_cp_shas)
+          AND b.sha256 = c.sha256
+          AND b.ref_count <> c.new_refs;
+      END IF;
     END IF;
 
     UPDATE fs_workspaces
@@ -2299,8 +2354,32 @@ BEGIN
   -- inside one subtransaction so any validation/quota/prefix rejection rolls back staged rows cleanly.
   BEGIN
     IF p_blob_shas IS NOT NULL AND array_length(p_blob_shas, 1) IS NOT NULL THEN
-      -- Verifies each digest, stages the bytes, and authorizes them for this workspace.
-      PERFORM _brainfs_definer_stage_inline_blobs(p_workspace_id, p_blob_shas, p_blob_contents, true);
+      IF v_rls THEN
+        -- Verifies each digest, stages the bytes, and authorizes them for this workspace.
+        PERFORM _brainfs_definer_stage_inline_blobs(p_workspace_id, p_blob_shas, p_blob_contents, true);
+      ELSE
+        -- RLS off: origin/dev's staging. app_stage_and_commit_fs_turn verified every digest,
+        -- length and size first; an existing row is refreshed only when GC locked it.
+        INSERT INTO fs_blobs (
+          sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until
+        )
+        SELECT u.sha, octet_length(u.c)::bigint, u.c, NULL, 0, now() + interval '15 minutes', NULL
+        FROM (
+          SELECT DISTINCT ON (t.sha) t.sha, t.c
+          FROM unnest(p_blob_shas, p_blob_contents) AS t(sha, c)
+          ORDER BY t.sha
+        ) u
+        ORDER BY u.sha
+        ON CONFLICT (sha256) DO UPDATE
+        SET content = EXCLUDED.content,
+            gc_locked_until = NULL,
+            pending_until = GREATEST(
+              COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+              now() + interval '15 minutes'
+            )
+        WHERE fs_blobs.gc_locked_until IS NOT NULL
+          AND fs_blobs.storage_key IS NULL;
+      END IF;
     END IF;
 
     -- Single ordered FOR NO KEY UPDATE lock across ALL blobs touched by Pass 1 or Pass 2
@@ -2318,7 +2397,7 @@ BEGIN
         AND c.checkpoint_seq >= 1
         AND c.superseded_by IS NULL;
     END IF;
-    WITH all_touched_shas AS (
+    SELECT ARRAY(
       SELECT DISTINCT s FROM (
         SELECT m.value->>'sha256' AS s
         FROM jsonb_array_elements(v_muts) m
@@ -2341,9 +2420,47 @@ BEGIN
           AND cc.previous_sha256 IS NOT NULL
       ) raw_s
       WHERE s IS NOT NULL
-    )
-    SELECT _brainfs_definer_lock_authorized_blobs(p_workspace_id, ARRAY(SELECT s FROM all_touched_shas))
-    INTO v_blobs;
+    ) INTO v_touched_shas;
+
+    IF v_rls THEN
+      SELECT _brainfs_definer_lock_authorized_blobs(p_workspace_id, v_touched_shas)
+      INTO v_blobs;
+    ELSE
+      -- RLS off: the helper's ordered lock and workspace authorization, inline. A digest is
+      -- authorized when this call staged it (one array test) or the workspace staged it or
+      -- references it (one indexed probe each, in that order, only for the other digests).
+      WITH locked_blobs AS (
+        SELECT b.sha256, b.byte_size
+        FROM fs_blobs b
+        WHERE b.sha256 = ANY(v_touched_shas)
+          AND b.gc_locked_until IS NULL
+        ORDER BY b.sha256
+        FOR NO KEY UPDATE OF b
+      )
+      SELECT COALESCE(
+        jsonb_object_agg(lb.sha256, jsonb_build_object('byte_size', lb.byte_size, 'auth', true)),
+        '{}'::jsonb
+      )
+      INTO v_blobs
+      FROM locked_blobs lb
+      WHERE lb.sha256 = ANY(v_staged_shas)
+        OR EXISTS (
+          SELECT 1 FROM fs_workspace_blobs wb
+          WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = lb.sha256
+        )
+        OR EXISTS (
+          SELECT 1 FROM fs_files f
+          WHERE f.workspace_id = p_workspace_id AND f.sha256 = lb.sha256
+        )
+        OR EXISTS (
+          SELECT 1 FROM fs_commit_changes cc
+          WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = lb.sha256
+        )
+        OR EXISTS (
+          SELECT 1 FROM fs_commit_changes cc
+          WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = lb.sha256
+        );
+    END IF;
 
     -- Pass 1: pure in-memory validation over pre-fetched v_pre_files and v_blobs
     FOR v_mut IN SELECT value FROM jsonb_array_elements(v_muts)
@@ -2864,7 +2981,59 @@ BEGIN
       ORDER BY x.sha
     ) INTO v_ref_shas;
 
-    PERFORM _brainfs_definer_recompute_blob_ref_counts(v_ref_shas, v_written_shas);
+    IF v_rls THEN
+      PERFORM _brainfs_definer_recompute_blob_ref_counts(v_ref_shas, v_written_shas);
+    ELSIF array_length(v_ref_shas, 1) IS NOT NULL THEN
+      -- RLS off: the helper's recount, inline. v_ref_shas is distinct and sorted.
+      PERFORM 1
+      FROM fs_blobs
+      WHERE sha256 = ANY(v_ref_shas)
+      ORDER BY sha256
+      FOR NO KEY UPDATE;
+
+      -- MATERIALIZED: each count runs once per digest, not once in the filter and again in SET.
+      WITH computed AS MATERIALIZED (
+        SELECT
+          s AS sha256,
+          (
+            (SELECT count(*) FROM fs_files f WHERE f.sha256 = s)
+            -- Each change row counts once: (commit_id, path) is the primary key, so one scan
+            -- with OR (a BitmapOr of the two partial indexes) equals the UNION of both sides.
+            + (
+              SELECT count(*) FROM fs_commit_changes cc
+              WHERE cc.sha256 = s OR cc.previous_sha256 = s
+            )
+            + (SELECT count(*) FROM fs_blob_pins p WHERE p.sha256 = s)
+          ) AS new_refs,
+          -- Only a digest this workspace staged, authorized or references loses its staging
+          -- lease: another workspace's in-flight blob keeps it against GC.
+          (
+            s = ANY(v_written_shas)
+            AND (
+              s = ANY(v_staged_shas)
+              OR EXISTS (
+                SELECT 1 FROM fs_workspace_blobs wb
+                WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
+              )
+              OR EXISTS (
+                SELECT 1 FROM fs_files f
+                WHERE f.workspace_id = p_workspace_id AND f.sha256 = s
+              )
+            )
+          ) AS clear_pending
+        FROM unnest(v_ref_shas) AS s
+      )
+      UPDATE fs_blobs b
+      SET ref_count = c.new_refs,
+          pending_until = CASE WHEN c.clear_pending THEN NULL ELSE b.pending_until END
+      FROM computed c
+      WHERE b.sha256 = ANY(v_ref_shas)
+        AND b.sha256 = c.sha256
+        AND (
+          b.ref_count <> c.new_refs
+          OR (c.clear_pending AND b.pending_until IS NOT NULL)
+        );
+    END IF;
 
     PERFORM pg_notify(
       'brainfs_commits',
@@ -2934,6 +3103,14 @@ DECLARE
   v_prev_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   v_out jsonb;
 BEGIN
+  -- RLS off: no workspace context to enter (the commit scopes every statement by
+  -- p_workspace_id); the impl checks that the workspace id is not blank.
+  IF NOT _brainfs_rls_on() THEN
+    RETURN app_commit_fs_turn_impl(
+      p_workspace_id, p_session_id, p_turn_id, p_checkpoint_seq, p_is_checkpoint,
+      p_message, p_default_max_bytes, p_mutations, NULL, NULL, NULL, p_base_commit_id
+    );
+  END IF;
   PERFORM app_enter_workspace(p_workspace_id);
   v_out := app_commit_fs_turn_impl(
     p_workspace_id, p_session_id, p_turn_id, p_checkpoint_seq, p_is_checkpoint,
@@ -2992,6 +3169,13 @@ BEGIN
     END IF;
   END IF;
 
+  -- RLS off: no workspace context to enter; the digests were verified above.
+  IF NOT _brainfs_rls_on() THEN
+    RETURN app_commit_fs_turn_impl(
+      p_workspace_id, p_session_id, p_turn_id, p_checkpoint_seq, p_is_checkpoint,
+      p_message, p_default_max_bytes, p_mutations, NULL, p_blob_shas, p_blob_contents, p_base_commit_id
+    );
+  END IF;
   PERFORM app_enter_workspace(p_workspace_id);
   v_out := app_commit_fs_turn_impl(
     p_workspace_id, p_session_id, p_turn_id, p_checkpoint_seq, p_is_checkpoint,
