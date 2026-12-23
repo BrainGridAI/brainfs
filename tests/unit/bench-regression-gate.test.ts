@@ -29,9 +29,15 @@ const evaluateRegressionGate = bench.evaluateRegressionGate as (
     ceilingIds?: readonly string[];
     ceilingMs?: number;
     perRoundTripMs?: number;
+    floorMs?: number;
     flatIds?: readonly string[];
+    flatMaxRegressionPct?: number;
   },
 ) => GateResult;
+const gateOptionsFor = bench.gateOptionsFor as (
+  opts: { searchBench?: boolean; withRls?: boolean },
+  maxRegressionPct: number,
+) => Parameters<typeof evaluateRegressionGate>[2];
 const CORE = bench.CORE_WORKLOAD_IDS as readonly string[];
 const SEARCH = bench.SEARCH_WORKLOAD_IDS as readonly string[];
 const CORE_OPTS = {
@@ -264,5 +270,74 @@ describe("BFS-9 AC13: benchmark aggregation and regression gate", () => {
     const search = evaluateRegressionGate(sBase, sCand, SEARCH_OPTS);
     expect(search.passed).toBe(false);
     expect(search.failures[0]).toContain("S1 regressed +900.0% > +10.0%");
+  });
+
+  it("BFS-9 AC13.14: --with-rls gates W2..W9 at max(30%, 250 us x round trips, 1.5 ms) and W1 at 5%", () => {
+    const rls = gateOptionsFor({ withRls: true }, 30);
+    expect(rls).toMatchObject({
+      maxRegressionPct: 30,
+      perRoundTripMs: 0.25,
+      floorMs: 1.5,
+      flatIds: ["W1"],
+      flatMaxRegressionPct: 5,
+    });
+    expect(gateOptionsFor({}, 5)).toMatchObject({ perRoundTripMs: 0.04, flatIds: ["W1"] });
+    expect(gateOptionsFor({}, 5)).not.toHaveProperty("floorMs");
+    expect(gateOptionsFor({ withRls: true, searchBench: true }, 10)).toEqual(
+      expect.objectContaining({ expectedIds: SEARCH, maxRegressionPct: 10 }),
+    );
+
+    const base = samples(CORE, () => 2).map((s) => ({
+      ...s,
+      sqlRoundTrips: s.id === "W3" ? 100 : 2,
+    }));
+    // W2: 2 round trips allow 0.5 ms, below the 1.5 ms floor: +1.5 ms passes, +1.51 ms fails.
+    const floorOk = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W2" ? { ...s, p50Ms: 3.5 } : s)),
+      rls,
+    );
+    expect(floorOk.failures).toEqual([]);
+    const floorOver = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W2" ? { ...s, p50Ms: 3.51 } : s)),
+      rls,
+    );
+    expect(floorOver.failures).toEqual([
+      "W2 regressed +75.5% > +30.0% and +1.510 ms > 1.500 ms (2 round trips x 0.25 ms, floor 1.5 ms) (3.51 ms vs 2.00 ms)",
+    ]);
+    // W3: 100 round trips allow 25 ms, above the floor.
+    const rttOk = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W3" ? { ...s, p50Ms: 27 } : s)),
+      rls,
+    );
+    expect(rttOk.failures).toEqual([]);
+    const rttOver = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W3" ? { ...s, p50Ms: 27.1 } : s)),
+      rls,
+    );
+    expect(rttOver.passed).toBe(false);
+    expect(rttOver.failures[0]).toContain("+25.100 ms > 25.000 ms (100 round trips x 0.25 ms");
+    // W1 gets no allowance and no 30%: +6% fails.
+    const w1 = evaluateRegressionGate(
+      base,
+      base.map((s) => (s.id === "W1" ? { ...s, p50Ms: 2.12 } : s)),
+      rls,
+    );
+    expect(w1.failures).toEqual(["W1 regressed +6.0% > +5.0% (2.12 ms vs 2.00 ms)"]);
+  });
+
+  it("BFS-9 AC13.15: a floorMs or flatMaxRegressionPct of NaN or -1 fails naming the invalid value", () => {
+    const full = samples(CORE, BASE_MS);
+    for (const bad of [Number.NaN, -1]) {
+      const floor = evaluateRegressionGate(full, full, { ...CORE_OPTS, floorMs: bad });
+      expect(floor.passed).toBe(false);
+      expect(floor.failures[0]).toContain(`invalid floorMs=${String(bad)}`);
+      const flat = evaluateRegressionGate(full, full, { ...CORE_OPTS, flatMaxRegressionPct: bad });
+      expect(flat.passed).toBe(false);
+      expect(flat.failures[0]).toContain(`invalid threshold flatMaxRegressionPct=${String(bad)}`);
+    }
   });
 });

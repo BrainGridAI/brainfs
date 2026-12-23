@@ -40,6 +40,8 @@
  *   median (W1..W9, or S1..S3 with --search-bench) regresses more than <pct> percent
  *   against the baseline; search mode also caps S2 and S3 medians at 250 ms. In core
  *   mode W2..W9 may instead regress by 40 us per SQL round trip when that is larger (D42).
+ *   With --with-rls in core mode, W2..W9 may instead regress by 250 us per SQL round trip
+ *   or 1.5 ms, whichever is larger, and W1 keeps 5% (Q5).
  */
 
 import { execFileSync } from "node:child_process";
@@ -642,6 +644,13 @@ export const SEARCH_CEILING_MS = 250;
 // cost of the per-RPC RLS guard. W1 (the read of one file) keeps the flat percentage only.
 export const CORE_PER_ROUND_TRIP_MS = 0.04;
 export const CORE_FLAT_IDS = Object.freeze(["W1"]);
+// Decision Q5: with RLS on, every store call runs an app_* RPC (RLS check, SET ROLE,
+// app.workspace_id) and a commit also runs SECURITY DEFINER blob helpers, measured at 50 to
+// 240 us per read round trip and about 1 ms per commit. W2..W9 may regress by 250 us per SQL
+// round trip, and by at least 1.5 ms; W1 keeps a flat 5%.
+export const RLS_PER_ROUND_TRIP_MS = 0.25;
+export const RLS_FLOOR_MS = 1.5;
+export const RLS_FLAT_MAX_PCT = 5;
 
 function isPositiveFinite(v) {
   return typeof v === "number" && Number.isFinite(v) && v > 0;
@@ -733,8 +742,9 @@ export function aggregateRuns(runs, opts = {}) {
  * `perRoundTripMs` (decision D42) adds a fixed allowance per SQL round trip: a workload
  * passes when it regresses at most max(maxRegressionPct of its base median,
  * perRoundTripMs x its baseline SQL round trips). The RLS guard costs a fixed 30-40 us on each RPC,
- * so a short read of many round trips can never fit a flat percentage. Workloads in
- * `flatIds` keep the flat percentage only.
+ * so a short read of many round trips can never fit a flat percentage. `floorMs` is the
+ * smallest allowance of a workload outside `flatIds` (Q5). Workloads in `flatIds` keep a flat
+ * percentage only: `flatMaxRegressionPct`, or `maxRegressionPct` when it is not set.
  */
 export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
   const expectedIds = opts.expectedIds ?? CORE_WORKLOAD_IDS;
@@ -742,22 +752,31 @@ export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
   const ceilingIds = opts.ceilingIds ?? [];
   const ceilingMs = opts.ceilingMs ?? Number.POSITIVE_INFINITY;
   const perRoundTripMs = opts.perRoundTripMs ?? 0;
+  const floorMs = opts.floorMs ?? 0;
   const flatIds = opts.flatIds ?? [];
+  const flatPct = opts.flatMaxRegressionPct ?? maxPct;
   const failures = [];
   if (!Number.isFinite(perRoundTripMs) || perRoundTripMs < 0) {
     failures.push(`invalid perRoundTripMs=${String(perRoundTripMs)} (need a finite number >= 0)`);
   }
-  if (typeof maxPct !== "number" || !Number.isFinite(maxPct) || maxPct < 0) {
-    failures.push(
-      `invalid threshold maxRegressionPct=${String(maxPct)} (need a finite number >= 0)`,
-    );
+  if (!Number.isFinite(floorMs) || floorMs < 0) {
+    failures.push(`invalid floorMs=${String(floorMs)} (need a finite number >= 0)`);
+  }
+  for (const [name, pct] of [
+    ["maxRegressionPct", maxPct],
+    ["flatMaxRegressionPct", flatPct],
+  ]) {
+    if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0) {
+      failures.push(`invalid threshold ${name}=${String(pct)} (need a finite number >= 0)`);
+    }
   }
   failures.push(...validateResultSet(baselineAgg, expectedIds, "baseline"));
   failures.push(...validateResultSet(candidateAgg, expectedIds, "candidate"));
   // The allowance counts the baseline's round trips only: a candidate that adds round trips
   // must not buy itself a larger budget. A count that is present but not a non-negative
   // integer fails the gate; a missing count gives no allowance (fail closed).
-  const allowanceIds = perRoundTripMs > 0 ? expectedIds.filter((id) => !flatIds.includes(id)) : [];
+  const allowanceIds =
+    perRoundTripMs > 0 || floorMs > 0 ? expectedIds.filter((id) => !flatIds.includes(id)) : [];
   if (failures.length === 0) {
     for (const id of allowanceIds) {
       const count = baselineAgg.find((x) => x.id === id).sqlRoundTrips;
@@ -776,19 +795,22 @@ export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
     const cand = candidateAgg.find((x) => x.id === id);
     const deltaMs = cand.p50Ms - base.p50Ms;
     const deltaPct = (deltaMs / base.p50Ms) * 100;
-    const roundTrips = allowanceIds.includes(id) ? (base.sqlRoundTrips ?? 0) : 0;
-    const rttAllowanceMs = perRoundTripMs * roundTrips;
+    const hasAllowance = allowanceIds.includes(id);
+    const roundTrips = hasAllowance ? (base.sqlRoundTrips ?? 0) : 0;
+    const rttAllowanceMs = hasAllowance ? Math.max(perRoundTripMs * roundTrips, floorMs) : 0;
+    const pct = flatIds.includes(id) ? flatPct : maxPct;
     // Compare at the reported 0.1% precision so +5.0% passes a 5% budget.
-    const overPct = Math.round(deltaPct * 10) / 10 > maxPct;
+    const overPct = Math.round(deltaPct * 10) / 10 > pct;
     const regressed = overPct && deltaMs > rttAllowanceMs + 1e-9;
     const overCeiling = ceilingIds.includes(id) && cand.p50Ms > ceilingMs;
     if (regressed) {
+      const floorNote = floorMs > 0 ? `, floor ${floorMs} ms` : "";
       const rttNote =
         rttAllowanceMs > 0
-          ? ` and +${deltaMs.toFixed(3)} ms > ${rttAllowanceMs.toFixed(3)} ms (${roundTrips} round trips x ${perRoundTripMs} ms)`
+          ? ` and +${deltaMs.toFixed(3)} ms > ${rttAllowanceMs.toFixed(3)} ms (${roundTrips} round trips x ${perRoundTripMs} ms${floorNote})`
           : "";
       failures.push(
-        `${id} regressed ${formatPct(deltaPct)} > ${formatPct(maxPct)}${rttNote} (${cand.p50Ms.toFixed(2)} ms vs ${base.p50Ms.toFixed(2)} ms)`,
+        `${id} regressed ${formatPct(deltaPct)} > ${formatPct(pct)}${rttNote} (${cand.p50Ms.toFixed(2)} ms vs ${base.p50Ms.toFixed(2)} ms)`,
       );
     }
     if (overCeiling) {
@@ -799,14 +821,14 @@ export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
       baselineP50Ms: base.p50Ms,
       candidateP50Ms: cand.p50Ms,
       deltaPct: Number(deltaPct.toFixed(2)),
-      allowedMs: Number(Math.max((maxPct / 100) * base.p50Ms, rttAllowanceMs).toFixed(3)),
+      allowedMs: Number(Math.max((pct / 100) * base.p50Ms, rttAllowanceMs).toFixed(3)),
       passed: !regressed && !overCeiling,
     };
   });
   return { passed: failures.length === 0, failures, rows };
 }
 
-function gateOptionsFor(opts, maxRegressionPct) {
+export function gateOptionsFor(opts, maxRegressionPct) {
   return opts.searchBench
     ? {
         expectedIds: SEARCH_WORKLOAD_IDS,
@@ -814,18 +836,34 @@ function gateOptionsFor(opts, maxRegressionPct) {
         ceilingIds: SEARCH_CEILING_IDS,
         ceilingMs: SEARCH_CEILING_MS,
       }
-    : {
-        expectedIds: CORE_WORKLOAD_IDS,
-        maxRegressionPct,
-        perRoundTripMs: CORE_PER_ROUND_TRIP_MS,
-        flatIds: CORE_FLAT_IDS,
-      };
+    : opts.withRls
+      ? {
+          expectedIds: CORE_WORKLOAD_IDS,
+          maxRegressionPct,
+          perRoundTripMs: RLS_PER_ROUND_TRIP_MS,
+          floorMs: RLS_FLOOR_MS,
+          flatIds: CORE_FLAT_IDS,
+          flatMaxRegressionPct: RLS_FLAT_MAX_PCT,
+        }
+      : {
+          expectedIds: CORE_WORKLOAD_IDS,
+          maxRegressionPct,
+          perRoundTripMs: CORE_PER_ROUND_TRIP_MS,
+          flatIds: CORE_FLAT_IDS,
+        };
 }
 
-function formatGateMd(gate, maxPct, perRoundTripMs = 0) {
+function formatGateMd(gate, gateOpts) {
+  const maxPct = gateOpts.maxRegressionPct;
+  const perRoundTripMs = gateOpts.perRoundTripMs ?? 0;
+  const floor = gateOpts.floorMs > 0 ? `, ${gateOpts.floorMs} ms` : "";
+  const flat =
+    gateOpts.flatMaxRegressionPct !== undefined
+      ? `; ${gateOpts.flatIds.join(", ")} ${formatPct(gateOpts.flatMaxRegressionPct)}`
+      : "";
   const budget =
     perRoundTripMs > 0
-      ? `budget max(${formatPct(maxPct)}, ${perRoundTripMs * 1000} us x SQL round trips)`
+      ? `budget max(${formatPct(maxPct)}, ${perRoundTripMs * 1000} us x SQL round trips${floor})${flat}`
       : `budget ${formatPct(maxPct)}`;
   const head = `- Regression gate (${gate.passed ? "PASS" : "FAIL"}, ${budget})`;
   const lines = gate.rows.map(
@@ -841,9 +879,7 @@ function assertCompareGate(opts, results, baseList) {
   if (opts.assertMaxRegressionPct === null) return;
   const gateOpts = gateOptionsFor(opts, opts.assertMaxRegressionPct);
   const gate = evaluateRegressionGate(baseList, results, gateOpts);
-  process.stdout.write(
-    `\n${formatGateMd(gate, opts.assertMaxRegressionPct, gateOpts.perRoundTripMs)}`,
-  );
+  process.stdout.write(`\n${formatGateMd(gate, gateOpts)}`);
   if (!gate.passed) {
     throw new Error(`Regression gate failed: ${gate.failures.join("; ")}`);
   }
@@ -1012,7 +1048,7 @@ async function runAlternatingAb(opts) {
     if (gatePct !== null) {
       const gateOpts = gateOptionsFor(opts, gatePct);
       gate = evaluateRegressionGate(baseAgg, optAgg, gateOpts);
-      gateMd = formatGateMd(gate, gatePct, gateOpts.perRoundTripMs);
+      gateMd = formatGateMd(gate, gateOpts);
       if (!gate.passed) {
         gateError = new Error(`Regression gate failed: ${gate.failures.join("; ")}`);
       }
