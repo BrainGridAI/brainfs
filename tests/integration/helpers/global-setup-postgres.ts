@@ -566,12 +566,19 @@ export const cliMigrator: TemplateMigrator = async (url) => {
   }
 };
 
-/** The migration versions that the files of `migrationsDir` name, in order. */
+/**
+ * Opt-in migrations that `brainfs migrate --with-search` never applies: row-level security runs
+ * only with `--with-rls` (crates/brainfs-core/src/store.rs `RLS_MIGRATION_VERSION`).
+ */
+export const OPT_IN_MIGRATIONS: readonly string[] = ["20261207145519_workspace_rls"];
+
+/** The migration versions the template holds: the files of `migrationsDir`, in order, less the opt-in ones. */
 export function migrationVersions(migrationsDir: string = MIGRATIONS_DIR): string[] {
   return readdirSync(migrationsDir)
     .filter((f) => f.endsWith(".sql"))
     .sort()
-    .map((f) => f.replace(/\.sql$/, ""));
+    .map((f) => f.replace(/\.sql$/, ""))
+    .filter((v) => !OPT_IN_MIGRATIONS.includes(v));
 }
 
 /** The comment a complete template carries: the versions its migration read back. */

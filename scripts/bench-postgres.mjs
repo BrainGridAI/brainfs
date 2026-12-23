@@ -32,12 +32,28 @@
  *
  *   Same-window alternating A/B comparison:
  *     node scripts/bench-postgres.mjs --ab-baseline-root <dev-dir> \
- *       --repo-root <opt-dir> [--ab-rounds 2] [--tree-files 5000]
+ *       --repo-root <opt-dir> [--ab-rounds 2] [--tree-files 5000] \
+ *       [--with-rls] [--assert-max-regression-pct 5]
+ *
+ *   `--with-rls` migrates the candidate (and single runs) with Postgres row-level
+ *   security. `--assert-max-regression-pct <pct>` fails the run when any workload
+ *   median (W1..W9, or S1..S3 with --search-bench) regresses more than <pct> percent
+ *   against the baseline; search mode also caps S2 and S3 medians at 250 ms. In core
+ *   mode W2..W9 may instead regress by 40 us per SQL round trip when that is larger (D42).
+ *   With --with-rls in core mode, W2..W9 may instead regress by 250 us per SQL round trip
+ *   or 1.5 ms, whichever is larger, and W1 keeps 5% (Q5).
  */
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import { platform } from "node:os";
 import path from "node:path";
@@ -48,7 +64,7 @@ const SELF_PATH = fileURLToPath(import.meta.url);
 /** Largest W1 (100-file commit) median of this tree, as a share of the A/B baseline median. */
 const W1_MAX_RATIO = 1.05;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     repoRoot: process.cwd(),
     abMode: false,
@@ -68,6 +84,8 @@ function parseArgs(argv) {
     searchChunks: 20000,
     searchRuns: 5,
     expectScopedHits: false,
+    withRls: false,
+    assertMaxRegressionPct: null,
     skipBuild: false,
     quiet: false,
     help: false,
@@ -119,6 +137,17 @@ function parseArgs(argv) {
       opts.searchRuns = Math.max(1, Number(argv[++i]) || 5);
     } else if (arg === "--expect-scoped-hits") {
       opts.expectScopedHits = true;
+    } else if (arg === "--with-rls") {
+      opts.withRls = true;
+    } else if (arg === "--assert-max-regression-pct" && argv[i + 1]) {
+      const raw = argv[++i];
+      const pct = Number(raw);
+      if (raw.trim() === "" || !Number.isFinite(pct) || pct < 0) {
+        throw new Error(
+          `invalid threshold for --assert-max-regression-pct: '${raw}' (need a finite number >= 0)`,
+        );
+      }
+      opts.assertMaxRegressionPct = pct;
     } else if (arg === "--skip-build") {
       opts.skipBuild = true;
     } else if (arg === "--quiet") {
@@ -128,6 +157,60 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+/**
+ * Refuses a gate input that the selected mode would not use, so a requested regression gate
+ * never ends green without being evaluated.
+ */
+export function checkGateArgs(opts) {
+  if (opts.scaleList.length > 0 && !opts.abMode && !opts.searchBench) {
+    if (opts.compareJson || opts.assertMaxRegressionPct !== null) {
+      throw new Error(
+        "--scale-list does not compare runs: drop --compare and --assert-max-regression-pct, or run one --tree-files size",
+      );
+    }
+    return;
+  }
+  if (opts.abMode) {
+    if (opts.compareJson) {
+      throw new Error(
+        "--compare does not apply to an A/B run, which gates against its own baseline rounds",
+      );
+    }
+    return;
+  }
+  if (opts.assertMaxRegressionPct !== null && !opts.compareJson) {
+    throw new Error(
+      "--assert-max-regression-pct needs a baseline: pass --compare <file.json> or --ab-baseline-root <dir>",
+    );
+  }
+  if (opts.compareJson && !existsSync(opts.compareJson)) {
+    throw new Error(`--compare baseline not found: ${opts.compareJson}`);
+  }
+}
+
+/** The argv of one multi-scale child run. */
+export function multiScaleChildArgs(opts, dbUrl, fileCount, outPath) {
+  const args = [
+    SELF_PATH,
+    "--skip-build",
+    "--quiet",
+    "--repo-root",
+    opts.repoRoot,
+    "--db-url",
+    dbUrl,
+    "--tree-files",
+    String(fileCount),
+    "--scale",
+    String(opts.scale),
+    "--label",
+    `scale-${fileCount}`,
+    "--json-out",
+    outPath,
+  ];
+  if (opts.withRls) args.push("--with-rls");
+  return args;
 }
 
 function printHelp() {
@@ -147,6 +230,10 @@ function printHelp() {
       "  --search-chunks <N>       Indexed chunk count for --search-bench (default: 20000)",
       "  --search-runs <N>         Timed search runs per handle (default: 5)",
       "  --compare <file.json>     Compare against saved JSON benchmark artifact",
+      "  --with-rls                Migrate the candidate with Postgres row-level security",
+      "  --assert-max-regression-pct <pct>",
+      "                            Fail when a workload median regresses more than <pct>%",
+      "                            (search mode also caps S2 and S3 at 250 ms)",
       "  --json-out <file.json>    Write structured benchmark results JSON",
       "  --md-out <file.md>        Write Markdown benchmark report",
       "  --skip-build              Reuse already built release N-API addon + dist",
@@ -596,6 +683,269 @@ function resetPostgresSchema(containerNameOrId, dbUrl) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// ID-keyed aggregation and regression gate (BFS-9 R5)
+// ---------------------------------------------------------------------------
+
+export const CORE_WORKLOAD_IDS = Object.freeze([
+  "W1",
+  "W2",
+  "W3",
+  "W4",
+  "W5",
+  "W6",
+  "W7",
+  "W8",
+  "W9",
+]);
+export const SEARCH_WORKLOAD_IDS = Object.freeze(["S1", "S2", "S3"]);
+export const SEARCH_CEILING_IDS = Object.freeze(["S2", "S3"]);
+export const SEARCH_CEILING_MS = 250;
+// Decision D42: each core workload may also regress by 40 us per SQL round trip, the fixed
+// cost of the per-RPC RLS guard. W1 (the read of one file) keeps the flat percentage only.
+export const CORE_PER_ROUND_TRIP_MS = 0.04;
+export const CORE_FLAT_IDS = Object.freeze(["W1"]);
+// Decision Q5: with RLS on, every store call runs an app_* RPC (RLS check, SET ROLE,
+// app.workspace_id) and a commit also runs SECURITY DEFINER blob helpers, measured at 50 to
+// 240 us per read round trip and about 1 ms per commit. W2..W9 may regress by 250 us per SQL
+// round trip, and by at least 1.5 ms; W1 keeps a flat 5%.
+export const RLS_PER_ROUND_TRIP_MS = 0.25;
+export const RLS_FLOOR_MS = 1.5;
+export const RLS_FLAT_MAX_PCT = 5;
+
+function isPositiveFinite(v) {
+  return typeof v === "number" && Number.isFinite(v) && v > 0;
+}
+
+function formatPct(pct) {
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
+/**
+ * Lists the ID problems of one round or one summary: every expected ID exactly once,
+ * no unknown ID, and finite positive p50Ms / p95Ms on each sample.
+ */
+function validateResultSet(results, expectedIds, where) {
+  const problems = [];
+  if (!Array.isArray(results)) {
+    return [`${where}: results is not an array`];
+  }
+  const seen = new Map();
+  for (const item of results) {
+    const id = item?.id;
+    seen.set(id, (seen.get(id) ?? 0) + 1);
+  }
+  for (const [id, n] of seen) {
+    if (!expectedIds.includes(id)) problems.push(`${where}: unknown workload ${String(id)}`);
+    else if (n > 1) problems.push(`${where}: duplicate workload ${id}`);
+  }
+  for (const id of expectedIds) {
+    if (!seen.has(id)) problems.push(`${where}: missing workload ${id}`);
+  }
+  for (const item of results) {
+    for (const metric of ["p50Ms", "p95Ms"]) {
+      if (!isPositiveFinite(item?.[metric])) {
+        problems.push(
+          `${where}: invalid metric sample ${String(item?.id)} ${metric}=${String(item?.[metric])} (need a finite number > 0)`,
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * Aggregates benchmark rounds by workload ID (never by array index): each metric is the
+ * median of that ID's per-round values. Throws when any round has a missing, unknown, or
+ * duplicate ID, or an invalid p50Ms / p95Ms sample.
+ */
+export function aggregateRuns(runs, opts = {}) {
+  const expectedIds = opts.expectedIds ?? CORE_WORKLOAD_IDS;
+  if (!Array.isArray(runs) || runs.length === 0) {
+    throw new Error("aggregateRuns needs at least one benchmark round");
+  }
+  const problems = runs.flatMap((run, r) =>
+    validateResultSet(run?.results, expectedIds, `${opts.label ?? "round"} ${r + 1}`),
+  );
+  if (problems.length > 0) {
+    throw new Error(`benchmark rounds are not comparable: ${problems.join("; ")}`);
+  }
+  const median = (values) =>
+    percentile(
+      [...values].sort((a, b) => a - b),
+      50,
+    );
+  return expectedIds.map((id) => {
+    const samples = runs.map((run) => run.results.find((x) => x.id === id));
+    const first = samples[0];
+    const medP50 = median(samples.map((x) => x.p50Ms));
+    const pick = (key) => {
+      const vals = samples.map((x) => x[key]).filter((v) => typeof v === "number");
+      return vals.length > 0 ? median(vals) : undefined;
+    };
+    return {
+      ...first,
+      p50Ms: medP50,
+      p95Ms: median(samples.map((x) => x.p95Ms)),
+      opsPerSec: Number((1000 / medP50).toFixed(2)),
+      itemsPerSec: Number((((first.unitCount ?? 1) * 1000) / medP50).toFixed(1)),
+      sqlRoundTrips: pick("sqlRoundTrips"),
+      sqlParses: pick("sqlParses"),
+      sqlWireKiB: pick("sqlWireKiB"),
+    };
+  });
+}
+
+/**
+ * Compares candidate medians with baseline medians by workload ID. Returns
+ * `{ passed, failures, rows }`; every failure names its workload ID or the invalid input.
+ *
+ * `perRoundTripMs` (decision D42) adds a fixed allowance per SQL round trip: a workload
+ * passes when it regresses at most max(maxRegressionPct of its base median,
+ * perRoundTripMs x its baseline SQL round trips). The RLS guard costs a fixed 30-40 us on each RPC,
+ * so a short read of many round trips can never fit a flat percentage. `floorMs` is the
+ * smallest allowance of a workload outside `flatIds` (Q5). Workloads in `flatIds` keep a flat
+ * percentage only: `flatMaxRegressionPct`, or `maxRegressionPct` when it is not set.
+ */
+export function evaluateRegressionGate(baselineAgg, candidateAgg, opts = {}) {
+  const expectedIds = opts.expectedIds ?? CORE_WORKLOAD_IDS;
+  const maxPct = opts.maxRegressionPct;
+  const ceilingIds = opts.ceilingIds ?? [];
+  const ceilingMs = opts.ceilingMs ?? Number.POSITIVE_INFINITY;
+  const perRoundTripMs = opts.perRoundTripMs ?? 0;
+  const floorMs = opts.floorMs ?? 0;
+  const flatIds = opts.flatIds ?? [];
+  const flatPct = opts.flatMaxRegressionPct ?? maxPct;
+  const failures = [];
+  if (!Number.isFinite(perRoundTripMs) || perRoundTripMs < 0) {
+    failures.push(`invalid perRoundTripMs=${String(perRoundTripMs)} (need a finite number >= 0)`);
+  }
+  if (!Number.isFinite(floorMs) || floorMs < 0) {
+    failures.push(`invalid floorMs=${String(floorMs)} (need a finite number >= 0)`);
+  }
+  for (const [name, pct] of [
+    ["maxRegressionPct", maxPct],
+    ["flatMaxRegressionPct", flatPct],
+  ]) {
+    if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0) {
+      failures.push(`invalid threshold ${name}=${String(pct)} (need a finite number >= 0)`);
+    }
+  }
+  failures.push(...validateResultSet(baselineAgg, expectedIds, "baseline"));
+  failures.push(...validateResultSet(candidateAgg, expectedIds, "candidate"));
+  // The allowance counts the baseline's round trips only: a candidate that adds round trips
+  // must not buy itself a larger budget. A count that is present but not a non-negative
+  // integer fails the gate; a missing count gives no allowance (fail closed).
+  const allowanceIds =
+    perRoundTripMs > 0 || floorMs > 0 ? expectedIds.filter((id) => !flatIds.includes(id)) : [];
+  if (failures.length === 0) {
+    for (const id of allowanceIds) {
+      const count = baselineAgg.find((x) => x.id === id).sqlRoundTrips;
+      if (count !== undefined && count !== null && !(Number.isInteger(count) && count >= 0)) {
+        failures.push(
+          `baseline: invalid sqlRoundTrips ${id}=${String(count)} (need an integer >= 0)`,
+        );
+      }
+    }
+  }
+  if (failures.length > 0) {
+    return { passed: false, failures, rows: [] };
+  }
+  const rows = expectedIds.map((id) => {
+    const base = baselineAgg.find((x) => x.id === id);
+    const cand = candidateAgg.find((x) => x.id === id);
+    const deltaMs = cand.p50Ms - base.p50Ms;
+    const deltaPct = (deltaMs / base.p50Ms) * 100;
+    const hasAllowance = allowanceIds.includes(id);
+    const roundTrips = hasAllowance ? (base.sqlRoundTrips ?? 0) : 0;
+    const rttAllowanceMs = hasAllowance ? Math.max(perRoundTripMs * roundTrips, floorMs) : 0;
+    const pct = flatIds.includes(id) ? flatPct : maxPct;
+    // Compare at the reported 0.1% precision so +5.0% passes a 5% budget.
+    const overPct = Math.round(deltaPct * 10) / 10 > pct;
+    const regressed = overPct && deltaMs > rttAllowanceMs + 1e-9;
+    const overCeiling = ceilingIds.includes(id) && cand.p50Ms > ceilingMs;
+    if (regressed) {
+      const floorNote = floorMs > 0 ? `, floor ${floorMs} ms` : "";
+      const rttNote =
+        rttAllowanceMs > 0
+          ? ` and +${deltaMs.toFixed(3)} ms > ${rttAllowanceMs.toFixed(3)} ms (${roundTrips} round trips x ${perRoundTripMs} ms${floorNote})`
+          : "";
+      failures.push(
+        `${id} regressed ${formatPct(deltaPct)} > ${formatPct(pct)}${rttNote} (${cand.p50Ms.toFixed(2)} ms vs ${base.p50Ms.toFixed(2)} ms)`,
+      );
+    }
+    if (overCeiling) {
+      failures.push(`${id} median ${cand.p50Ms.toFixed(2)} ms > ${ceilingMs} ms ceiling`);
+    }
+    return {
+      id,
+      baselineP50Ms: base.p50Ms,
+      candidateP50Ms: cand.p50Ms,
+      deltaPct: Number(deltaPct.toFixed(2)),
+      allowedMs: Number(Math.max((pct / 100) * base.p50Ms, rttAllowanceMs).toFixed(3)),
+      passed: !regressed && !overCeiling,
+    };
+  });
+  return { passed: failures.length === 0, failures, rows };
+}
+
+export function gateOptionsFor(opts, maxRegressionPct) {
+  return opts.searchBench
+    ? {
+        expectedIds: SEARCH_WORKLOAD_IDS,
+        maxRegressionPct,
+        ceilingIds: SEARCH_CEILING_IDS,
+        ceilingMs: SEARCH_CEILING_MS,
+      }
+    : opts.withRls
+      ? {
+          expectedIds: CORE_WORKLOAD_IDS,
+          maxRegressionPct,
+          perRoundTripMs: RLS_PER_ROUND_TRIP_MS,
+          floorMs: RLS_FLOOR_MS,
+          flatIds: CORE_FLAT_IDS,
+          flatMaxRegressionPct: RLS_FLAT_MAX_PCT,
+        }
+      : {
+          expectedIds: CORE_WORKLOAD_IDS,
+          maxRegressionPct,
+          perRoundTripMs: CORE_PER_ROUND_TRIP_MS,
+          flatIds: CORE_FLAT_IDS,
+        };
+}
+
+function formatGateMd(gate, gateOpts) {
+  const maxPct = gateOpts.maxRegressionPct;
+  const perRoundTripMs = gateOpts.perRoundTripMs ?? 0;
+  const floor = gateOpts.floorMs > 0 ? `, ${gateOpts.floorMs} ms` : "";
+  const flat =
+    gateOpts.flatMaxRegressionPct !== undefined
+      ? `; ${gateOpts.flatIds.join(", ")} ${formatPct(gateOpts.flatMaxRegressionPct)}`
+      : "";
+  const budget =
+    perRoundTripMs > 0
+      ? `budget max(${formatPct(maxPct)}, ${perRoundTripMs * 1000} us x SQL round trips${floor})${flat}`
+      : `budget ${formatPct(maxPct)}`;
+  const head = `- Regression gate (${gate.passed ? "PASS" : "FAIL"}, ${budget})`;
+  const lines = gate.rows.map(
+    (r) =>
+      `  - ${r.id}: ${r.baselineP50Ms.toFixed(2)} ms -> ${r.candidateP50Ms.toFixed(2)} ms (${formatPct(r.deltaPct)}, allowed +${r.allowedMs.toFixed(3)} ms)${r.passed ? "" : " FAIL"}`,
+  );
+  const fails = gate.failures.map((f) => `  - ${f}`);
+  return `${[head, ...lines, ...(gate.passed ? [] : fails)].join("\n")}\n\n`;
+}
+
+/** Applies --assert-max-regression-pct to a single run compared with --compare. */
+function assertCompareGate(opts, results, baseList) {
+  if (opts.assertMaxRegressionPct === null) return;
+  const gateOpts = gateOptionsFor(opts, opts.assertMaxRegressionPct);
+  const gate = evaluateRegressionGate(baseList, results, gateOpts);
+  process.stdout.write(`\n${formatGateMd(gate, gateOpts)}`);
+  if (!gate.passed) {
+    throw new Error(`Regression gate failed: ${gate.failures.join("; ")}`);
+  }
+}
+
 async function runAlternatingAb(opts) {
   let tempWorktreeDir = "";
   let baselineRoot = opts.abBaselineRoot;
@@ -710,6 +1060,9 @@ async function runAlternatingAb(opts) {
             childArgs.push("--expect-scoped-hits");
           }
         }
+        if (isOptimized && opts.withRls) {
+          childArgs.push("--with-rls");
+        }
         execFileSync(process.execPath, childArgs, { cwd: targetRoot, stdio: "inherit" });
         return JSON.parse(readFileSync(outPath, "utf8"));
       };
@@ -724,30 +1077,9 @@ async function runAlternatingAb(opts) {
       }
     }
 
-    const aggregateRuns = (runs) => {
-      const first = runs[0].results;
-      return first.map((item, idx) => {
-        const p50s = runs.map((x) => x.results[idx].p50Ms).sort((a, b) => a - b);
-        const p95s = runs.map((x) => x.results[idx].p95Ms).sort((a, b) => a - b);
-        const rtts = runs.map((x) => x.results[idx].sqlRoundTrips).sort((a, b) => a - b);
-        const parses = runs.map((x) => x.results[idx].sqlParses).sort((a, b) => a - b);
-        const wire = runs.map((x) => x.results[idx].sqlWireKiB).sort((a, b) => a - b);
-        const medP50 = percentile(p50s, 50);
-        return {
-          ...item,
-          p50Ms: medP50,
-          p95Ms: percentile(p95s, 50),
-          opsPerSec: Number((1000 / medP50).toFixed(2)),
-          itemsPerSec: Number(((item.unitCount * 1000) / medP50).toFixed(1)),
-          sqlRoundTrips: percentile(rtts, 50),
-          sqlParses: percentile(parses, 50),
-          sqlWireKiB: percentile(wire, 50),
-        };
-      });
-    };
-
-    const baseAgg = aggregateRuns(baseRuns);
-    const optAgg = aggregateRuns(optRuns);
+    const expectedIds = opts.searchBench ? SEARCH_WORKLOAD_IDS : CORE_WORKLOAD_IDS;
+    const baseAgg = aggregateRuns(baseRuns, { expectedIds, label: "baseline round" });
+    const optAgg = aggregateRuns(optRuns, { expectedIds, label: "candidate round" });
     const baseMap = new Map(baseAgg.map((r) => [r.id, r]));
     const table = formatSingleTable(optAgg, baseMap);
 
@@ -767,36 +1099,26 @@ async function runAlternatingAb(opts) {
       ? `${opts.searchChunks.toLocaleString()} indexed chunks`
       : `${opts.treeFiles.toLocaleString()} files`;
 
-    let searchGateLine = "";
-    let searchGateError = null;
-    if (opts.searchBench) {
-      const baseS1 = baseMap.get("S1");
-      const optS1 = optAgg.find((x) => x.id === "S1");
-      const optS2 = optAgg.find((x) => x.id === "S2");
-      const optS3 = optAgg.find((x) => x.id === "S3");
-      const unscopedDeltaNum =
-        baseS1 && optS1 && baseS1.p50Ms > 0
-          ? ((optS1.p50Ms - baseS1.p50Ms) / baseS1.p50Ms) * 100
-          : 0;
-      const unscopedDeltaPct = unscopedDeltaNum.toFixed(1);
-      const s2Med = optS2?.p50Ms ?? 0;
-      const s3Med = optS3?.p50Ms ?? 0;
-      const gatePassed = unscopedDeltaNum <= 10 && s2Med <= 250 && s3Med <= 250;
-      searchGateLine =
-        `- Search speed gate (${gatePassed ? "PASS" : "FAIL"}): unscoped delta **${Number(unscopedDeltaPct) >= 0 ? "+" : ""}${unscopedDeltaPct}%** (budget <= +10%), ` +
-        `1-root scoped median **${s2Med.toFixed(2)} ms**, ` +
-        `200-root scoped median **${s3Med.toFixed(2)} ms** (budget <= 250 ms)\n\n`;
-      if (!gatePassed) {
-        searchGateError = new Error(
-          `Search speed gate failed: unscoped delta ${unscopedDeltaPct}% (budget <= +10%), 1-root ${s2Med.toFixed(2)} ms, 200-root ${s3Med.toFixed(2)} ms (budget <= 250 ms)`,
-        );
+    // Search mode always gates (default budget +10%); core mode gates when asked. BFS-9 K3
+    // applies the regression budget to each of S1, S2 and S3, plus the 250 ms ceiling on S2
+    // and S3; the gate before BFS-9 checked the S1 delta and the two ceilings only.
+    const gatePct = opts.assertMaxRegressionPct ?? (opts.searchBench ? 10 : null);
+    let gateMd = "";
+    let gateError = null;
+    let gate = null;
+    if (gatePct !== null) {
+      const gateOpts = gateOptionsFor(opts, gatePct);
+      gate = evaluateRegressionGate(baseAgg, optAgg, gateOpts);
+      gateMd = formatGateMd(gate, gateOpts);
+      if (!gate.passed) {
+        gateError = new Error(`Regression gate failed: ${gate.failures.join("; ")}`);
       }
     }
 
     const summaryMd =
       `${summaryTitle}\n\n` +
       `- Seed ${seedLabel}: **${seedBaseMs.toFixed(1)} ms -> ${seedOptMs.toFixed(1)} ms (${(seedBaseMs / seedOptMs).toFixed(1)}x)**\n` +
-      (searchGateLine ? searchGateLine : "\n") +
+      (gateMd ? gateMd : "\n") +
       `${table}\n`;
 
     process.stdout.write(`\n${summaryMd}\n`);
@@ -805,6 +1127,8 @@ async function runAlternatingAb(opts) {
       mode: "ab",
       treeFiles: opts.treeFiles,
       abRounds: opts.abRounds,
+      withRls: opts.withRls,
+      gate,
       timestamp: new Date().toISOString(),
       seedBaseMs,
       seedOptMs,
@@ -834,8 +1158,8 @@ async function runAlternatingAb(opts) {
       );
       if (verdict === "FAIL") process.exitCode = 1;
     }
-    if (searchGateError) {
-      throw searchGateError;
+    if (gateError) {
+      throw gateError;
     }
   } finally {
     if (cleanupEphemeral) {
@@ -870,27 +1194,10 @@ async function runMultiScale(opts) {
     for (const fileCount of opts.scaleList) {
       resetPostgresSchema(containerRef, dbUrl);
       const outPath = path.join(tmpDir, `scale-${fileCount}.json`);
-      execFileSync(
-        process.execPath,
-        [
-          SELF_PATH,
-          "--skip-build",
-          "--quiet",
-          "--repo-root",
-          opts.repoRoot,
-          "--db-url",
-          dbUrl,
-          "--tree-files",
-          String(fileCount),
-          "--scale",
-          String(opts.scale),
-          "--label",
-          `scale-${fileCount}`,
-          "--json-out",
-          outPath,
-        ],
-        { cwd: opts.repoRoot, stdio: "inherit" },
-      );
+      execFileSync(process.execPath, multiScaleChildArgs(opts, dbUrl, fileCount, outPath), {
+        cwd: opts.repoRoot,
+        stdio: "inherit",
+      });
       scalePayloads.push(JSON.parse(readFileSync(outPath, "utf8")));
     }
 
@@ -1032,6 +1339,7 @@ async function runSearchOnlyBench(opts) {
       databaseUrl: benchDbUrl,
       migrate: true,
       withSearch: true,
+      withRls: opts.withRls,
     });
 
     const seedStart = performance.now();
@@ -1165,10 +1473,11 @@ async function runSearchOnlyBench(opts) {
     );
 
     let baselineMap = null;
-    if (opts.compareJson && existsSync(opts.compareJson)) {
+    if (opts.compareJson) {
       const parsed = JSON.parse(readFileSync(opts.compareJson, "utf8"));
       const baseList = parsed.results ?? parsed.baseline ?? [];
       baselineMap = new Map(baseList.map((r) => [r.id, r]));
+      assertCompareGate(opts, results, baseList);
     }
 
     const tableMd = formatSingleTable(results, baselineMap);
@@ -1214,6 +1523,7 @@ async function main() {
     printHelp();
     return;
   }
+  checkGateArgs(opts);
   if (opts.abMode) {
     await runAlternatingAb(opts);
     return;
@@ -1272,6 +1582,7 @@ async function main() {
       databaseUrl: benchDbUrl,
       migrate: true,
       withSearch: true,
+      withRls: opts.withRls,
     });
     const pinsSeeded = await seedBenchPins(rawDbUrl, runId);
 
@@ -1858,10 +2169,11 @@ async function main() {
     }
 
     let baselineMap = null;
-    if (opts.compareJson && existsSync(opts.compareJson)) {
+    if (opts.compareJson) {
       const parsed = JSON.parse(readFileSync(opts.compareJson, "utf8"));
       const baseList = parsed.results ?? parsed.baseline ?? [];
       baselineMap = new Map(baseList.map((r) => [r.id, r]));
+      assertCompareGate(opts, results, baseList);
     }
 
     const tableMd = formatSingleTable(results, baselineMap);
@@ -1905,7 +2217,26 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(`bench-postgres failed: ${err?.stack ?? err}\n`);
-  process.exit(1);
-});
+/**
+ * True when Node started this module as its entry point. Node 22.18+ and 24.2+ set
+ * import.meta.main; on a release without it, argv[1] is the entry as a path or, with
+ * --entry-url, as a file URL, and Node runs the real path of a symlink.
+ */
+export function isEntryPoint(meta, argv1) {
+  if (typeof meta.main === "boolean") return meta.main;
+  if (!argv1) return false;
+  try {
+    const entry = argv1.startsWith("file:") ? fileURLToPath(argv1) : path.resolve(argv1);
+    return realpathSync(entry) === realpathSync(fileURLToPath(meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// Run only as a script, so tests can import aggregateRuns and evaluateRegressionGate.
+if (isEntryPoint(import.meta, process.argv[1])) {
+  main().catch((err) => {
+    process.stderr.write(`bench-postgres failed: ${err?.stack ?? err}\n`);
+    process.exit(1);
+  });
+}
