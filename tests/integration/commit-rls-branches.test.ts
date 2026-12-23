@@ -241,4 +241,57 @@ describe("BFS-9 commit RPC: RLS off works inline, RLS on through the definer hel
       ]),
     );
   });
+
+  it("BFS-9 commit, RLS on: the blob helpers keep one generic plan that probes per digest, never a hash of the workspace", async () => {
+    const on = onDb as TestDatabase;
+    const fs = await BrainFs.open({ workspaceId: "plans", databaseUrl: on.url });
+    for (let i = 0; i < 3; i++) {
+      const t = fs.beginTurn({ sessionId: "s", turnId: `plan-${i}` });
+      await t.writeFile("p.txt", `plan version ${i}\n`);
+      await t.commit(`plan ${i}`);
+    }
+
+    // A custom plan per call replanned on every commit (about 0.2 ms once history grew).
+    const config = await sql(
+      on.url,
+      "SELECT proname, proconfig FROM pg_proc WHERE proname = ANY($1) ORDER BY proname",
+      [["_brainfs_definer_lock_authorized_blobs", "_brainfs_definer_recompute_blob_ref_counts"]],
+    );
+    expect(config).toHaveLength(2);
+    for (const row of config) {
+      expect(row.proconfig, String(row.proname)).toContain("plan_cache_mode=force_generic_plan");
+    }
+
+    // A hashed subplan reads every row of the workspace on each call: O(history) per commit.
+    const client = new pg.Client({ connectionString: on.url });
+    client.on("error", () => {});
+    const notices: string[] = [];
+    client.on("notice", (n) => notices.push(n.message ?? ""));
+    await client.connect();
+    try {
+      await client.query("LOAD 'auto_explain'");
+      await client.query("SET auto_explain.log_min_duration = 0");
+      await client.query("SET auto_explain.log_nested_statements = on");
+      await client.query("SET auto_explain.log_level = notice");
+      await client.query("SET plan_cache_mode = force_generic_plan");
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.workspace_id', 'plans', true)");
+      const shas = (
+        await client.query(
+          "SELECT array_agg(DISTINCT s) AS shas FROM fs_commit_changes cc, LATERAL (VALUES (cc.sha256), (cc.previous_sha256)) v(s) WHERE cc.workspace_id = 'plans' AND s IS NOT NULL",
+        )
+      ).rows[0]?.shas as string[];
+      expect(shas.length).toBeGreaterThanOrEqual(3);
+      await client.query("SELECT _brainfs_definer_lock_authorized_blobs('plans', $1)", [shas]);
+      await client.query("SELECT _brainfs_definer_recompute_blob_ref_counts($1, $1)", [shas]);
+      await client.query("ROLLBACK");
+    } finally {
+      await client.end();
+    }
+    const helperPlans = notices.filter(
+      (n) => n.includes("WITH locked_blobs") || n.includes("WITH computed"),
+    );
+    expect(helperPlans).toHaveLength(2);
+    for (const plan of helperPlans) expect(plan).not.toContain("hashed SubPlan");
+  });
 });

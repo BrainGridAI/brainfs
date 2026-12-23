@@ -500,9 +500,13 @@ $$;
 -- Locks touched blobs in sha256 order and returns {sha: {byte_size, auth}} for the
 -- digests this workspace may reference: staged in it, or referenced by its files or
 -- history. Digests of other workspaces are left out.
+-- One EXISTS over a UNION ALL, not an OR of EXISTS: the planner cannot hash a UNION ALL
+-- subquery, so every plan probes the indexes once per locked digest. The generic plan of
+-- the OR form hashed every fs_workspace_blobs row of the workspace on each commit.
 CREATE OR REPLACE FUNCTION _brainfs_definer_lock_authorized_blobs(p_workspace_id text, p_shas text[])
 RETURNS jsonb
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 DECLARE
   v_out jsonb;
@@ -523,21 +527,18 @@ BEGIN
   INTO v_out
   FROM locked_blobs lb
   WHERE EXISTS (
-      SELECT 1 FROM fs_workspace_blobs wb
-      WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = lb.sha256
-    )
-    OR EXISTS (
-      SELECT 1 FROM fs_files f
-      WHERE f.workspace_id = p_workspace_id AND f.sha256 = lb.sha256
-    )
-    OR EXISTS (
-      SELECT 1 FROM fs_commit_changes cc
-      WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = lb.sha256
-    )
-    OR EXISTS (
-      SELECT 1 FROM fs_commit_changes cc
-      WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = lb.sha256
-    );
+    SELECT 1 FROM fs_workspace_blobs wb
+    WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = lb.sha256
+    UNION ALL
+    SELECT 1 FROM fs_files f
+    WHERE f.workspace_id = p_workspace_id AND f.sha256 = lb.sha256
+    UNION ALL
+    SELECT 1 FROM fs_commit_changes cc
+    WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = lb.sha256
+    UNION ALL
+    SELECT 1 FROM fs_commit_changes cc
+    WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = lb.sha256
+  );
   RETURN v_out;
 END;
 $$;
@@ -546,11 +547,14 @@ $$;
 -- touched digests and clears
 -- `pending_until` on digests a commit just wrote, so committed-then-deleted blobs are
 -- collectable at once.
+-- With a long history the plan cache kept custom plans and replanned on every call (about
+-- 0.2 ms); the generic plan probes the same indexes.
 CREATE OR REPLACE FUNCTION _brainfs_definer_recompute_blob_ref_counts(
   p_touched_shas text[],
   p_clear_pending_shas text[]
 ) RETURNS void
 LANGUAGE plpgsql
+SET plan_cache_mode = force_generic_plan
 AS $$
 DECLARE
   v_shas text[];
@@ -573,7 +577,8 @@ BEGIN
   ORDER BY sha256
   FOR NO KEY UPDATE;
 
-  WITH computed AS (
+  -- MATERIALIZED: each count runs once per digest, not once in the filter and again in SET.
+  WITH computed AS MATERIALIZED (
     SELECT
       s AS sha256,
       (
@@ -590,17 +595,14 @@ BEGIN
       -- lease: another workspace's in-flight blob keeps its lease against GC.
       (
         s = ANY(COALESCE(p_clear_pending_shas, ARRAY[]::text[]))
-        AND (
-          EXISTS (
-            SELECT 1 FROM fs_workspace_blobs wb
-            WHERE wb.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
-              AND wb.sha256 = s
-          )
-          OR EXISTS (
-            SELECT 1 FROM fs_files f
-            WHERE f.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
-              AND f.sha256 = s
-          )
+        AND EXISTS (
+          SELECT 1 FROM fs_workspace_blobs wb
+          WHERE wb.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
+            AND wb.sha256 = s
+          UNION ALL
+          SELECT 1 FROM fs_files f
+          WHERE f.workspace_id = pg_catalog.current_setting('app.workspace_id', true)
+            AND f.sha256 = s
         )
       ) AS clear_pending
     FROM unnest(v_shas) AS s
@@ -2447,16 +2449,13 @@ BEGIN
         OR EXISTS (
           SELECT 1 FROM fs_workspace_blobs wb
           WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = lb.sha256
-        )
-        OR EXISTS (
+          UNION ALL
           SELECT 1 FROM fs_files f
           WHERE f.workspace_id = p_workspace_id AND f.sha256 = lb.sha256
-        )
-        OR EXISTS (
+          UNION ALL
           SELECT 1 FROM fs_commit_changes cc
           WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = lb.sha256
-        )
-        OR EXISTS (
+          UNION ALL
           SELECT 1 FROM fs_commit_changes cc
           WHERE cc.workspace_id = p_workspace_id AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = lb.sha256
         );
@@ -3014,8 +3013,7 @@ BEGIN
               OR EXISTS (
                 SELECT 1 FROM fs_workspace_blobs wb
                 WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
-              )
-              OR EXISTS (
+                UNION ALL
                 SELECT 1 FROM fs_files f
                 WHERE f.workspace_id = p_workspace_id AND f.sha256 = s
               )
@@ -3245,23 +3243,21 @@ BEGIN
   WHERE NOT EXISTS (
       SELECT 1 FROM fs_blobs b WHERE b.sha256 = s AND b.gc_locked_until IS NULL
     )
-    OR NOT (
-      EXISTS (SELECT 1 FROM fs_blob_pins p WHERE p.scope_id = p_scope_id AND p.sha256 = s)
-      OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = p_workspace_id AND f.sha256 = s)
-      OR EXISTS (
-        SELECT 1 FROM fs_commit_changes cc
-        WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = s
-      )
-      OR EXISTS (
-        SELECT 1 FROM fs_commit_changes cc
-        WHERE cc.workspace_id = p_workspace_id
-          AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = s
-      )
-      OR EXISTS (
-        SELECT 1 FROM fs_workspace_blobs wb
-        WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
-          AND wb.pending_until > now()
-      )
+    OR NOT EXISTS (
+      SELECT 1 FROM fs_blob_pins p WHERE p.scope_id = p_scope_id AND p.sha256 = s
+      UNION ALL
+      SELECT 1 FROM fs_files f WHERE f.workspace_id = p_workspace_id AND f.sha256 = s
+      UNION ALL
+      SELECT 1 FROM fs_commit_changes cc
+      WHERE cc.workspace_id = p_workspace_id AND cc.sha256 IS NOT NULL AND cc.sha256 = s
+      UNION ALL
+      SELECT 1 FROM fs_commit_changes cc
+      WHERE cc.workspace_id = p_workspace_id
+        AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = s
+      UNION ALL
+      SELECT 1 FROM fs_workspace_blobs wb
+      WHERE wb.workspace_id = p_workspace_id AND wb.sha256 = s
+        AND wb.pending_until > now()
     );
   IF cardinality(v_missing) > 0 THEN
     RETURN jsonb_build_object('ok', false, 'code', 'blob_not_found',
