@@ -10,6 +10,7 @@ import {
   startTestPostgresContainer,
   type TestDatabase,
 } from "./helpers/postgres-container.js";
+import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
 
 // BFS-9: a store caches the RLS mode. Row-level security turned on by another process must
 // not leave a store that cached "RLS off" running inline SQL, also with a superuser login
@@ -19,8 +20,6 @@ import {
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI_BIN = join(REPO_ROOT, "target/debug/brainfs");
-/** The RLS suite's lock: this file turns RLS on, which creates the cluster-wide roles. */
-const SUITE_LOCK_KEY = "brainfs-bfs9-postgres-rls-suite";
 /** The RLS suite's mark: a crashed run's roles are then dropped by that suite's reset. */
 const SUITE_MARK = "brainfs-bfs9-rls-suite";
 const BRAINFS_ROLES = ["brainfs_app", "brainfs_admin"] as const;
@@ -184,10 +183,8 @@ async function driveReadsAndWrites(fs: BrainFs, tag: string): Promise<void> {
 
 describe("BFS-9 RLS switch: a store that cached RLS off stops running inline SQL", () => {
   beforeAll(async () => {
-    lockClient = new pg.Client({ connectionString: adminUrl() });
-    lockClient.on("error", () => {});
-    await lockClient.connect();
-    await lockClient.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [SUITE_LOCK_KEY]);
+    // This file turns RLS on, which creates the cluster-wide roles.
+    lockClient = await takeRlsSuiteLock(adminUrl());
     const present = await adminSql("SELECT rolname FROM pg_roles WHERE rolname = ANY($1)", [
       [...BRAINFS_ROLES],
     ]);
@@ -216,12 +213,7 @@ describe("BFS-9 RLS switch: a store that cached RLS off stops running inline SQL
         }
       }
     } finally {
-      if (lockClient) {
-        await lockClient
-          .query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [SUITE_LOCK_KEY])
-          .catch(() => undefined);
-        await lockClient.end().catch(() => undefined);
-      }
+      await releaseRlsSuiteLock(lockClient);
     }
   });
 

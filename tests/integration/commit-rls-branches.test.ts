@@ -11,6 +11,7 @@ import {
   startTestPostgresContainer,
   type TestDatabase,
 } from "./helpers/postgres-container.js";
+import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
 
 // BFS-9: with RLS off the commit RPCs stage, authorize and recount blobs inline (no
 // _brainfs_definer_* call and no workspace context), as origin/dev does; with RLS on they keep
@@ -19,8 +20,7 @@ import {
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI_BIN = join(REPO_ROOT, "target/debug/brainfs");
-/** The RLS suite's lock and mark: this file turns RLS on, which creates the cluster roles. */
-const SUITE_LOCK_KEY = "brainfs-bfs9-postgres-rls-suite";
+/** The RLS suite's mark: this file turns RLS on, which creates the cluster roles. */
 const SUITE_MARK = "brainfs-bfs9-rls-suite";
 const BRAINFS_ROLES = ["brainfs_app", "brainfs_admin"] as const;
 
@@ -148,10 +148,7 @@ async function scenario(db: TestDatabase): Promise<Record<string, unknown>> {
 
 describe("BFS-9 commit RPC: RLS off works inline, RLS on through the definer helpers, same results", () => {
   beforeAll(async () => {
-    lockClient = new pg.Client({ connectionString: adminUrl() });
-    lockClient.on("error", () => {});
-    await lockClient.connect();
-    await lockClient.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [SUITE_LOCK_KEY]);
+    lockClient = await takeRlsSuiteLock(adminUrl());
     const present = await sql(adminUrl(), "SELECT rolname FROM pg_roles WHERE rolname = ANY($1)", [
       [...BRAINFS_ROLES],
     ]);
@@ -197,12 +194,7 @@ describe("BFS-9 commit RPC: RLS off works inline, RLS on through the definer hel
         }
       }
     } finally {
-      if (lockClient) {
-        await lockClient
-          .query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [SUITE_LOCK_KEY])
-          .catch(() => undefined);
-        await lockClient.end().catch(() => undefined);
-      }
+      await releaseRlsSuiteLock(lockClient);
     }
   });
 

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -29,6 +29,28 @@ describe("BFS-9 guard: the RLS suite is safe on a shared server", () => {
           new RegExp(`CREATE ${kind} ${name}\\b`),
         );
       }
+    }
+  });
+
+  it("BFS-9 guard: every file that turns RLS on takes the suite lock in the postgres database", async () => {
+    const { rlsSuiteLockUrl } = await import("../integration/helpers/rls-suite-lock.js");
+    expect(rlsSuiteLockUrl("postgres://u:p@db.example:5432/brainfs?sslmode=require")).toBe(
+      "postgres://u:p@db.example:5432/postgres?sslmode=require",
+    );
+    const dir = resolve(REPO_ROOT, "tests/integration");
+    const files = readdirSync(dir).filter((f) => f.endsWith(".test.ts"));
+    const lockers = files.filter((f) => read(`tests/integration/${f}`).includes(`"--with-rls"`));
+    expect(lockers).toEqual(
+      expect.arrayContaining([
+        "commit-rls-branches.test.ts",
+        "postgres-rls.test.ts",
+        "rls-switch-stale-store.test.ts",
+      ]),
+    );
+    for (const f of lockers) {
+      const src = read(`tests/integration/${f}`);
+      expect(src, `${f} takes its own advisory lock`).not.toContain("pg_advisory_lock(");
+      expect(src, `${f} does not take the suite lock`).toContain("takeRlsSuiteLock(");
     }
   });
 
