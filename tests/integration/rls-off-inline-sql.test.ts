@@ -40,6 +40,9 @@ const INLINE_PATH_RPCS = [
   "app_read_pinned_blob",
 ];
 
+/** The predicate every inline statement carries; see migrations/20261207145518_workspace_rpcs.sql. */
+const GATE = "_brainfs_inline_mode()";
+
 /** The turn commit stays an RPC on both paths: it is the positive control of the count. */
 const COMMIT_RPCS = ["app_commit_fs_turn", "app_stage_and_commit_fs_turn"];
 
@@ -184,6 +187,80 @@ describe("BFS-9 RLS off: the store runs inline SQL, not the app_* RPCs", () => {
       // The write path still commits through the turn RPC.
       expect(sent.some((sql) => sql.includes("app_commit_fs_turn("))).toBe(true);
     } finally {
+      await pool.end();
+    }
+  });
+
+  it("BFS-9 RLS-off: the inline gate is planned away, and replacing it invalidates a cached inline plan", async () => {
+    const db = testDb as TestDatabase;
+    const pool = new pg.Pool({ connectionString: db.url, max: 2 });
+    const sent: { sql: string; params: unknown[] }[] = [];
+    const adapter: BrainFsDbAdapter = {
+      query: async (sql: string, params?: unknown[]) => {
+        sent.push({ sql, params: params ?? [] });
+        const res =
+          params && params.length > 0 ? await pool.query(sql, params) : await pool.query(sql);
+        const last = Array.isArray(res) ? res[res.length - 1] : res;
+        return { rows: (last?.rows ?? []) as Record<string, unknown>[] };
+      },
+    };
+    const client = new pg.Client({ connectionString: db.url });
+    await client.connect();
+    try {
+      const fs = await BrainFs.open({ workspaceId: "kernos-gate", dbAdapter: adapter });
+      await seed(fs);
+      await driveReadPaths(fs, "kernos-gate");
+      const gated = sent.filter((s) => s.sql.includes(GATE));
+      expect(gated.some((s) => /^\s*SELECT\b/i.test(s.sql))).toBe(true);
+      expect(gated.some((s) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(s.sql))).toBe(true);
+
+      // RLS off: the planner inlines the gate to true, in a custom and in a generic plan, so no
+      // inline statement calls it.
+      const plan = async (text: string, values?: unknown[]): Promise<string> => {
+        const res = await client.query(text, values);
+        return res.rows.map((r) => String(r["QUERY PLAN"])).join("\n");
+      };
+      for (const s of gated) {
+        expect(await plan(`EXPLAIN (VERBOSE) ${s.sql}`, s.params)).not.toContain(
+          "_brainfs_inline_mode",
+        );
+        expect(await plan(`EXPLAIN (VERBOSE, GENERIC_PLAN) ${s.sql}`)).not.toContain(
+          "_brainfs_inline_mode",
+        );
+      }
+
+      // A cached generic plan of an inline read is invalidated when the gate is replaced: the
+      // next execution fails closed with the gate's error. The replacement is rolled back.
+      const read = gated.find((s) =>
+        /FROM fs_files WHERE _brainfs_inline_mode\(\) AND workspace_id = \$1 AND path = \$2/.test(
+          s.sql,
+        ),
+      );
+      expect(read, "the dbAdapter get_file statement").toBeDefined();
+      const probe = { name: "bfs9_gate_probe", text: read?.sql ?? "", values: read?.params ?? [] };
+      await client.query("SET plan_cache_mode = force_generic_plan");
+      expect((await client.query(probe)).rows).toHaveLength(1);
+      expect((await client.query(probe)).rows).toHaveLength(1);
+      await client.query("BEGIN");
+      await client.query(`CREATE OR REPLACE FUNCTION _brainfs_inline_mode() RETURNS boolean
+        LANGUAGE plpgsql STABLE AS $gate$
+        BEGIN
+          RAISE EXCEPTION 'brainfs_inline_sql_off: probe' USING ERRCODE = '55000';
+        END
+        $gate$`);
+      expect(await plan(`EXPLAIN (VERBOSE, GENERIC_PLAN) ${read?.sql ?? ""}`)).toContain(
+        "_brainfs_inline_mode()",
+      );
+      const err = (await client.query(probe).then(
+        () => null,
+        (e: unknown) => e,
+      )) as (Error & { code?: string }) | null;
+      expect(err?.code).toBe("55000");
+      expect(err?.message.startsWith("brainfs_inline_sql_off:")).toBe(true);
+      await client.query("ROLLBACK");
+      expect((await client.query(probe)).rows).toHaveLength(1);
+    } finally {
+      await client.end();
       await pool.end();
     }
   });

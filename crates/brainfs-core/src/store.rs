@@ -876,6 +876,36 @@ const RLS_UNKNOWN: u8 = 0;
 const RLS_OFF: u8 = 1;
 const RLS_ON: u8 = 2;
 
+/// The message prefix that `_brainfs_inline_mode()` raises (SQLSTATE 55000) once row-level
+/// security is on. Every inline statement of the RLS-off path carries that predicate: with RLS
+/// off the planner inlines it to `true` (no call, no cost); the RLS migration replaces it, which
+/// invalidates every cached plan, so a store that cached RLS off fails closed on its next
+/// inline statement instead of reading or writing past RLS, a superuser login included.
+pub const INLINE_SQL_OFF_MARKER: &str = "brainfs_inline_sql_off:";
+
+/// Whether `err` is the error of a stale inline statement that met row-level security.
+pub fn is_inline_sql_off(err: &BrainFsError) -> bool {
+    matches!(err, BrainFsError::Storage(m) if m.contains(INLINE_SQL_OFF_MARKER))
+}
+
+/// Runs `$call`; when a stale inline statement met row-level security, reads the mode again
+/// with `$refresh` (which caches it) and, if RLS is on, runs `$call` once more on the RPC path.
+#[macro_export]
+macro_rules! retry_on_rls_switch {
+    ($call:expr, $refresh:expr) => {{
+        match $call.await {
+            Err(e) if $crate::store::is_inline_sql_off(&e) => {
+                if $refresh.await? {
+                    $call.await
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        }
+    }};
+}
+
 /// Reads the row-level security mode of the database behind `client`. Fails closed
 /// (SQLSTATE 42501) when the migration ledger and the tenant tables disagree. A database
 /// that never ran this release's migrations has no guard function and no RLS: `false`.
@@ -1114,70 +1144,17 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         max_bytes: u64,
     ) -> Result<WorkspaceStat, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
-             FROM app_ensure_workspace($1, $2)"
-        } else {
-            "INSERT INTO fs_workspaces (workspace_id, max_bytes)
-             VALUES ($1, $2)
-             ON CONFLICT (workspace_id) DO UPDATE SET max_bytes = fs_workspaces.max_bytes
-             RETURNING workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| pg_err("prepare ensure_workspace failed", e))?;
-        let row = client
-            .query_one(&stmt, &[&workspace_id, &max_i64])
-            .await
-            .map_err(|e| pg_err("ensure_workspace failed", e))?;
-        Ok(WorkspaceStat {
-            workspace_id: row.get(0),
-            max_bytes: row.get::<_, i64>(1) as u64,
-            used_bytes: row.get::<_, i64>(2) as u64,
-            head_commit_id: row.get(3),
-            pruned_through_commit_id: row.get(4),
-            updated_at: row.get(5),
-        })
+        retry_on_rls_switch!(
+            self.ensure_workspace_once(workspace_id, max_bytes),
+            self.is_rls_enabled()
+        )
     }
 
     async fn get_workspace(
         &self,
         workspace_id: &str,
     ) -> Result<Option<WorkspaceStat>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
-             FROM app_get_workspace($1)"
-        } else {
-            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
-             FROM fs_workspaces
-             WHERE workspace_id = $1"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| pg_err("prepare get_workspace failed", e))?;
-        let row = client
-            .query_opt(&stmt, &[&workspace_id])
-            .await
-            .map_err(|e| pg_err("get_workspace failed", e))?;
-        Ok(row.map(|r| WorkspaceStat {
-            workspace_id: r.get(0),
-            max_bytes: r.get::<_, i64>(1) as u64,
-            used_bytes: r.get::<_, i64>(2) as u64,
-            head_commit_id: r.get(3),
-            pruned_through_commit_id: r.get(4),
-            updated_at: r.get(5),
-        }))
+        retry_on_rls_switch!(self.get_workspace_once(workspace_id), self.is_rls_enabled())
     }
 
     async fn stage_blob(
@@ -1186,202 +1163,10 @@ impl BrainFsStore for PostgresStore {
         bytes: &[u8],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<BlobInfo, BrainFsError> {
-        let digest = sha256_hex(bytes);
-        let byte_size = bytes.len() as u64;
-        let size_i64 = bytes.len() as i64;
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-
-        let rls = self.rls(&client).await?;
-
-        if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
-            let row = if rls {
-                let stmt = client
-                    .prepare_cached("SELECT app_stage_inline_blob($1, $2, $3) AS ws_refs")
-                    .await
-                    .map_err(|e| pg_err("prepare stage_blob failed", e))?;
-                client
-                    .query_one(&stmt, &[&workspace_id, &digest, &bytes])
-                    .await
-                    .map_err(|e| pg_err("stage inline blob failed", e))?
-            } else {
-                // The digest is computed above from these bytes, so the content matches it.
-                // ins_wb reads its row from ins_b, so the statement locks the fs_blobs row
-                // before the fs_workspace_blobs row, in the order the commit and pin RPCs use.
-                // (Unreferenced data-modifying CTEs run in reverse order: that would invert it
-                // and deadlock against them.)
-                let stmt = client
-                    .prepare_cached(
-                        "WITH ws AS (
-                           INSERT INTO fs_workspaces (workspace_id)
-                           SELECT $1
-                           WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
-                           ON CONFLICT (workspace_id) DO NOTHING
-                         ),
-                         ins_b AS (
-                           INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
-                           VALUES ($2, $3, $4, NULL, 0, now() + interval '15 minutes', NULL)
-                           ON CONFLICT (sha256) DO UPDATE
-                           SET content = EXCLUDED.content,
-                               gc_locked_until = NULL,
-                               pending_until = GREATEST(
-                                 COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
-                                 now() + interval '15 minutes'
-                               )
-                           RETURNING sha256
-                         ),
-                         ins_wb AS (
-                           INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
-                           SELECT $1, b.sha256, now(), now() + interval '15 minutes' FROM ins_b b
-                           ON CONFLICT (workspace_id, sha256) DO UPDATE
-                           SET staged_at = now(),
-                               pending_until = now() + interval '15 minutes'
-                         )
-                         SELECT (
-                           (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                           + (
-                             SELECT count(*) FROM (
-                               SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
-                               UNION
-                               SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
-                             ) u
-                           )
-                         ) AS ws_refs",
-                    )
-                    .await
-                    .map_err(|e| pg_err("prepare stage_blob failed", e))?;
-                client
-                    .query_one(&stmt, &[&workspace_id, &digest, &size_i64, &bytes])
-                    .await
-                    .map_err(|e| pg_err("stage inline blob failed", e))?
-            };
-            let ws_refs: i64 = row.get(0);
-            return Ok(BlobInfo {
-                sha256: digest,
-                byte_size,
-                inline_bytes: bytes.len(),
-                storage_key: None,
-                ref_count: ws_refs,
-            });
-        }
-
-        let Some(store) = object_store else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{digest}' ({byte_size} bytes) exceeds inline threshold {} and no objectStore is configured",
-                K1_INLINE_BLOB_THRESHOLD
-            )));
-        };
-
-        let reserve_sql = if rls {
-            "SELECT target_storage_key, is_gc_locked, ws_refs
-             FROM app_stage_object_blob_prep($1, $2, $3, $4)"
-        } else {
-            "WITH ins_b AS (
-               INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
-               VALUES ($2, $3, NULL, $4, 0, now() + interval '15 minutes', NULL)
-               ON CONFLICT (sha256) DO UPDATE
-               SET pending_until = GREATEST(
-                     COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
-                     now() + interval '15 minutes'
-                   )
-               RETURNING storage_key, (gc_locked_until IS NOT NULL) AS is_gc_locked
-             )
-             SELECT b.storage_key,
-                    b.is_gc_locked,
-                    (
-                      (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                      + (
-                        SELECT count(*) FROM (
-                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
-                          UNION
-                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
-                        ) u
-                      )
-                    ) AS ws_refs
-             FROM ins_b b"
-        };
-        let reserve_stmt = client
-            .prepare_cached(reserve_sql)
-            .await
-            .map_err(|e| pg_err("prepare reserve blob failed", e))?;
-
-        let row = client
-            .query_one(&reserve_stmt, &[&workspace_id, &digest, &size_i64, &digest])
-            .await
-            .map_err(|e| pg_err("reserve storage blob failed", e))?;
-        let existing_key: Option<String> = row.get(0);
-        let is_gc_locked: bool = row.get(1);
-        let ws_refs: i64 = row.get(2);
-
-        let final_key = if is_gc_locked {
-            let fresh_key = format!("{digest}-{}", uuid::Uuid::new_v4().simple());
-            store.put(&fresh_key, bytes).await?;
-            if rls {
-                let rot_stmt = client
-                    .prepare_cached("SELECT app_rotate_gc_locked_blob($1, $2, $3, $4)")
-                    .await
-                    .map_err(|e| pg_err("prepare rotate blob failed", e))?;
-                client
-                    .execute(&rot_stmt, &[&workspace_id, &digest, &size_i64, &fresh_key])
-                    .await
-                    .map_err(|e| pg_err("rotate gc-locked storage_key failed", e))?;
-            } else {
-                let rot_stmt = client
-                    .prepare_cached(
-                        "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
-                         VALUES ($1, $2, NULL, $3, 0, now() + interval '15 minutes', NULL)
-                         ON CONFLICT (sha256) DO UPDATE
-                         SET storage_key = $3,
-                             gc_locked_until = NULL,
-                             pending_until = now() + interval '15 minutes'",
-                    )
-                    .await
-                    .map_err(|e| pg_err("prepare rotate blob failed", e))?;
-                client
-                    .execute(&rot_stmt, &[&digest, &size_i64, &fresh_key])
-                    .await
-                    .map_err(|e| pg_err("rotate gc-locked storage_key failed", e))?;
-            }
-            fresh_key
-        } else {
-            let key = existing_key.unwrap_or_else(|| digest.clone());
-            store.put(&key, bytes).await?;
-            key
-        };
-
-        let wb_sql = if rls {
-            "SELECT app_authorize_workspace_blob($1, $2)"
-        } else {
-            "WITH ws AS (
-               INSERT INTO fs_workspaces (workspace_id)
-               SELECT $1
-               WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
-               ON CONFLICT (workspace_id) DO NOTHING
-             )
-             INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
-             VALUES ($1, $2, now(), now() + interval '15 minutes')
-             ON CONFLICT (workspace_id, sha256) DO UPDATE
-             SET staged_at = now(),
-                 pending_until = now() + interval '15 minutes'"
-        };
-        let wb_stmt = client
-            .prepare_cached(wb_sql)
-            .await
-            .map_err(|e| pg_err("prepare authorize blob failed", e))?;
-        client
-            .execute(&wb_stmt, &[&workspace_id, &digest])
-            .await
-            .map_err(|e| pg_err("authorize workspace blob failed", e))?;
-
-        Ok(BlobInfo {
-            sha256: digest,
-            byte_size,
-            inline_bytes: 0,
-            storage_key: Some(final_key),
-            ref_count: ws_refs,
-        })
+        retry_on_rls_switch!(
+            self.stage_blob_once(workspace_id, bytes, object_store),
+            self.is_rls_enabled()
+        )
     }
 
     async fn stage_blobs_batch(
@@ -1390,71 +1175,10 @@ impl BrainFsStore for PostgresStore {
         blobs: &[(String, Vec<u8>)],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<(), BrainFsError> {
-        if blobs.is_empty() {
-            return Ok(());
-        }
-        let mut inline_map: BTreeMap<&str, &[u8]> = BTreeMap::new();
-        for (sha, bytes) in blobs {
-            if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
-                inline_map.insert(sha.as_str(), bytes.as_slice());
-            } else {
-                let _ = self.stage_blob(workspace_id, bytes, object_store).await?;
-            }
-        }
-        if inline_map.is_empty() {
-            return Ok(());
-        }
-        let shas: Vec<&str> = inline_map.keys().copied().collect();
-        let contents: Vec<&[u8]> = inline_map.values().copied().collect();
-
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT app_stage_inline_blobs_batch($1, $2::text[], $3::bytea[])"
-        } else {
-            // fs_blobs is shared by every workspace: a digest that does not match its bytes
-            // would overwrite the content another workspace reads. The RPC checks this in SQL;
-            // the inline path checks it here, before any write.
-            verify_inline_blob_digests(&inline_map)?;
-            "WITH ws AS (
-               INSERT INTO fs_workspaces (workspace_id)
-               SELECT $1
-               WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
-               ON CONFLICT (workspace_id) DO NOTHING
-             ),
-             ins_b AS (
-               INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
-               SELECT t.sha, octet_length(t.content)::bigint, t.content, NULL, 0, now() + interval '15 minutes', NULL
-               FROM unnest($2::text[], $3::bytea[]) AS t(sha, content)
-               ORDER BY t.sha
-               ON CONFLICT (sha256) DO UPDATE
-               SET content = EXCLUDED.content,
-                   gc_locked_until = NULL,
-                   pending_until = GREATEST(
-                     COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
-                     now() + interval '15 minutes'
-                   )
-               RETURNING sha256
-             )
-             INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
-             SELECT $1, b.sha256, now(), now() + interval '15 minutes'
-             FROM ins_b b
-             ORDER BY b.sha256
-             ON CONFLICT (workspace_id, sha256) DO UPDATE
-             SET staged_at = now(),
-                 pending_until = now() + interval '15 minutes'"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| pg_err("prepare stage_blobs_batch failed", e))?;
-        client
-            .execute(&stmt, &[&workspace_id, &shas, &contents])
-            .await
-            .map_err(|e| pg_err("stage_blobs_batch failed", e))?;
-        Ok(())
+        retry_on_rls_switch!(
+            self.stage_blobs_batch_once(workspace_id, blobs, object_store),
+            self.is_rls_enabled()
+        )
     }
 
     async fn stage_and_commit_turn(
@@ -1527,52 +1251,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         sha256: &str,
     ) -> Result<Option<BlobInfo>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT sha256, byte_size, inline_bytes, storage_key, ws_refs FROM app_inspect_blob($1, $2)"
-        } else {
-            "SELECT b.sha256,
-                    b.byte_size,
-                    COALESCE(octet_length(b.content), 0),
-                    b.storage_key,
-                    (
-                      (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                      + (
-                        SELECT count(*) FROM (
-                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
-                          UNION
-                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
-                        ) u
-                      )
-                    ) AS ws_refs
-             FROM fs_blobs b
-             WHERE b.sha256 = $2
-               AND b.gc_locked_until IS NULL
-               AND (
-                 EXISTS (SELECT 1 FROM fs_workspace_blobs wb WHERE wb.workspace_id = $1 AND wb.sha256 = $2)
-                 OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
-                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
-               )"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare inspect_blob failed: {e}")))?;
-        let row = client
-            .query_opt(&stmt, &[&workspace_id, &sha256])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("inspect_blob failed: {e}")))?;
-        Ok(row.map(|r| BlobInfo {
-            sha256: r.get(0),
-            byte_size: r.get::<_, i64>(1) as u64,
-            inline_bytes: r.get::<_, i32>(2) as usize,
-            storage_key: r.get(3),
-            ref_count: r.get(4),
-        }))
+        retry_on_rls_switch!(
+            self.inspect_blob_once(workspace_id, sha256),
+            self.is_rls_enabled()
+        )
     }
 
     async fn max_checkpoint_seq(
@@ -1581,25 +1263,10 @@ impl BrainFsStore for PostgresStore {
         session_id: &str,
         turn_id: &str,
     ) -> Result<i32, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT app_max_checkpoint_seq($1, $2, $3)"
-        } else {
-            "SELECT COALESCE(MAX(checkpoint_seq), 0)
-             FROM fs_commits
-             WHERE workspace_id = $1 AND session_id = $2 AND turn_id = $3"
-        };
-        let stmt = client.prepare_cached(sql).await.map_err(|e| {
-            BrainFsError::Storage(format!("prepare max_checkpoint_seq failed: {e}"))
-        })?;
-        let row = client
-            .query_one(&stmt, &[&workspace_id, &session_id, &turn_id])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("max_checkpoint_seq failed: {e}")))?;
-        Ok(row.get(0))
+        retry_on_rls_switch!(
+            self.max_checkpoint_seq_once(workspace_id, session_id, turn_id),
+            self.is_rls_enabled()
+        )
     }
 
     async fn read_blob_authorized(
@@ -1622,123 +1289,10 @@ impl BrainFsStore for PostgresStore {
         range: Option<(u64, u64)>,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<(u64, Vec<u8>), BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let rls = self.rls(&client).await?;
-
-        let (byte_size, inline, storage_key) = if let Some((start, end_inc)) = range {
-            let pg_start = i32::try_from(start.saturating_add(1)).unwrap_or(i32::MAX);
-            let req_len = if end_inc >= start {
-                end_inc.saturating_sub(start).saturating_add(1)
-            } else {
-                0
-            };
-            let pg_len = i32::try_from(req_len.min((K1_INLINE_BLOB_THRESHOLD as u64) + 1))
-                .unwrap_or(i32::MAX);
-            let sql = if rls {
-                "SELECT byte_size, content, storage_key FROM app_read_blob_slice($1, $2, $3::int4, $4::int4)"
-            } else {
-                "SELECT b.byte_size,
-                        CASE WHEN b.content IS NOT NULL THEN substring(b.content FROM $3::int4 FOR $4::int4) ELSE NULL END,
-                        b.storage_key
-                 FROM fs_blobs b
-                 WHERE b.sha256 = $2
-                   AND b.gc_locked_until IS NULL
-                   AND (
-                     EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
-                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
-                   )"
-            };
-            let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                BrainFsError::Storage(format!("prepare ranged blob read failed: {e}"))
-            })?;
-            let Some(row) = client
-                .query_opt(&stmt, &[&workspace_id, &sha256, &pg_start, &pg_len])
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("ranged blob read failed: {e}")))?
-            else {
-                return Err(BrainFsError::NotFound {
-                    path: format!("blob:{sha256}"),
-                });
-            };
-            (
-                row.get::<_, i64>(0) as u64,
-                row.get::<_, Option<Vec<u8>>>(1),
-                row.get::<_, Option<String>>(2),
-            )
-        } else {
-            let sql = if rls {
-                "SELECT byte_size, content, storage_key FROM app_read_blob_slice($1, $2, NULL::int4, NULL::int4)"
-            } else {
-                "SELECT b.byte_size, b.content, b.storage_key
-                 FROM fs_blobs b
-                 WHERE b.sha256 = $2
-                   AND b.gc_locked_until IS NULL
-                   AND (
-                     EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
-                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
-                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
-                   )"
-            };
-            let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                BrainFsError::Storage(format!("prepare read_blob_with_size failed: {e}"))
-            })?;
-            let Some(row) = client
-                .query_opt(&stmt, &[&workspace_id, &sha256])
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("read_blob_with_size failed: {e}")))?
-            else {
-                return Err(BrainFsError::NotFound {
-                    path: format!("blob:{sha256}"),
-                });
-            };
-            (
-                row.get::<_, i64>(0) as u64,
-                row.get::<_, Option<Vec<u8>>>(1),
-                row.get::<_, Option<String>>(2),
-            )
-        };
-
-        if let Some(bytes) = inline {
-            if range.is_none() && sha256_hex(&bytes) != sha256 {
-                return Err(BrainFsError::Storage(format!(
-                    "integrity mismatch reading inline blob '{sha256}'"
-                )));
-            }
-            return Ok((byte_size, bytes));
-        }
-
-        if let Some((start, _)) = range
-            && (byte_size == 0 || start >= byte_size)
-        {
-            return Ok((byte_size, Vec::new()));
-        }
-
-        let Some(key) = storage_key else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{sha256}' has neither inline content nor storage_key"
-            )));
-        };
-        let Some(store) = object_store else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{sha256}' requires objectStore to hydrate key '{key}'"
-            )));
-        };
-
-        let Some(data) = store.get(&key, range).await? else {
-            return Err(BrainFsError::NotFound {
-                path: format!("blob:{sha256}"),
-            });
-        };
-        if range.is_none() && sha256_hex(&data) != sha256 {
-            return Err(BrainFsError::Storage(format!(
-                "integrity mismatch reading object-store blob '{sha256}'"
-            )));
-        }
-        Ok((byte_size, data))
+        retry_on_rls_switch!(
+            self.read_blob_with_size_once(workspace_id, sha256, range, object_store),
+            self.is_rls_enabled()
+        )
     }
 
     async fn list_paths_for_blob(
@@ -1746,25 +1300,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         sha256: &str,
     ) -> Result<Vec<String>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT path FROM app_list_paths_for_blob($1, $2)"
-        } else {
-            "SELECT path
-             FROM fs_files
-             WHERE workspace_id = $1 AND sha256 = $2"
-        };
-        let stmt = client.prepare_cached(sql).await.map_err(|e| {
-            BrainFsError::Storage(format!("prepare list_paths_for_blob failed: {e}"))
-        })?;
-        let rows = client
-            .query(&stmt, &[&workspace_id, &sha256])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("list_paths_for_blob failed: {e}")))?;
-        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        retry_on_rls_switch!(
+            self.list_paths_for_blob_once(workspace_id, sha256),
+            self.is_rls_enabled()
+        )
     }
 
     async fn read_gateway_blob(
@@ -1776,138 +1315,17 @@ impl BrainFsStore for PostgresStore {
         range: Option<(u64, u64)>,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<GatewayBlobLookup, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let rls = self.rls(&client).await?;
-
-        let row_opt = if let Some((start, end_inc)) = range {
-            let pg_start = i32::try_from(start.saturating_add(1)).unwrap_or(i32::MAX);
-            let req_len = if end_inc >= start {
-                end_inc.saturating_sub(start).saturating_add(1)
-            } else {
-                0
-            };
-            let pg_len = i32::try_from(req_len.min((K1_INLINE_BLOB_THRESHOLD as u64) + 1))
-                .unwrap_or(i32::MAX);
-            let sql = if rls {
-                "SELECT revoked_at, max_expires_at, byte_size, content, storage_key
-                 FROM app_read_gateway_blob_slice($1, $2, $3, $4::int4, $5::int4)"
-            } else {
-                "SELECT s.revoked_at,
-                        s.max_expires_at,
-                        b.byte_size,
-                        CASE WHEN b.content IS NOT NULL THEN substring(b.content FROM $4::int4 FOR $5::int4) ELSE NULL END,
-                        b.storage_key
-                 FROM fs_gateway_sessions s
-                 LEFT JOIN fs_blobs b
-                   ON b.sha256 = $3
-                  AND b.gc_locked_until IS NULL
-                  AND (
-                    EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $3)
-                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $3)
-                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $3)
-                  )
-                 WHERE s.workspace_id = $1
-                   AND s.session_id = $2"
-            };
-            let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                BrainFsError::Storage(format!("prepare ranged read_gateway_blob failed: {e}"))
-            })?;
-            client
-                .query_opt(
-                    &stmt,
-                    &[&workspace_id, &session_id, &sha256, &pg_start, &pg_len],
-                )
-                .await
-                .map_err(|e| {
-                    BrainFsError::Storage(format!("ranged read_gateway_blob failed: {e}"))
-                })?
-        } else {
-            let sql = if rls {
-                "SELECT revoked_at, max_expires_at, byte_size, content, storage_key
-                 FROM app_read_gateway_blob_slice($1, $2, $3, NULL::int4, NULL::int4)"
-            } else {
-                "SELECT s.revoked_at,
-                        s.max_expires_at,
-                        b.byte_size,
-                        b.content,
-                        b.storage_key
-                 FROM fs_gateway_sessions s
-                 LEFT JOIN fs_blobs b
-                   ON b.sha256 = $3
-                  AND b.gc_locked_until IS NULL
-                  AND (
-                    EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $3)
-                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $3)
-                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $3)
-                  )
-                 WHERE s.workspace_id = $1
-                   AND s.session_id = $2"
-            };
-            let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                BrainFsError::Storage(format!("prepare read_gateway_blob failed: {e}"))
-            })?;
-            client
-                .query_opt(&stmt, &[&workspace_id, &session_id, &sha256])
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("read_gateway_blob failed: {e}")))?
-        };
-
-        let Some(row) = row_opt else {
-            return Ok(GatewayBlobLookup::SessionMissing);
-        };
-        let revoked_at: Option<DateTime<Utc>> = row.get(0);
-        if revoked_at.is_some() {
-            return Ok(GatewayBlobLookup::SessionRevoked);
-        }
-        let max_expires_at: DateTime<Utc> = row.get(1);
-        if now_epoch_secs > max_expires_at.timestamp() {
-            return Ok(GatewayBlobLookup::SessionExpired);
-        }
-        let Some(raw_size) = row.get::<_, Option<i64>>(2) else {
-            return Ok(GatewayBlobLookup::BlobNotFound);
-        };
-        let total_size = raw_size as u64;
-        if let Some(bytes) = row.get::<_, Option<Vec<u8>>>(3) {
-            if range.is_none() && sha256_hex(&bytes) != sha256 {
-                return Err(BrainFsError::Storage(format!(
-                    "integrity mismatch reading inline blob '{sha256}'"
-                )));
-            }
-            return Ok(GatewayBlobLookup::Found { total_size, bytes });
-        }
-        if let Some((start, _)) = range
-            && (total_size == 0 || start >= total_size)
-        {
-            return Ok(GatewayBlobLookup::Found {
-                total_size,
-                bytes: Vec::new(),
-            });
-        }
-        let Some(key) = row.get::<_, Option<String>>(4) else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{sha256}' has neither inline content nor storage_key"
-            )));
-        };
-        let Some(store) = object_store else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{sha256}' requires objectStore to hydrate key '{key}'"
-            )));
-        };
-        let Some(data) = store.get(&key, range).await? else {
-            return Ok(GatewayBlobLookup::BlobNotFound);
-        };
-        if range.is_none() && sha256_hex(&data) != sha256 {
-            return Err(BrainFsError::Storage(format!(
-                "integrity mismatch reading object-store blob '{sha256}'"
-            )));
-        }
-        Ok(GatewayBlobLookup::Found {
-            total_size,
-            bytes: data,
-        })
+        retry_on_rls_switch!(
+            self.read_gateway_blob_once(
+                workspace_id,
+                session_id,
+                now_epoch_secs,
+                sha256,
+                range,
+                object_store
+            ),
+            self.is_rls_enabled()
+        )
     }
 
     async fn read_file_fast(
@@ -1916,90 +1334,10 @@ impl BrainFsStore for PostgresStore {
         rel_path: &str,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<Option<(FileEntry, Option<Vec<u8>>)>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
-                    content, storage_key, has_blob
-             FROM app_read_files_batch($1, ARRAY[$2::text])"
-        } else {
-            "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
-                    f.symlink_target, f.commit_id, f.updated_at,
-                    b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
-             FROM fs_files f
-             LEFT JOIN fs_blobs b
-               ON b.sha256 = f.sha256
-              AND b.gc_locked_until IS NULL
-             WHERE f.workspace_id = $1
-               AND f.path = $2"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| pg_err("prepare read_file_fast failed", e))?;
-        let Some(row) = client
-            .query_opt(&stmt, &[&workspace_id, &rel_path])
-            .await
-            .map_err(|e| pg_err("read_file_fast failed", e))?
-        else {
-            return Ok(None);
-        };
-
-        let entry = FileEntry {
-            workspace_id: row.get(0),
-            path: row.get(1),
-            sha256: row.get(2),
-            byte_size: row.get::<_, i64>(3) as u64,
-            mode: row.get(4),
-            symlink_target: row.get(5),
-            commit_id: row.get(6),
-            updated_at: row.get(7),
-        };
-        let has_blob: bool = row.get(10);
-        if entry.symlink_target.is_some() {
-            return Ok(Some((entry, None)));
-        }
-        if !has_blob {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{}' missing or GC-locked for live path '{}'",
-                entry.sha256, entry.path
-            )));
-        }
-        if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
-            if sha256_hex(&inline) != entry.sha256 {
-                return Err(BrainFsError::Storage(format!(
-                    "integrity mismatch reading inline blob '{}'",
-                    entry.sha256
-                )));
-            }
-            return Ok(Some((entry, Some(inline))));
-        }
-        let Some(key) = row.get::<_, Option<String>>(9) else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{}' has neither inline content nor storage_key",
-                entry.sha256
-            )));
-        };
-        let Some(store) = object_store else {
-            return Err(BrainFsError::Storage(format!(
-                "blob '{}' requires objectStore to hydrate key '{key}'",
-                entry.sha256
-            )));
-        };
-        let Some(data) = store.get(&key, None).await? else {
-            return Err(BrainFsError::NotFound {
-                path: format!("blob:{}", entry.sha256),
-            });
-        };
-        if sha256_hex(&data) != entry.sha256 {
-            return Err(BrainFsError::Storage(format!(
-                "integrity mismatch reading object-store blob '{}'",
-                entry.sha256
-            )));
-        }
-        Ok(Some((entry, Some(data))))
+        retry_on_rls_switch!(
+            self.read_file_fast_once(workspace_id, rel_path, object_store),
+            self.is_rls_enabled()
+        )
     }
 
     async fn get_file(
@@ -2007,36 +1345,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         rel_path: &str,
     ) -> Result<Option<FileEntry>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-             FROM app_get_files_batch($1, ARRAY[$2::text])"
-        } else {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-             FROM fs_files
-             WHERE workspace_id = $1 AND path = $2"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare get_file failed: {e}")))?;
-        let row = client
-            .query_opt(&stmt, &[&workspace_id, &rel_path])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("get_file failed: {e}")))?;
-        Ok(row.map(|r| FileEntry {
-            workspace_id: r.get(0),
-            path: r.get(1),
-            sha256: r.get(2),
-            byte_size: r.get::<_, i64>(3) as u64,
-            mode: r.get(4),
-            symlink_target: r.get(5),
-            commit_id: r.get(6),
-            updated_at: r.get(7),
-        }))
+        retry_on_rls_switch!(
+            self.get_file_once(workspace_id, rel_path),
+            self.is_rls_enabled()
+        )
     }
 
     async fn get_file_hashes_batch(
@@ -2044,32 +1356,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         rel_paths: &[String],
     ) -> Result<BTreeMap<String, String>, BrainFsError> {
-        if rel_paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT path, sha256 FROM app_get_file_hashes_batch($1, $2::text[])"
-        } else {
-            "SELECT path, sha256
-             FROM fs_files
-             WHERE workspace_id = $1 AND path = ANY($2)"
-        };
-        let stmt = client.prepare_cached(sql).await.map_err(|e| {
-            BrainFsError::Storage(format!("prepare get_file_hashes_batch failed: {e}"))
-        })?;
-        let rows = client
-            .query(&stmt, &[&workspace_id, &rel_paths])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("get_file_hashes_batch failed: {e}")))?;
-        let mut out = BTreeMap::new();
-        for r in rows {
-            out.insert(r.get(0), r.get(1));
-        }
-        Ok(out)
+        retry_on_rls_switch!(
+            self.get_file_hashes_batch_once(workspace_id, rel_paths),
+            self.is_rls_enabled()
+        )
     }
 
     async fn get_files_batch(
@@ -2077,44 +1367,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         rel_paths: &[String],
     ) -> Result<BTreeMap<String, FileEntry>, BrainFsError> {
-        if rel_paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-             FROM app_get_files_batch($1, $2::text[])"
-        } else {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-             FROM fs_files
-             WHERE workspace_id = $1 AND path = ANY($2)"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare get_files_batch failed: {e}")))?;
-        let rows = client
-            .query(&stmt, &[&workspace_id, &rel_paths])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("get_files_batch failed: {e}")))?;
-        let mut out = BTreeMap::new();
-        for r in rows {
-            let entry = FileEntry {
-                workspace_id: r.get(0),
-                path: r.get(1),
-                sha256: r.get(2),
-                byte_size: r.get::<_, i64>(3) as u64,
-                mode: r.get(4),
-                symlink_target: r.get(5),
-                commit_id: r.get(6),
-                updated_at: r.get(7),
-            };
-            out.insert(entry.path.clone(), entry);
-        }
-        Ok(out)
+        retry_on_rls_switch!(
+            self.get_files_batch_once(workspace_id, rel_paths),
+            self.is_rls_enabled()
+        )
     }
 
     async fn read_files_batch(
@@ -2123,97 +1379,10 @@ impl BrainFsStore for PostgresStore {
         rel_paths: &[String],
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<BTreeMap<String, (FileEntry, Option<Vec<u8>>)>, BrainFsError> {
-        if rel_paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
-                    content, storage_key, has_blob
-             FROM app_read_files_batch($1, $2::text[])"
-        } else {
-            "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
-                    f.symlink_target, f.commit_id, f.updated_at,
-                    b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
-             FROM fs_files f
-             LEFT JOIN fs_blobs b
-               ON b.sha256 = f.sha256
-              AND b.gc_locked_until IS NULL
-             WHERE f.workspace_id = $1
-               AND f.path = ANY($2)"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| pg_err("prepare read_files_batch failed", e))?;
-        let rows = client
-            .query(&stmt, &[&workspace_id, &rel_paths])
-            .await
-            .map_err(|e| pg_err("read_files_batch failed", e))?;
-
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let entry = FileEntry {
-                workspace_id: row.get(0),
-                path: row.get(1),
-                sha256: row.get(2),
-                byte_size: row.get::<_, i64>(3) as u64,
-                mode: row.get(4),
-                symlink_target: row.get(5),
-                commit_id: row.get(6),
-                updated_at: row.get(7),
-            };
-            let has_blob: bool = row.get(10);
-            let rel_key = entry.path.clone();
-            if entry.symlink_target.is_some() {
-                out.insert(rel_key, (entry, None));
-                continue;
-            }
-            if !has_blob {
-                return Err(BrainFsError::Storage(format!(
-                    "blob '{}' missing or GC-locked for live path '{}'",
-                    entry.sha256, entry.path
-                )));
-            }
-            if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
-                if sha256_hex(&inline) != entry.sha256 {
-                    return Err(BrainFsError::Storage(format!(
-                        "integrity mismatch reading inline blob '{}'",
-                        entry.sha256
-                    )));
-                }
-                out.insert(rel_key, (entry, Some(inline)));
-                continue;
-            }
-            let Some(key) = row.get::<_, Option<String>>(9) else {
-                return Err(BrainFsError::Storage(format!(
-                    "blob '{}' has neither inline content nor storage_key",
-                    entry.sha256
-                )));
-            };
-            let Some(store) = object_store else {
-                return Err(BrainFsError::Storage(format!(
-                    "blob '{}' requires objectStore to hydrate key '{key}'",
-                    entry.sha256
-                )));
-            };
-            let Some(data) = store.get(&key, None).await? else {
-                return Err(BrainFsError::NotFound {
-                    path: format!("blob:{}", entry.sha256),
-                });
-            };
-            if sha256_hex(&data) != entry.sha256 {
-                return Err(BrainFsError::Storage(format!(
-                    "integrity mismatch reading object-store blob '{}'",
-                    entry.sha256
-                )));
-            }
-            out.insert(rel_key, (entry, Some(data)));
-        }
-        Ok(out)
+        retry_on_rls_switch!(
+            self.read_files_batch_once(workspace_id, rel_paths, object_store),
+            self.is_rls_enabled()
+        )
     }
 
     async fn stat_path_or_dir(
@@ -2221,66 +1390,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         rel_path: &str,
     ) -> Result<PathOrDirStat, BrainFsError> {
-        let exact = rel_path.trim_matches('/').to_string();
-        if exact.is_empty() {
-            return Ok(PathOrDirStat::Directory);
-        }
-        let lower = format!("{exact}/");
-        let upper = format!("{exact}0");
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-             FROM app_stat_path_or_dir($1, $2, $3, $4)"
-        } else {
-            "(
-               SELECT 1::int4 AS kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-               FROM fs_files
-               WHERE workspace_id = $1 AND path = $2
-               LIMIT 1
-             )
-             UNION ALL
-             (
-               SELECT 2::int4 AS kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-               FROM fs_files
-               WHERE workspace_id = $1 AND path ~>=~ $3 AND path ~<~ $4
-               ORDER BY path USING ~<~
-               LIMIT 1
-             )"
-        };
-        let stmt = client
-            .prepare_cached(sql)
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("prepare stat_path_or_dir failed: {e}")))?;
-        let rows = client
-            .query(&stmt, &[&workspace_id, &exact, &lower, &upper])
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("stat_path_or_dir failed: {e}")))?;
-
-        let mut saw_dir = false;
-        for r in rows {
-            let kind: i32 = r.get(0);
-            if kind == 1 {
-                return Ok(PathOrDirStat::File(FileEntry {
-                    workspace_id: r.get(1),
-                    path: r.get(2),
-                    sha256: r.get(3),
-                    byte_size: r.get::<_, i64>(4) as u64,
-                    mode: r.get(5),
-                    symlink_target: r.get(6),
-                    commit_id: r.get(7),
-                    updated_at: r.get(8),
-                }));
-            }
-            saw_dir = true;
-        }
-        if saw_dir {
-            Ok(PathOrDirStat::Directory)
-        } else {
-            Ok(PathOrDirStat::Missing)
-        }
+        retry_on_rls_switch!(
+            self.stat_path_or_dir_once(workspace_id, rel_path),
+            self.is_rls_enabled()
+        )
     }
 
     async fn list_dir_entries(
@@ -2288,142 +1401,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         dir_rel: &str,
     ) -> Result<Vec<DirectChildEntry>, BrainFsError> {
-        let clean = dir_rel.trim_matches('/');
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let rls = self.rls(&client).await?;
-
-        let rows = if clean.is_empty() {
-            let sql = if rls {
-                "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at, child_name, is_dir
-                 FROM app_list_dir_entries($1, '', NULL)"
-            } else {
-                "WITH RECURSIVE skip_scan AS (
-                   (
-                     SELECT
-                       f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at,
-                       f.path AS rest,
-                       CASE
-                         WHEN strpos(f.path, '/') > 0
-                           THEN split_part(f.path, '/', 1) || '0'
-                         ELSE f.path || chr(1)
-                       END AS next_lower
-                     FROM fs_files f
-                     WHERE f.workspace_id = $1
-                     ORDER BY f.path USING ~<~
-                     LIMIT 1
-                   )
-                   UNION ALL
-                   SELECT
-                     nxt.workspace_id, nxt.path, nxt.sha256, nxt.byte_size, nxt.mode, nxt.symlink_target, nxt.commit_id, nxt.updated_at,
-                     nxt.path AS rest,
-                     CASE
-                       WHEN strpos(nxt.path, '/') > 0
-                         THEN split_part(nxt.path, '/', 1) || '0'
-                       ELSE nxt.path || chr(1)
-                     END AS next_lower
-                   FROM skip_scan cur
-                   CROSS JOIN LATERAL (
-                     SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at
-                     FROM fs_files f
-                     WHERE f.workspace_id = cur.workspace_id
-                       AND f.path ~>=~ cur.next_lower
-                     ORDER BY f.path USING ~<~
-                     LIMIT 1
-                   ) nxt
-                 )
-                 SELECT
-                   workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
-                   CASE WHEN strpos(rest, '/') > 0 THEN split_part(rest, '/', 1) ELSE rest END AS child_name,
-                   (strpos(rest, '/') > 0) AS is_dir
-                 FROM skip_scan"
-            };
-            let stmt = client
-                .prepare_cached(sql)
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("prepare list_dir_entries root failed: {e}")))?;
-            client.query(&stmt, &[&workspace_id]).await
-        } else {
-            let prefix = format!("{clean}/");
-            let upper = format!("{clean}0");
-            let sql = if rls {
-                "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at, child_name, is_dir
-                 FROM app_list_dir_entries($1, $2, $3)"
-            } else {
-                "WITH RECURSIVE skip_scan AS (
-                   (
-                     SELECT
-                       f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at,
-                       substring(f.path FROM char_length($2) + 1) AS rest,
-                       CASE
-                         WHEN strpos(substring(f.path FROM char_length($2) + 1), '/') > 0
-                           THEN $2 || split_part(substring(f.path FROM char_length($2) + 1), '/', 1) || '0'
-                         ELSE f.path || chr(1)
-                       END AS next_lower
-                     FROM fs_files f
-                     WHERE f.workspace_id = $1
-                       AND f.path ~>=~ $2
-                       AND f.path ~<~ $3
-                     ORDER BY f.path USING ~<~
-                     LIMIT 1
-                   )
-                   UNION ALL
-                   SELECT
-                     nxt.workspace_id, nxt.path, nxt.sha256, nxt.byte_size, nxt.mode, nxt.symlink_target, nxt.commit_id, nxt.updated_at,
-                     substring(nxt.path FROM char_length($2) + 1) AS rest,
-                     CASE
-                       WHEN strpos(substring(nxt.path FROM char_length($2) + 1), '/') > 0
-                         THEN $2 || split_part(substring(nxt.path FROM char_length($2) + 1), '/', 1) || '0'
-                       ELSE nxt.path || chr(1)
-                     END AS next_lower
-                   FROM skip_scan cur
-                   CROSS JOIN LATERAL (
-                     SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at
-                     FROM fs_files f
-                     WHERE f.workspace_id = cur.workspace_id
-                       AND f.path ~>=~ cur.next_lower
-                       AND f.path ~<~ $3
-                     ORDER BY f.path USING ~<~
-                     LIMIT 1
-                   ) nxt
-                 )
-                 SELECT
-                   workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
-                   CASE WHEN strpos(rest, '/') > 0 THEN split_part(rest, '/', 1) ELSE rest END AS child_name,
-                   (strpos(rest, '/') > 0) AS is_dir
-                 FROM skip_scan"
-            };
-            let stmt = client
-                .prepare_cached(sql)
-                .await
-                .map_err(|e| BrainFsError::Storage(format!("prepare list_dir_entries prefix failed: {e}")))?;
-            client
-                .query(&stmt, &[&workspace_id, &prefix, &upper])
-                .await
-        }
-        .map_err(|e| BrainFsError::Storage(format!("list_dir_entries failed: {e}")))?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let is_dir: bool = r.get(9);
-            if is_dir {
-                out.push(DirectChildEntry::Directory { name: r.get(8) });
-            } else {
-                out.push(DirectChildEntry::File(FileEntry {
-                    workspace_id: r.get(0),
-                    path: r.get(1),
-                    sha256: r.get(2),
-                    byte_size: r.get::<_, i64>(3) as u64,
-                    mode: r.get(4),
-                    symlink_target: r.get(5),
-                    commit_id: r.get(6),
-                    updated_at: r.get(7),
-                }));
-            }
-        }
-        Ok(out)
+        retry_on_rls_switch!(
+            self.list_dir_entries_once(workspace_id, dir_rel),
+            self.is_rls_enabled()
+        )
     }
 
     async fn list_files(
@@ -2431,68 +1412,10 @@ impl BrainFsStore for PostgresStore {
         workspace_id: &str,
         rel_prefix: Option<&str>,
     ) -> Result<Vec<FileEntry>, BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let rls = self.rls(&client).await?;
-        let rows = match rel_prefix {
-            Some(prefix) if !prefix.is_empty() => {
-                let exact = prefix.trim_end_matches('/').to_string();
-                let lower = format!("{exact}/");
-                let upper = format!("{exact}0");
-                let sql = if rls {
-                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-                     FROM app_list_files($1, $2, $3, $4)"
-                } else {
-                    "(SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-                      FROM fs_files
-                      WHERE workspace_id = $1 AND path = $2)
-                     UNION ALL
-                     (SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-                      FROM fs_files
-                      WHERE workspace_id = $1 AND path ~>=~ $3 AND path ~<~ $4
-                      ORDER BY path USING ~<~)"
-                };
-                let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                    BrainFsError::Storage(format!("prepare list_files prefix failed: {e}"))
-                })?;
-                client
-                    .query(&stmt, &[&workspace_id, &exact, &lower, &upper])
-                    .await
-            }
-            _ => {
-                let sql = if rls {
-                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-                     FROM app_list_files($1, NULL, NULL, NULL)"
-                } else {
-                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
-                     FROM fs_files
-                     WHERE workspace_id = $1
-                     ORDER BY path USING ~<~"
-                };
-                let stmt = client.prepare_cached(sql).await.map_err(|e| {
-                    BrainFsError::Storage(format!("prepare list_files failed: {e}"))
-                })?;
-                client.query(&stmt, &[&workspace_id]).await
-            }
-        }
-        .map_err(|e| BrainFsError::Storage(format!("list_files failed: {e}")))?;
-
-        let ws_owned = workspace_id.to_string();
-        Ok(rows
-            .into_iter()
-            .map(|r| FileEntry {
-                workspace_id: ws_owned.clone(),
-                path: r.get(0),
-                sha256: r.get(1),
-                byte_size: r.get::<_, i64>(2) as u64,
-                mode: r.get(3),
-                symlink_target: r.get(4),
-                commit_id: r.get(5),
-                updated_at: r.get(6),
-            })
-            .collect())
+        retry_on_rls_switch!(
+            self.list_files_once(workspace_id, rel_prefix),
+            self.is_rls_enabled()
+        )
     }
 
     async fn commit_turn(&self, input: CommitTurnInput) -> Result<CommitTurnOutcome, BrainFsError> {
@@ -2632,41 +1555,10 @@ impl BrainFsStore for PostgresStore {
         sha256: &str,
         object_store: Option<&dyn ObjectStoreBackend>,
     ) -> Result<Vec<u8>, BrainFsError> {
-        validate_scope(scope_id)?;
-        validate_digest(sha256)?;
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-        let sql = if self.rls(&client).await? {
-            "SELECT byte_size, content, storage_key FROM app_read_pinned_blob($1, $2)"
-        } else {
-            "SELECT b.byte_size, b.content, b.storage_key
-             FROM fs_blobs b
-             JOIN fs_blob_pins p ON p.sha256 = b.sha256
-             WHERE p.scope_id = $1 AND b.sha256 = $2 AND b.gc_locked_until IS NULL"
-        };
-        let row = client
-            .query_opt(sql, &[&scope_id, &sha256])
-            .await
-            .map_err(|e| pg_err("read pinned blob failed", e))?;
-        drop(client);
-        let Some(row) = row else {
-            return Err(blob_not_found(vec![sha256.to_string()]));
-        };
-        let byte_size: i64 = row.get(0);
-        let content: Option<Vec<u8>> = row.get(1);
-        let storage_key: Option<String> = row.get(2);
-        read_pinned_bytes(
-            sha256,
-            u64::try_from(byte_size).map_err(|_| {
-                BrainFsError::Storage(format!("blob '{sha256}' has a negative byte_size"))
-            })?,
-            content,
-            storage_key,
-            object_store,
+        retry_on_rls_switch!(
+            self.read_pinned_blob_once(scope_id, sha256, object_store),
+            self.is_rls_enabled()
         )
-        .await
     }
 
     async fn gc_blobs(
@@ -2771,6 +1663,1537 @@ impl BrainFsStore for PostgresStore {
         claim_id: Uuid,
         session_id: Option<&str>,
     ) -> Result<bool, BrainFsError> {
+        retry_on_rls_switch!(
+            self.release_claim_once(workspace_id, claim_id, session_id),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn list_active_claims(&self, workspace_id: &str) -> Result<Vec<PathClaim>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.list_active_claims_once(workspace_id),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn list_commits(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommitSummary>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.list_commits_once(workspace_id, limit),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn file_history(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        limit: usize,
+    ) -> Result<Vec<FileRevision>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.file_history_once(workspace_id, rel_path, limit),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn commit_changes(
+        &self,
+        workspace_id: &str,
+        commit_id: i64,
+    ) -> Result<Vec<CommitChange>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.commit_changes_once(workspace_id, commit_id),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn commits_since(
+        &self,
+        workspace_id: &str,
+        since_commit_id: i64,
+        limit: usize,
+    ) -> Result<Vec<CommitEvent>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.commits_since_once(workspace_id, since_commit_id, limit),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn upsert_gateway_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        max_expires_at: DateTime<Utc>,
+    ) -> Result<GatewaySessionRecord, BrainFsError> {
+        retry_on_rls_switch!(
+            self.upsert_gateway_session_once(workspace_id, session_id, max_expires_at),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn get_gateway_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<GatewaySessionRecord>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.get_gateway_session_once(workspace_id, session_id),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn revoke_gateway_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<bool, BrainFsError> {
+        retry_on_rls_switch!(
+            self.revoke_gateway_session_once(workspace_id, session_id),
+            self.is_rls_enabled()
+        )
+    }
+
+    async fn index_file_chunks(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        sha256: &str,
+        chunks: &[ChunkInput],
+    ) -> Result<(), BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+
+        let mut indices: Vec<i32> = Vec::with_capacity(chunks.len());
+        let mut contents: Vec<&str> = Vec::with_capacity(chunks.len());
+        let mut embeddings: Vec<Option<String>> = Vec::with_capacity(chunks.len());
+        for ch in chunks {
+            indices.push(ch.chunk_index);
+            contents.push(ch.content.as_str());
+            if let Some(raw_emb) = &ch.embedding {
+                let norm = normalize_embedding_1536(raw_emb)?;
+                embeddings.push(Some(format_pgvector_literal(&norm)));
+            } else {
+                embeddings.push(None);
+            }
+        }
+
+        let stmt = client
+            .prepare_cached("SELECT app_index_file_chunks($1, $2, $3, $4, $5, $6)")
+            .await
+            .map_err(|e| {
+                BrainFsError::Storage(format!("prepare app_index_file_chunks failed: {e}"))
+            })?;
+        client
+            .execute(
+                &stmt,
+                &[
+                    &workspace_id,
+                    &rel_path,
+                    &sha256,
+                    &indices,
+                    &contents,
+                    &embeddings,
+                ],
+            )
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("index_file_chunks failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn search_hybrid(
+        &self,
+        workspace_id: &str,
+        query: &str,
+        embedding: Option<&[f32]>,
+        limit: usize,
+        scope: &SearchScope,
+    ) -> Result<Vec<SearchHit>, BrainFsError> {
+        retry_on_rls_switch!(
+            self.search_hybrid_once(workspace_id, query, embedding, limit, scope),
+            self.is_rls_enabled()
+        )
+    }
+}
+
+/// The RLS-off/RLS-on bodies of the store methods; each trait method retries once on the
+/// RPC path when a stale inline statement meets row-level security.
+impl PostgresStore {
+    async fn ensure_workspace_once(
+        &self,
+        workspace_id: &str,
+        max_bytes: u64,
+    ) -> Result<WorkspaceStat, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
+             FROM app_ensure_workspace($1, $2)"
+        } else {
+            "INSERT INTO fs_workspaces (workspace_id, max_bytes)
+             SELECT $1::text, $2::bigint WHERE _brainfs_inline_mode()
+             ON CONFLICT (workspace_id) DO UPDATE SET max_bytes = fs_workspaces.max_bytes
+             RETURNING workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare ensure_workspace failed", e))?;
+        let row = client
+            .query_one(&stmt, &[&workspace_id, &max_i64])
+            .await
+            .map_err(|e| pg_err("ensure_workspace failed", e))?;
+        Ok(WorkspaceStat {
+            workspace_id: row.get(0),
+            max_bytes: row.get::<_, i64>(1) as u64,
+            used_bytes: row.get::<_, i64>(2) as u64,
+            head_commit_id: row.get(3),
+            pruned_through_commit_id: row.get(4),
+            updated_at: row.get(5),
+        })
+    }
+
+    async fn get_workspace_once(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<WorkspaceStat>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
+             FROM app_get_workspace($1)"
+        } else {
+            "SELECT workspace_id, max_bytes, used_bytes, head_commit_id, pruned_through_commit_id, updated_at
+             FROM fs_workspaces
+             WHERE _brainfs_inline_mode() AND workspace_id = $1"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare get_workspace failed", e))?;
+        let row = client
+            .query_opt(&stmt, &[&workspace_id])
+            .await
+            .map_err(|e| pg_err("get_workspace failed", e))?;
+        Ok(row.map(|r| WorkspaceStat {
+            workspace_id: r.get(0),
+            max_bytes: r.get::<_, i64>(1) as u64,
+            used_bytes: r.get::<_, i64>(2) as u64,
+            head_commit_id: r.get(3),
+            pruned_through_commit_id: r.get(4),
+            updated_at: r.get(5),
+        }))
+    }
+
+    async fn stage_blob_once(
+        &self,
+        workspace_id: &str,
+        bytes: &[u8],
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<BlobInfo, BrainFsError> {
+        let digest = sha256_hex(bytes);
+        let byte_size = bytes.len() as u64;
+        let size_i64 = bytes.len() as i64;
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+
+        let rls = self.rls(&client).await?;
+
+        if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
+            let row = if rls {
+                let stmt = client
+                    .prepare_cached("SELECT app_stage_inline_blob($1, $2, $3) AS ws_refs")
+                    .await
+                    .map_err(|e| pg_err("prepare stage_blob failed", e))?;
+                client
+                    .query_one(&stmt, &[&workspace_id, &digest, &bytes])
+                    .await
+                    .map_err(|e| pg_err("stage inline blob failed", e))?
+            } else {
+                // The digest is computed above from these bytes, so the content matches it.
+                // ins_wb reads its row from ins_b, so the statement locks the fs_blobs row
+                // before the fs_workspace_blobs row, in the order the commit and pin RPCs use.
+                // (Unreferenced data-modifying CTEs run in reverse order: that would invert it
+                // and deadlock against them.)
+                let stmt = client
+                    .prepare_cached(
+                        "WITH ws AS (
+                           INSERT INTO fs_workspaces (workspace_id)
+                           SELECT $1
+                           WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
+                           ON CONFLICT (workspace_id) DO NOTHING
+                         ),
+                         ins_b AS (
+                           INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                           VALUES ($2, $3, $4, NULL, 0, now() + interval '15 minutes', NULL)
+                           ON CONFLICT (sha256) DO UPDATE
+                           SET content = EXCLUDED.content,
+                               gc_locked_until = NULL,
+                               pending_until = GREATEST(
+                                 COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+                                 now() + interval '15 minutes'
+                               )
+                           RETURNING sha256
+                         ),
+                         ins_wb AS (
+                           INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+                           SELECT $1, b.sha256, now(), now() + interval '15 minutes' FROM ins_b b
+                           ON CONFLICT (workspace_id, sha256) DO UPDATE
+                           SET staged_at = now(),
+                               pending_until = now() + interval '15 minutes'
+                         )
+                         SELECT (
+                           (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                           + (
+                             SELECT count(*) FROM (
+                               SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
+                               UNION
+                               SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
+                             ) u
+                           )
+                         ) AS ws_refs
+                         WHERE _brainfs_inline_mode()",
+                    )
+                    .await
+                    .map_err(|e| pg_err("prepare stage_blob failed", e))?;
+                client
+                    .query_one(&stmt, &[&workspace_id, &digest, &size_i64, &bytes])
+                    .await
+                    .map_err(|e| pg_err("stage inline blob failed", e))?
+            };
+            let ws_refs: i64 = row.get(0);
+            return Ok(BlobInfo {
+                sha256: digest,
+                byte_size,
+                inline_bytes: bytes.len(),
+                storage_key: None,
+                ref_count: ws_refs,
+            });
+        }
+
+        let Some(store) = object_store else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{digest}' ({byte_size} bytes) exceeds inline threshold {} and no objectStore is configured",
+                K1_INLINE_BLOB_THRESHOLD
+            )));
+        };
+
+        let reserve_sql = if rls {
+            "SELECT target_storage_key, is_gc_locked, ws_refs
+             FROM app_stage_object_blob_prep($1, $2, $3, $4)"
+        } else {
+            "WITH ins_b AS (
+               INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+               VALUES ($2, $3, NULL, $4, 0, now() + interval '15 minutes', NULL)
+               ON CONFLICT (sha256) DO UPDATE
+               SET pending_until = GREATEST(
+                     COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+                     now() + interval '15 minutes'
+                   )
+               RETURNING storage_key, (gc_locked_until IS NOT NULL) AS is_gc_locked
+             )
+             SELECT b.storage_key,
+                    b.is_gc_locked,
+                    (
+                      (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                      + (
+                        SELECT count(*) FROM (
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
+                          UNION
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
+                        ) u
+                      )
+                    ) AS ws_refs
+             FROM ins_b b
+             WHERE _brainfs_inline_mode()"
+        };
+        let reserve_stmt = client
+            .prepare_cached(reserve_sql)
+            .await
+            .map_err(|e| pg_err("prepare reserve blob failed", e))?;
+
+        let row = client
+            .query_one(&reserve_stmt, &[&workspace_id, &digest, &size_i64, &digest])
+            .await
+            .map_err(|e| pg_err("reserve storage blob failed", e))?;
+        let existing_key: Option<String> = row.get(0);
+        let is_gc_locked: bool = row.get(1);
+        let ws_refs: i64 = row.get(2);
+
+        let final_key = if is_gc_locked {
+            let fresh_key = format!("{digest}-{}", uuid::Uuid::new_v4().simple());
+            store.put(&fresh_key, bytes).await?;
+            if rls {
+                let rot_stmt = client
+                    .prepare_cached("SELECT app_rotate_gc_locked_blob($1, $2, $3, $4)")
+                    .await
+                    .map_err(|e| pg_err("prepare rotate blob failed", e))?;
+                client
+                    .execute(&rot_stmt, &[&workspace_id, &digest, &size_i64, &fresh_key])
+                    .await
+                    .map_err(|e| pg_err("rotate gc-locked storage_key failed", e))?;
+            } else {
+                let rot_stmt = client
+                    .prepare_cached(
+                        "INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+                         SELECT $1::text, $2::bigint, NULL::bytea, $3::text, 0, now() + interval '15 minutes', NULL::timestamptz
+                         WHERE _brainfs_inline_mode()
+                         ON CONFLICT (sha256) DO UPDATE
+                         SET storage_key = $3,
+                             gc_locked_until = NULL,
+                             pending_until = now() + interval '15 minutes'",
+                    )
+                    .await
+                    .map_err(|e| pg_err("prepare rotate blob failed", e))?;
+                client
+                    .execute(&rot_stmt, &[&digest, &size_i64, &fresh_key])
+                    .await
+                    .map_err(|e| pg_err("rotate gc-locked storage_key failed", e))?;
+            }
+            fresh_key
+        } else {
+            let key = existing_key.unwrap_or_else(|| digest.clone());
+            store.put(&key, bytes).await?;
+            key
+        };
+
+        let wb_sql = if rls {
+            "SELECT app_authorize_workspace_blob($1, $2)"
+        } else {
+            "WITH ws AS (
+               INSERT INTO fs_workspaces (workspace_id)
+               SELECT $1
+               WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
+               ON CONFLICT (workspace_id) DO NOTHING
+             )
+             INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+             SELECT $1::text, $2::text, now(), now() + interval '15 minutes'
+             WHERE _brainfs_inline_mode()
+             ON CONFLICT (workspace_id, sha256) DO UPDATE
+             SET staged_at = now(),
+                 pending_until = now() + interval '15 minutes'"
+        };
+        let wb_stmt = client
+            .prepare_cached(wb_sql)
+            .await
+            .map_err(|e| pg_err("prepare authorize blob failed", e))?;
+        client
+            .execute(&wb_stmt, &[&workspace_id, &digest])
+            .await
+            .map_err(|e| pg_err("authorize workspace blob failed", e))?;
+
+        Ok(BlobInfo {
+            sha256: digest,
+            byte_size,
+            inline_bytes: 0,
+            storage_key: Some(final_key),
+            ref_count: ws_refs,
+        })
+    }
+
+    async fn stage_blobs_batch_once(
+        &self,
+        workspace_id: &str,
+        blobs: &[(String, Vec<u8>)],
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<(), BrainFsError> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut inline_map: BTreeMap<&str, &[u8]> = BTreeMap::new();
+        for (sha, bytes) in blobs {
+            if bytes.len() <= K1_INLINE_BLOB_THRESHOLD {
+                inline_map.insert(sha.as_str(), bytes.as_slice());
+            } else {
+                let _ = self.stage_blob(workspace_id, bytes, object_store).await?;
+            }
+        }
+        if inline_map.is_empty() {
+            return Ok(());
+        }
+        let shas: Vec<&str> = inline_map.keys().copied().collect();
+        let contents: Vec<&[u8]> = inline_map.values().copied().collect();
+
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT app_stage_inline_blobs_batch($1, $2::text[], $3::bytea[])"
+        } else {
+            // fs_blobs is shared by every workspace: a digest that does not match its bytes
+            // would overwrite the content another workspace reads. The RPC checks this in SQL;
+            // the inline path checks it here, before any write.
+            verify_inline_blob_digests(&inline_map)?;
+            "WITH ws AS (
+               INSERT INTO fs_workspaces (workspace_id)
+               SELECT $1
+               WHERE NOT EXISTS (SELECT 1 FROM fs_workspaces WHERE workspace_id = $1)
+               ON CONFLICT (workspace_id) DO NOTHING
+             ),
+             ins_b AS (
+               INSERT INTO fs_blobs (sha256, byte_size, content, storage_key, ref_count, pending_until, gc_locked_until)
+               SELECT t.sha, octet_length(t.content)::bigint, t.content, NULL, 0, now() + interval '15 minutes', NULL
+               FROM unnest($2::text[], $3::bytea[]) AS t(sha, content)
+               ORDER BY t.sha
+               ON CONFLICT (sha256) DO UPDATE
+               SET content = EXCLUDED.content,
+                   gc_locked_until = NULL,
+                   pending_until = GREATEST(
+                     COALESCE(fs_blobs.pending_until, '-infinity'::timestamptz),
+                     now() + interval '15 minutes'
+                   )
+               RETURNING sha256
+             )
+             INSERT INTO fs_workspace_blobs (workspace_id, sha256, staged_at, pending_until)
+             SELECT $1, b.sha256, now(), now() + interval '15 minutes'
+             FROM ins_b b
+             WHERE _brainfs_inline_mode()
+             ORDER BY b.sha256
+             ON CONFLICT (workspace_id, sha256) DO UPDATE
+             SET staged_at = now(),
+                 pending_until = now() + interval '15 minutes'"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare stage_blobs_batch failed", e))?;
+        client
+            .execute(&stmt, &[&workspace_id, &shas, &contents])
+            .await
+            .map_err(|e| pg_err("stage_blobs_batch failed", e))?;
+        Ok(())
+    }
+
+    async fn inspect_blob_once(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+    ) -> Result<Option<BlobInfo>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT sha256, byte_size, inline_bytes, storage_key, ws_refs FROM app_inspect_blob($1, $2)"
+        } else {
+            "SELECT b.sha256,
+                    b.byte_size,
+                    COALESCE(octet_length(b.content), 0),
+                    b.storage_key,
+                    (
+                      (SELECT count(*) FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                      + (
+                        SELECT count(*) FROM (
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2
+                          UNION
+                          SELECT cc.commit_id, cc.path FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2
+                        ) u
+                      )
+                    ) AS ws_refs
+             FROM fs_blobs b
+             WHERE _brainfs_inline_mode()
+               AND b.sha256 = $2
+               AND b.gc_locked_until IS NULL
+               AND (
+                 EXISTS (SELECT 1 FROM fs_workspace_blobs wb WHERE wb.workspace_id = $1 AND wb.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
+                 OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
+               )"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("prepare inspect_blob failed: {e}")))?;
+        let row = client
+            .query_opt(&stmt, &[&workspace_id, &sha256])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("inspect_blob failed: {e}")))?;
+        Ok(row.map(|r| BlobInfo {
+            sha256: r.get(0),
+            byte_size: r.get::<_, i64>(1) as u64,
+            inline_bytes: r.get::<_, i32>(2) as usize,
+            storage_key: r.get(3),
+            ref_count: r.get(4),
+        }))
+    }
+
+    async fn max_checkpoint_seq_once(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<i32, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT app_max_checkpoint_seq($1, $2, $3)"
+        } else {
+            "SELECT COALESCE(MAX(checkpoint_seq), 0)
+             FROM fs_commits
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND session_id = $2 AND turn_id = $3"
+        };
+        let stmt = client.prepare_cached(sql).await.map_err(|e| {
+            BrainFsError::Storage(format!("prepare max_checkpoint_seq failed: {e}"))
+        })?;
+        let row = client
+            .query_one(&stmt, &[&workspace_id, &session_id, &turn_id])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("max_checkpoint_seq failed: {e}")))?;
+        Ok(row.get(0))
+    }
+
+    async fn read_blob_with_size_once(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+        range: Option<(u64, u64)>,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<(u64, Vec<u8>), BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let rls = self.rls(&client).await?;
+
+        let (byte_size, inline, storage_key) = if let Some((start, end_inc)) = range {
+            let pg_start = i32::try_from(start.saturating_add(1)).unwrap_or(i32::MAX);
+            let req_len = if end_inc >= start {
+                end_inc.saturating_sub(start).saturating_add(1)
+            } else {
+                0
+            };
+            let pg_len = i32::try_from(req_len.min((K1_INLINE_BLOB_THRESHOLD as u64) + 1))
+                .unwrap_or(i32::MAX);
+            let sql = if rls {
+                "SELECT byte_size, content, storage_key FROM app_read_blob_slice($1, $2, $3::int4, $4::int4)"
+            } else {
+                "SELECT b.byte_size,
+                        CASE WHEN b.content IS NOT NULL THEN substring(b.content FROM $3::int4 FOR $4::int4) ELSE NULL END,
+                        b.storage_key
+                 FROM fs_blobs b
+                 WHERE _brainfs_inline_mode()
+                   AND b.sha256 = $2
+                   AND b.gc_locked_until IS NULL
+                   AND (
+                     EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
+                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
+                   )"
+            };
+            let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                BrainFsError::Storage(format!("prepare ranged blob read failed: {e}"))
+            })?;
+            let Some(row) = client
+                .query_opt(&stmt, &[&workspace_id, &sha256, &pg_start, &pg_len])
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("ranged blob read failed: {e}")))?
+            else {
+                return Err(BrainFsError::NotFound {
+                    path: format!("blob:{sha256}"),
+                });
+            };
+            (
+                row.get::<_, i64>(0) as u64,
+                row.get::<_, Option<Vec<u8>>>(1),
+                row.get::<_, Option<String>>(2),
+            )
+        } else {
+            let sql = if rls {
+                "SELECT byte_size, content, storage_key FROM app_read_blob_slice($1, $2, NULL::int4, NULL::int4)"
+            } else {
+                "SELECT b.byte_size, b.content, b.storage_key
+                 FROM fs_blobs b
+                 WHERE _brainfs_inline_mode()
+                   AND b.sha256 = $2
+                   AND b.gc_locked_until IS NULL
+                   AND (
+                     EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $2)
+                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $2)
+                     OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $2)
+                   )"
+            };
+            let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                BrainFsError::Storage(format!("prepare read_blob_with_size failed: {e}"))
+            })?;
+            let Some(row) = client
+                .query_opt(&stmt, &[&workspace_id, &sha256])
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("read_blob_with_size failed: {e}")))?
+            else {
+                return Err(BrainFsError::NotFound {
+                    path: format!("blob:{sha256}"),
+                });
+            };
+            (
+                row.get::<_, i64>(0) as u64,
+                row.get::<_, Option<Vec<u8>>>(1),
+                row.get::<_, Option<String>>(2),
+            )
+        };
+
+        if let Some(bytes) = inline {
+            if range.is_none() && sha256_hex(&bytes) != sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{sha256}'"
+                )));
+            }
+            return Ok((byte_size, bytes));
+        }
+
+        if let Some((start, _)) = range
+            && (byte_size == 0 || start >= byte_size)
+        {
+            return Ok((byte_size, Vec::new()));
+        }
+
+        let Some(key) = storage_key else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{sha256}' has neither inline content nor storage_key"
+            )));
+        };
+        let Some(store) = object_store else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{sha256}' requires objectStore to hydrate key '{key}'"
+            )));
+        };
+
+        let Some(data) = store.get(&key, range).await? else {
+            return Err(BrainFsError::NotFound {
+                path: format!("blob:{sha256}"),
+            });
+        };
+        if range.is_none() && sha256_hex(&data) != sha256 {
+            return Err(BrainFsError::Storage(format!(
+                "integrity mismatch reading object-store blob '{sha256}'"
+            )));
+        }
+        Ok((byte_size, data))
+    }
+
+    async fn list_paths_for_blob_once(
+        &self,
+        workspace_id: &str,
+        sha256: &str,
+    ) -> Result<Vec<String>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT path FROM app_list_paths_for_blob($1, $2)"
+        } else {
+            "SELECT path
+             FROM fs_files
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND sha256 = $2"
+        };
+        let stmt = client.prepare_cached(sql).await.map_err(|e| {
+            BrainFsError::Storage(format!("prepare list_paths_for_blob failed: {e}"))
+        })?;
+        let rows = client
+            .query(&stmt, &[&workspace_id, &sha256])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("list_paths_for_blob failed: {e}")))?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn read_gateway_blob_once(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        now_epoch_secs: i64,
+        sha256: &str,
+        range: Option<(u64, u64)>,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<GatewayBlobLookup, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let rls = self.rls(&client).await?;
+
+        let row_opt = if let Some((start, end_inc)) = range {
+            let pg_start = i32::try_from(start.saturating_add(1)).unwrap_or(i32::MAX);
+            let req_len = if end_inc >= start {
+                end_inc.saturating_sub(start).saturating_add(1)
+            } else {
+                0
+            };
+            let pg_len = i32::try_from(req_len.min((K1_INLINE_BLOB_THRESHOLD as u64) + 1))
+                .unwrap_or(i32::MAX);
+            let sql = if rls {
+                "SELECT revoked_at, max_expires_at, byte_size, content, storage_key
+                 FROM app_read_gateway_blob_slice($1, $2, $3, $4::int4, $5::int4)"
+            } else {
+                "SELECT s.revoked_at,
+                        s.max_expires_at,
+                        b.byte_size,
+                        CASE WHEN b.content IS NOT NULL THEN substring(b.content FROM $4::int4 FOR $5::int4) ELSE NULL END,
+                        b.storage_key
+                 FROM fs_gateway_sessions s
+                 LEFT JOIN fs_blobs b
+                   ON b.sha256 = $3
+                  AND b.gc_locked_until IS NULL
+                  AND (
+                    EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $3)
+                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $3)
+                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $3)
+                  )
+                 WHERE _brainfs_inline_mode()
+                   AND s.workspace_id = $1
+                   AND s.session_id = $2"
+            };
+            let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                BrainFsError::Storage(format!("prepare ranged read_gateway_blob failed: {e}"))
+            })?;
+            client
+                .query_opt(
+                    &stmt,
+                    &[&workspace_id, &session_id, &sha256, &pg_start, &pg_len],
+                )
+                .await
+                .map_err(|e| {
+                    BrainFsError::Storage(format!("ranged read_gateway_blob failed: {e}"))
+                })?
+        } else {
+            let sql = if rls {
+                "SELECT revoked_at, max_expires_at, byte_size, content, storage_key
+                 FROM app_read_gateway_blob_slice($1, $2, $3, NULL::int4, NULL::int4)"
+            } else {
+                "SELECT s.revoked_at,
+                        s.max_expires_at,
+                        b.byte_size,
+                        b.content,
+                        b.storage_key
+                 FROM fs_gateway_sessions s
+                 LEFT JOIN fs_blobs b
+                   ON b.sha256 = $3
+                  AND b.gc_locked_until IS NULL
+                  AND (
+                    EXISTS (SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = $3)
+                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.sha256 IS NOT NULL AND cc.sha256 = $3)
+                    OR EXISTS (SELECT 1 FROM fs_commit_changes cc WHERE cc.workspace_id = $1 AND cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = $3)
+                  )
+                 WHERE _brainfs_inline_mode()
+                   AND s.workspace_id = $1
+                   AND s.session_id = $2"
+            };
+            let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                BrainFsError::Storage(format!("prepare read_gateway_blob failed: {e}"))
+            })?;
+            client
+                .query_opt(&stmt, &[&workspace_id, &session_id, &sha256])
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("read_gateway_blob failed: {e}")))?
+        };
+
+        let Some(row) = row_opt else {
+            return Ok(GatewayBlobLookup::SessionMissing);
+        };
+        let revoked_at: Option<DateTime<Utc>> = row.get(0);
+        if revoked_at.is_some() {
+            return Ok(GatewayBlobLookup::SessionRevoked);
+        }
+        let max_expires_at: DateTime<Utc> = row.get(1);
+        if now_epoch_secs > max_expires_at.timestamp() {
+            return Ok(GatewayBlobLookup::SessionExpired);
+        }
+        let Some(raw_size) = row.get::<_, Option<i64>>(2) else {
+            return Ok(GatewayBlobLookup::BlobNotFound);
+        };
+        let total_size = raw_size as u64;
+        if let Some(bytes) = row.get::<_, Option<Vec<u8>>>(3) {
+            if range.is_none() && sha256_hex(&bytes) != sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{sha256}'"
+                )));
+            }
+            return Ok(GatewayBlobLookup::Found { total_size, bytes });
+        }
+        if let Some((start, _)) = range
+            && (total_size == 0 || start >= total_size)
+        {
+            return Ok(GatewayBlobLookup::Found {
+                total_size,
+                bytes: Vec::new(),
+            });
+        }
+        let Some(key) = row.get::<_, Option<String>>(4) else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{sha256}' has neither inline content nor storage_key"
+            )));
+        };
+        let Some(store) = object_store else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{sha256}' requires objectStore to hydrate key '{key}'"
+            )));
+        };
+        let Some(data) = store.get(&key, range).await? else {
+            return Ok(GatewayBlobLookup::BlobNotFound);
+        };
+        if range.is_none() && sha256_hex(&data) != sha256 {
+            return Err(BrainFsError::Storage(format!(
+                "integrity mismatch reading object-store blob '{sha256}'"
+            )));
+        }
+        Ok(GatewayBlobLookup::Found {
+            total_size,
+            bytes: data,
+        })
+    }
+
+    async fn read_file_fast_once(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<Option<(FileEntry, Option<Vec<u8>>)>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
+                    content, storage_key, has_blob
+             FROM app_read_files_batch($1, ARRAY[$2::text])"
+        } else {
+            "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
+                    f.symlink_target, f.commit_id, f.updated_at,
+                    b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
+             FROM fs_files f
+             LEFT JOIN fs_blobs b
+               ON b.sha256 = f.sha256
+              AND b.gc_locked_until IS NULL
+             WHERE _brainfs_inline_mode()
+               AND f.workspace_id = $1
+               AND f.path = $2"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare read_file_fast failed", e))?;
+        let Some(row) = client
+            .query_opt(&stmt, &[&workspace_id, &rel_path])
+            .await
+            .map_err(|e| pg_err("read_file_fast failed", e))?
+        else {
+            return Ok(None);
+        };
+
+        let entry = FileEntry {
+            workspace_id: row.get(0),
+            path: row.get(1),
+            sha256: row.get(2),
+            byte_size: row.get::<_, i64>(3) as u64,
+            mode: row.get(4),
+            symlink_target: row.get(5),
+            commit_id: row.get(6),
+            updated_at: row.get(7),
+        };
+        let has_blob: bool = row.get(10);
+        if entry.symlink_target.is_some() {
+            return Ok(Some((entry, None)));
+        }
+        if !has_blob {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{}' missing or GC-locked for live path '{}'",
+                entry.sha256, entry.path
+            )));
+        }
+        if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
+            if sha256_hex(&inline) != entry.sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading inline blob '{}'",
+                    entry.sha256
+                )));
+            }
+            return Ok(Some((entry, Some(inline))));
+        }
+        let Some(key) = row.get::<_, Option<String>>(9) else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{}' has neither inline content nor storage_key",
+                entry.sha256
+            )));
+        };
+        let Some(store) = object_store else {
+            return Err(BrainFsError::Storage(format!(
+                "blob '{}' requires objectStore to hydrate key '{key}'",
+                entry.sha256
+            )));
+        };
+        let Some(data) = store.get(&key, None).await? else {
+            return Err(BrainFsError::NotFound {
+                path: format!("blob:{}", entry.sha256),
+            });
+        };
+        if sha256_hex(&data) != entry.sha256 {
+            return Err(BrainFsError::Storage(format!(
+                "integrity mismatch reading object-store blob '{}'",
+                entry.sha256
+            )));
+        }
+        Ok(Some((entry, Some(data))))
+    }
+
+    async fn get_file_once(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileEntry>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+             FROM app_get_files_batch($1, ARRAY[$2::text])"
+        } else {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+             FROM fs_files
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path = $2"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("prepare get_file failed: {e}")))?;
+        let row = client
+            .query_opt(&stmt, &[&workspace_id, &rel_path])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("get_file failed: {e}")))?;
+        Ok(row.map(|r| FileEntry {
+            workspace_id: r.get(0),
+            path: r.get(1),
+            sha256: r.get(2),
+            byte_size: r.get::<_, i64>(3) as u64,
+            mode: r.get(4),
+            symlink_target: r.get(5),
+            commit_id: r.get(6),
+            updated_at: r.get(7),
+        }))
+    }
+
+    async fn get_file_hashes_batch_once(
+        &self,
+        workspace_id: &str,
+        rel_paths: &[String],
+    ) -> Result<BTreeMap<String, String>, BrainFsError> {
+        if rel_paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT path, sha256 FROM app_get_file_hashes_batch($1, $2::text[])"
+        } else {
+            "SELECT path, sha256
+             FROM fs_files
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path = ANY($2)"
+        };
+        let stmt = client.prepare_cached(sql).await.map_err(|e| {
+            BrainFsError::Storage(format!("prepare get_file_hashes_batch failed: {e}"))
+        })?;
+        let rows = client
+            .query(&stmt, &[&workspace_id, &rel_paths])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("get_file_hashes_batch failed: {e}")))?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            out.insert(r.get(0), r.get(1));
+        }
+        Ok(out)
+    }
+
+    async fn get_files_batch_once(
+        &self,
+        workspace_id: &str,
+        rel_paths: &[String],
+    ) -> Result<BTreeMap<String, FileEntry>, BrainFsError> {
+        if rel_paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+             FROM app_get_files_batch($1, $2::text[])"
+        } else {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+             FROM fs_files
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path = ANY($2)"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("prepare get_files_batch failed: {e}")))?;
+        let rows = client
+            .query(&stmt, &[&workspace_id, &rel_paths])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("get_files_batch failed: {e}")))?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let entry = FileEntry {
+                workspace_id: r.get(0),
+                path: r.get(1),
+                sha256: r.get(2),
+                byte_size: r.get::<_, i64>(3) as u64,
+                mode: r.get(4),
+                symlink_target: r.get(5),
+                commit_id: r.get(6),
+                updated_at: r.get(7),
+            };
+            out.insert(entry.path.clone(), entry);
+        }
+        Ok(out)
+    }
+
+    async fn read_files_batch_once(
+        &self,
+        workspace_id: &str,
+        rel_paths: &[String],
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<BTreeMap<String, (FileEntry, Option<Vec<u8>>)>, BrainFsError> {
+        if rel_paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
+                    content, storage_key, has_blob
+             FROM app_read_files_batch($1, $2::text[])"
+        } else {
+            "SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode,
+                    f.symlink_target, f.commit_id, f.updated_at,
+                    b.content, b.storage_key, (b.sha256 IS NOT NULL) AS has_blob
+             FROM fs_files f
+             LEFT JOIN fs_blobs b
+               ON b.sha256 = f.sha256
+              AND b.gc_locked_until IS NULL
+             WHERE _brainfs_inline_mode()
+               AND f.workspace_id = $1
+               AND f.path = ANY($2)"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| pg_err("prepare read_files_batch failed", e))?;
+        let rows = client
+            .query(&stmt, &[&workspace_id, &rel_paths])
+            .await
+            .map_err(|e| pg_err("read_files_batch failed", e))?;
+
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let entry = FileEntry {
+                workspace_id: row.get(0),
+                path: row.get(1),
+                sha256: row.get(2),
+                byte_size: row.get::<_, i64>(3) as u64,
+                mode: row.get(4),
+                symlink_target: row.get(5),
+                commit_id: row.get(6),
+                updated_at: row.get(7),
+            };
+            let has_blob: bool = row.get(10);
+            let rel_key = entry.path.clone();
+            if entry.symlink_target.is_some() {
+                out.insert(rel_key, (entry, None));
+                continue;
+            }
+            if !has_blob {
+                return Err(BrainFsError::Storage(format!(
+                    "blob '{}' missing or GC-locked for live path '{}'",
+                    entry.sha256, entry.path
+                )));
+            }
+            if let Some(inline) = row.get::<_, Option<Vec<u8>>>(8) {
+                if sha256_hex(&inline) != entry.sha256 {
+                    return Err(BrainFsError::Storage(format!(
+                        "integrity mismatch reading inline blob '{}'",
+                        entry.sha256
+                    )));
+                }
+                out.insert(rel_key, (entry, Some(inline)));
+                continue;
+            }
+            let Some(key) = row.get::<_, Option<String>>(9) else {
+                return Err(BrainFsError::Storage(format!(
+                    "blob '{}' has neither inline content nor storage_key",
+                    entry.sha256
+                )));
+            };
+            let Some(store) = object_store else {
+                return Err(BrainFsError::Storage(format!(
+                    "blob '{}' requires objectStore to hydrate key '{key}'",
+                    entry.sha256
+                )));
+            };
+            let Some(data) = store.get(&key, None).await? else {
+                return Err(BrainFsError::NotFound {
+                    path: format!("blob:{}", entry.sha256),
+                });
+            };
+            if sha256_hex(&data) != entry.sha256 {
+                return Err(BrainFsError::Storage(format!(
+                    "integrity mismatch reading object-store blob '{}'",
+                    entry.sha256
+                )));
+            }
+            out.insert(rel_key, (entry, Some(data)));
+        }
+        Ok(out)
+    }
+
+    async fn stat_path_or_dir_once(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+    ) -> Result<PathOrDirStat, BrainFsError> {
+        let exact = rel_path.trim_matches('/').to_string();
+        if exact.is_empty() {
+            return Ok(PathOrDirStat::Directory);
+        }
+        let lower = format!("{exact}/");
+        let upper = format!("{exact}0");
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+             FROM app_stat_path_or_dir($1, $2, $3, $4)"
+        } else {
+            "(
+               SELECT 1::int4 AS kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+               FROM fs_files
+               WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path = $2
+               LIMIT 1
+             )
+             UNION ALL
+             (
+               SELECT 2::int4 AS kind, workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+               FROM fs_files
+               WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path ~>=~ $3 AND path ~<~ $4
+               ORDER BY path USING ~<~
+               LIMIT 1
+             )"
+        };
+        let stmt = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("prepare stat_path_or_dir failed: {e}")))?;
+        let rows = client
+            .query(&stmt, &[&workspace_id, &exact, &lower, &upper])
+            .await
+            .map_err(|e| BrainFsError::Storage(format!("stat_path_or_dir failed: {e}")))?;
+
+        let mut saw_dir = false;
+        for r in rows {
+            let kind: i32 = r.get(0);
+            if kind == 1 {
+                return Ok(PathOrDirStat::File(FileEntry {
+                    workspace_id: r.get(1),
+                    path: r.get(2),
+                    sha256: r.get(3),
+                    byte_size: r.get::<_, i64>(4) as u64,
+                    mode: r.get(5),
+                    symlink_target: r.get(6),
+                    commit_id: r.get(7),
+                    updated_at: r.get(8),
+                }));
+            }
+            saw_dir = true;
+        }
+        if saw_dir {
+            Ok(PathOrDirStat::Directory)
+        } else {
+            Ok(PathOrDirStat::Missing)
+        }
+    }
+
+    async fn list_dir_entries_once(
+        &self,
+        workspace_id: &str,
+        dir_rel: &str,
+    ) -> Result<Vec<DirectChildEntry>, BrainFsError> {
+        let clean = dir_rel.trim_matches('/');
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let rls = self.rls(&client).await?;
+
+        let rows = if clean.is_empty() {
+            let sql = if rls {
+                "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at, child_name, is_dir
+                 FROM app_list_dir_entries($1, '', NULL)"
+            } else {
+                "WITH RECURSIVE skip_scan AS (
+                   (
+                     SELECT
+                       f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at,
+                       f.path AS rest,
+                       CASE
+                         WHEN strpos(f.path, '/') > 0
+                           THEN split_part(f.path, '/', 1) || '0'
+                         ELSE f.path || chr(1)
+                       END AS next_lower
+                     FROM fs_files f
+                     WHERE f.workspace_id = $1
+                     ORDER BY f.path USING ~<~
+                     LIMIT 1
+                   )
+                   UNION ALL
+                   SELECT
+                     nxt.workspace_id, nxt.path, nxt.sha256, nxt.byte_size, nxt.mode, nxt.symlink_target, nxt.commit_id, nxt.updated_at,
+                     nxt.path AS rest,
+                     CASE
+                       WHEN strpos(nxt.path, '/') > 0
+                         THEN split_part(nxt.path, '/', 1) || '0'
+                       ELSE nxt.path || chr(1)
+                     END AS next_lower
+                   FROM skip_scan cur
+                   CROSS JOIN LATERAL (
+                     SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at
+                     FROM fs_files f
+                     WHERE f.workspace_id = cur.workspace_id
+                       AND f.path ~>=~ cur.next_lower
+                     ORDER BY f.path USING ~<~
+                     LIMIT 1
+                   ) nxt
+                 )
+                 SELECT
+                   workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
+                   CASE WHEN strpos(rest, '/') > 0 THEN split_part(rest, '/', 1) ELSE rest END AS child_name,
+                   (strpos(rest, '/') > 0) AS is_dir
+                 FROM skip_scan
+                 WHERE _brainfs_inline_mode()"
+            };
+            let stmt = client
+                .prepare_cached(sql)
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("prepare list_dir_entries root failed: {e}")))?;
+            client.query(&stmt, &[&workspace_id]).await
+        } else {
+            let prefix = format!("{clean}/");
+            let upper = format!("{clean}0");
+            let sql = if rls {
+                "SELECT workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at, child_name, is_dir
+                 FROM app_list_dir_entries($1, $2, $3)"
+            } else {
+                "WITH RECURSIVE skip_scan AS (
+                   (
+                     SELECT
+                       f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at,
+                       substring(f.path FROM char_length($2) + 1) AS rest,
+                       CASE
+                         WHEN strpos(substring(f.path FROM char_length($2) + 1), '/') > 0
+                           THEN $2 || split_part(substring(f.path FROM char_length($2) + 1), '/', 1) || '0'
+                         ELSE f.path || chr(1)
+                       END AS next_lower
+                     FROM fs_files f
+                     WHERE f.workspace_id = $1
+                       AND f.path ~>=~ $2
+                       AND f.path ~<~ $3
+                     ORDER BY f.path USING ~<~
+                     LIMIT 1
+                   )
+                   UNION ALL
+                   SELECT
+                     nxt.workspace_id, nxt.path, nxt.sha256, nxt.byte_size, nxt.mode, nxt.symlink_target, nxt.commit_id, nxt.updated_at,
+                     substring(nxt.path FROM char_length($2) + 1) AS rest,
+                     CASE
+                       WHEN strpos(substring(nxt.path FROM char_length($2) + 1), '/') > 0
+                         THEN $2 || split_part(substring(nxt.path FROM char_length($2) + 1), '/', 1) || '0'
+                       ELSE nxt.path || chr(1)
+                     END AS next_lower
+                   FROM skip_scan cur
+                   CROSS JOIN LATERAL (
+                     SELECT f.workspace_id, f.path, f.sha256, f.byte_size, f.mode, f.symlink_target, f.commit_id, f.updated_at
+                     FROM fs_files f
+                     WHERE f.workspace_id = cur.workspace_id
+                       AND f.path ~>=~ cur.next_lower
+                       AND f.path ~<~ $3
+                     ORDER BY f.path USING ~<~
+                     LIMIT 1
+                   ) nxt
+                 )
+                 SELECT
+                   workspace_id, path, sha256, byte_size, mode, symlink_target, commit_id, updated_at,
+                   CASE WHEN strpos(rest, '/') > 0 THEN split_part(rest, '/', 1) ELSE rest END AS child_name,
+                   (strpos(rest, '/') > 0) AS is_dir
+                 FROM skip_scan
+                 WHERE _brainfs_inline_mode()"
+            };
+            let stmt = client
+                .prepare_cached(sql)
+                .await
+                .map_err(|e| BrainFsError::Storage(format!("prepare list_dir_entries prefix failed: {e}")))?;
+            client
+                .query(&stmt, &[&workspace_id, &prefix, &upper])
+                .await
+        }
+        .map_err(|e| BrainFsError::Storage(format!("list_dir_entries failed: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let is_dir: bool = r.get(9);
+            if is_dir {
+                out.push(DirectChildEntry::Directory { name: r.get(8) });
+            } else {
+                out.push(DirectChildEntry::File(FileEntry {
+                    workspace_id: r.get(0),
+                    path: r.get(1),
+                    sha256: r.get(2),
+                    byte_size: r.get::<_, i64>(3) as u64,
+                    mode: r.get(4),
+                    symlink_target: r.get(5),
+                    commit_id: r.get(6),
+                    updated_at: r.get(7),
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_files_once(
+        &self,
+        workspace_id: &str,
+        rel_prefix: Option<&str>,
+    ) -> Result<Vec<FileEntry>, BrainFsError> {
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let rls = self.rls(&client).await?;
+        let rows = match rel_prefix {
+            Some(prefix) if !prefix.is_empty() => {
+                let exact = prefix.trim_end_matches('/').to_string();
+                let lower = format!("{exact}/");
+                let upper = format!("{exact}0");
+                let sql = if rls {
+                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+                     FROM app_list_files($1, $2, $3, $4)"
+                } else {
+                    "(SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+                      FROM fs_files
+                      WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path = $2)
+                     UNION ALL
+                     (SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+                      FROM fs_files
+                      WHERE _brainfs_inline_mode() AND workspace_id = $1 AND path ~>=~ $3 AND path ~<~ $4
+                      ORDER BY path USING ~<~)"
+                };
+                let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                    BrainFsError::Storage(format!("prepare list_files prefix failed: {e}"))
+                })?;
+                client
+                    .query(&stmt, &[&workspace_id, &exact, &lower, &upper])
+                    .await
+            }
+            _ => {
+                let sql = if rls {
+                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+                     FROM app_list_files($1, NULL, NULL, NULL)"
+                } else {
+                    "SELECT path, sha256, byte_size, mode, symlink_target, commit_id, updated_at
+                     FROM fs_files
+                     WHERE _brainfs_inline_mode() AND workspace_id = $1
+                     ORDER BY path USING ~<~"
+                };
+                let stmt = client.prepare_cached(sql).await.map_err(|e| {
+                    BrainFsError::Storage(format!("prepare list_files failed: {e}"))
+                })?;
+                client.query(&stmt, &[&workspace_id]).await
+            }
+        }
+        .map_err(|e| BrainFsError::Storage(format!("list_files failed: {e}")))?;
+
+        let ws_owned = workspace_id.to_string();
+        Ok(rows
+            .into_iter()
+            .map(|r| FileEntry {
+                workspace_id: ws_owned.clone(),
+                path: r.get(0),
+                sha256: r.get(1),
+                byte_size: r.get::<_, i64>(2) as u64,
+                mode: r.get(3),
+                symlink_target: r.get(4),
+                commit_id: r.get(5),
+                updated_at: r.get(6),
+            })
+            .collect())
+    }
+
+    async fn read_pinned_blob_once(
+        &self,
+        scope_id: &str,
+        sha256: &str,
+        object_store: Option<&dyn ObjectStoreBackend>,
+    ) -> Result<Vec<u8>, BrainFsError> {
+        validate_scope(scope_id)?;
+        validate_digest(sha256)?;
+        let client =
+            self.pool.get().await.map_err(|e| {
+                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
+            })?;
+        let sql = if self.rls(&client).await? {
+            "SELECT byte_size, content, storage_key FROM app_read_pinned_blob($1, $2)"
+        } else {
+            "SELECT b.byte_size, b.content, b.storage_key
+             FROM fs_blobs b
+             JOIN fs_blob_pins p ON p.sha256 = b.sha256
+             WHERE _brainfs_inline_mode() AND p.scope_id = $1 AND b.sha256 = $2 AND b.gc_locked_until IS NULL"
+        };
+        let row = client
+            .query_opt(sql, &[&scope_id, &sha256])
+            .await
+            .map_err(|e| pg_err("read pinned blob failed", e))?;
+        drop(client);
+        let Some(row) = row else {
+            return Err(blob_not_found(vec![sha256.to_string()]));
+        };
+        let byte_size: i64 = row.get(0);
+        let content: Option<Vec<u8>> = row.get(1);
+        let storage_key: Option<String> = row.get(2);
+        read_pinned_bytes(
+            sha256,
+            u64::try_from(byte_size).map_err(|_| {
+                BrainFsError::Storage(format!("blob '{sha256}' has a negative byte_size"))
+            })?,
+            content,
+            storage_key,
+            object_store,
+        )
+        .await
+    }
+
+    async fn release_claim_once(
+        &self,
+        workspace_id: &str,
+        claim_id: Uuid,
+        session_id: Option<&str>,
+    ) -> Result<bool, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
@@ -2788,13 +3211,13 @@ impl BrainFsStore for PostgresStore {
         let count = match session_id {
             Some(sid) => client
                 .execute(
-                    "DELETE FROM fs_path_claims WHERE workspace_id = $1 AND claim_id = $2 AND session_id = $3",
+                    "DELETE FROM fs_path_claims WHERE _brainfs_inline_mode() AND workspace_id = $1 AND claim_id = $2 AND session_id = $3",
                     &[&workspace_id, &claim_id, &sid],
                 )
                 .await,
             None => client
                 .execute(
-                    "DELETE FROM fs_path_claims WHERE workspace_id = $1 AND claim_id = $2",
+                    "DELETE FROM fs_path_claims WHERE _brainfs_inline_mode() AND workspace_id = $1 AND claim_id = $2",
                     &[&workspace_id, &claim_id],
                 )
                 .await,
@@ -2803,7 +3226,10 @@ impl BrainFsStore for PostgresStore {
         Ok(count > 0)
     }
 
-    async fn list_active_claims(&self, workspace_id: &str) -> Result<Vec<PathClaim>, BrainFsError> {
+    async fn list_active_claims_once(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<PathClaim>, BrainFsError> {
         let client =
             self.pool.get().await.map_err(|e| {
                 BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
@@ -2814,7 +3240,7 @@ impl BrainFsStore for PostgresStore {
         } else {
             "SELECT claim_id, workspace_id, session_id, pattern, expires_at, created_at
              FROM fs_path_claims
-             WHERE workspace_id = $1 AND expires_at > now()
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND expires_at > now()
              ORDER BY created_at ASC"
         };
         let rows = client
@@ -2834,7 +3260,7 @@ impl BrainFsStore for PostgresStore {
             .collect())
     }
 
-    async fn list_commits(
+    async fn list_commits_once(
         &self,
         workspace_id: &str,
         limit: usize,
@@ -2852,7 +3278,7 @@ impl BrainFsStore for PostgresStore {
             "SELECT commit_id, workspace_id, parent_commit_id, session_id, turn_id,
                     checkpoint_seq, is_checkpoint, superseded_by, message, created_at
              FROM fs_commits
-             WHERE workspace_id = $1 AND superseded_by IS NULL
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND superseded_by IS NULL
              ORDER BY commit_id DESC
              LIMIT $2"
         };
@@ -2881,7 +3307,7 @@ impl BrainFsStore for PostgresStore {
             .collect())
     }
 
-    async fn file_history(
+    async fn file_history_once(
         &self,
         workspace_id: &str,
         rel_path: &str,
@@ -2900,7 +3326,8 @@ impl BrainFsStore for PostgresStore {
                     cc.byte_size, cc.mode, c.message, c.created_at
              FROM fs_commit_changes cc
              JOIN fs_commits c ON c.workspace_id = cc.workspace_id AND c.commit_id = cc.commit_id
-             WHERE cc.workspace_id = $1
+             WHERE _brainfs_inline_mode()
+               AND cc.workspace_id = $1
                AND cc.path = $2
                AND cc.commit_id < $3
                AND (
@@ -2970,7 +3397,7 @@ impl BrainFsStore for PostgresStore {
         Ok(out)
     }
 
-    async fn commit_changes(
+    async fn commit_changes_once(
         &self,
         workspace_id: &str,
         commit_id: i64,
@@ -2987,7 +3414,7 @@ impl BrainFsStore for PostgresStore {
             "SELECT commit_id, workspace_id, path, previous_path, op, sha256,
                     previous_sha256, mode, symlink_target, byte_size
              FROM fs_commit_changes
-             WHERE workspace_id = $1 AND commit_id = $2
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND commit_id = $2
              ORDER BY path ASC"
         };
         let stmt = client
@@ -3015,7 +3442,7 @@ impl BrainFsStore for PostgresStore {
             .collect())
     }
 
-    async fn commits_since(
+    async fn commits_since_once(
         &self,
         workspace_id: &str,
         since_commit_id: i64,
@@ -3055,6 +3482,7 @@ impl BrainFsStore for PostgresStore {
                ON ch.workspace_id = tc.workspace_id
               AND ch.commit_id = tc.commit_id
               AND NOT ch.is_coalesced
+             WHERE _brainfs_inline_mode()
              ORDER BY tc.commit_id ASC, ch.path ASC"
         };
         let stmt = client
@@ -3101,7 +3529,7 @@ impl BrainFsStore for PostgresStore {
         Ok(events)
     }
 
-    async fn upsert_gateway_session(
+    async fn upsert_gateway_session_once(
         &self,
         workspace_id: &str,
         session_id: &str,
@@ -3122,7 +3550,8 @@ impl BrainFsStore for PostgresStore {
                ON CONFLICT (workspace_id) DO NOTHING
              )
              INSERT INTO fs_gateway_sessions (workspace_id, session_id, max_expires_at)
-             VALUES ($1, $2, $3)
+             SELECT $1::text, $2::text, $3::timestamptz
+             WHERE _brainfs_inline_mode()
              ON CONFLICT (workspace_id, session_id) DO UPDATE
              SET max_expires_at = CASE
                    WHEN fs_gateway_sessions.revoked_at IS NULL THEN EXCLUDED.max_expires_at
@@ -3153,7 +3582,7 @@ impl BrainFsStore for PostgresStore {
         })
     }
 
-    async fn get_gateway_session(
+    async fn get_gateway_session_once(
         &self,
         workspace_id: &str,
         session_id: &str,
@@ -3168,7 +3597,7 @@ impl BrainFsStore for PostgresStore {
         } else {
             "SELECT workspace_id, session_id, max_expires_at, revoked_at, created_at
              FROM fs_gateway_sessions
-             WHERE workspace_id = $1 AND session_id = $2"
+             WHERE _brainfs_inline_mode() AND workspace_id = $1 AND session_id = $2"
         };
         let stmt = client.prepare_cached(sql).await.map_err(|e| {
             BrainFsError::Storage(format!("prepare get_gateway_session failed: {e}"))
@@ -3186,7 +3615,7 @@ impl BrainFsStore for PostgresStore {
         }))
     }
 
-    async fn revoke_gateway_session(
+    async fn revoke_gateway_session_once(
         &self,
         workspace_id: &str,
         session_id: &str,
@@ -3214,7 +3643,7 @@ impl BrainFsStore for PostgresStore {
             .prepare_cached(
                 "UPDATE fs_gateway_sessions
                  SET revoked_at = COALESCE(revoked_at, now())
-                 WHERE workspace_id = $1 AND session_id = $2",
+                 WHERE _brainfs_inline_mode() AND workspace_id = $1 AND session_id = $2",
             )
             .await
             .map_err(|e| {
@@ -3227,56 +3656,7 @@ impl BrainFsStore for PostgresStore {
         Ok(updated > 0)
     }
 
-    async fn index_file_chunks(
-        &self,
-        workspace_id: &str,
-        rel_path: &str,
-        sha256: &str,
-        chunks: &[ChunkInput],
-    ) -> Result<(), BrainFsError> {
-        let client =
-            self.pool.get().await.map_err(|e| {
-                BrainFsError::Storage(format!("postgres pool checkout failed: {e}"))
-            })?;
-
-        let mut indices: Vec<i32> = Vec::with_capacity(chunks.len());
-        let mut contents: Vec<&str> = Vec::with_capacity(chunks.len());
-        let mut embeddings: Vec<Option<String>> = Vec::with_capacity(chunks.len());
-        for ch in chunks {
-            indices.push(ch.chunk_index);
-            contents.push(ch.content.as_str());
-            if let Some(raw_emb) = &ch.embedding {
-                let norm = normalize_embedding_1536(raw_emb)?;
-                embeddings.push(Some(format_pgvector_literal(&norm)));
-            } else {
-                embeddings.push(None);
-            }
-        }
-
-        let stmt = client
-            .prepare_cached("SELECT app_index_file_chunks($1, $2, $3, $4, $5, $6)")
-            .await
-            .map_err(|e| {
-                BrainFsError::Storage(format!("prepare app_index_file_chunks failed: {e}"))
-            })?;
-        client
-            .execute(
-                &stmt,
-                &[
-                    &workspace_id,
-                    &rel_path,
-                    &sha256,
-                    &indices,
-                    &contents,
-                    &embeddings,
-                ],
-            )
-            .await
-            .map_err(|e| BrainFsError::Storage(format!("index_file_chunks failed: {e}")))?;
-        Ok(())
-    }
-
-    async fn search_hybrid(
+    async fn search_hybrid_once(
         &self,
         workspace_id: &str,
         query: &str,
@@ -3337,6 +3717,7 @@ impl BrainFsStore for PostgresStore {
                                      LIMIT $4
                                    )
                                  ) combined
+                                 WHERE _brainfs_inline_mode()
                                  ORDER BY src ASC, ord ASC"
                         };
                         let stmt = client.prepare_cached(sql).await.map_err(|e| {
@@ -3394,6 +3775,7 @@ impl BrainFsStore for PostgresStore {
                                      LIMIT $4
                                    )
                                  ) combined
+                                 WHERE _brainfs_inline_mode()
                                  ORDER BY src ASC, ord ASC"
                         };
                         let stmt = client.prepare_cached(sql).await.map_err(|e| {
@@ -3440,7 +3822,8 @@ impl BrainFsStore for PostgresStore {
                                   AND f.path = c.path
                                   AND f.sha256 = c.sha256
                                   AND f.symlink_target IS NULL
-                                 WHERE c.workspace_id = $1
+                                 WHERE _brainfs_inline_mode()
+                                   AND c.workspace_id = $1
                                    AND c.tsv @@ websearch_to_tsquery('english', $2)
                                  ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
                                  LIMIT $3"
@@ -3471,7 +3854,8 @@ impl BrainFsStore for PostgresStore {
                                    ON c.workspace_id = f.workspace_id
                                   AND c.path = f.path
                                   AND c.sha256 = f.sha256
-                                 WHERE c.tsv @@ websearch_to_tsquery('english', $2)
+                                 WHERE _brainfs_inline_mode()
+                                   AND c.tsv @@ websearch_to_tsquery('english', $2)
                                  ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $2)) DESC, c.path ASC, c.chunk_index ASC
                                  LIMIT $3"
                         };
@@ -3508,7 +3892,8 @@ impl BrainFsStore for PostgresStore {
                                   AND f.path = c.path
                                   AND f.sha256 = c.sha256
                                   AND f.symlink_target IS NULL
-                                 WHERE c.workspace_id = $1
+                                 WHERE _brainfs_inline_mode()
+                                   AND c.workspace_id = $1
                                    AND c.embedding IS NOT NULL
                                  ORDER BY c.embedding <=> $2::text::vector ASC, c.path ASC, c.chunk_index ASC
                                  LIMIT $3"
@@ -3541,7 +3926,8 @@ impl BrainFsStore for PostgresStore {
                                    ON c.workspace_id = f.workspace_id
                                   AND c.path = f.path
                                   AND c.sha256 = f.sha256
-                                 WHERE c.embedding IS NOT NULL
+                                 WHERE _brainfs_inline_mode()
+                                   AND c.embedding IS NOT NULL
                                  ORDER BY (c.embedding <=> $2::text::vector) + 0 ASC, c.path ASC, c.chunk_index ASC
                                  LIMIT $3"
                         };

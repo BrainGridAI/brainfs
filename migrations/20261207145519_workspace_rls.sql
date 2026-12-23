@@ -179,6 +179,31 @@ BEGIN
   -- 5. Everything below runs as the owner.
   PERFORM pg_catalog.set_config('role', 'brainfs_admin', true);
 
+  -- 5a. Inline-SQL gate: replace the inlined `SELECT true` with a version that raises. The
+  -- replacement invalidates every cached plan of an inline statement, so a store that cached
+  -- "RLS off" fails closed (SQLSTATE 55000) on its next inline statement, whatever its role,
+  -- and retries on the RPC path. EXECUTE stays with PUBLIC so every role gets that error,
+  -- not 42501. A repeated migrate leaves an already replaced gate alone.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    WHERE p.pronamespace = v_ns AND p.proname = '_brainfs_inline_mode' AND p.pronargs = 0
+      AND l.lanname = 'plpgsql'
+  ) THEN
+    EXECUTE format($gate$
+CREATE OR REPLACE FUNCTION %I._brainfs_inline_mode()
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+AS $body$
+BEGIN
+  RAISE EXCEPTION 'brainfs_inline_sql_off: row-level security is on; this store switches to the RLS path'
+    USING ERRCODE = '55000';
+END
+$body$
+$gate$, v_schema);
+  END IF;
+  EXECUTE format('GRANT EXECUTE ON FUNCTION %I._brainfs_inline_mode() TO PUBLIC', v_schema);
+
   SELECT n.nspname INTO v_vector_schema
   FROM pg_catalog.pg_extension e
   JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace

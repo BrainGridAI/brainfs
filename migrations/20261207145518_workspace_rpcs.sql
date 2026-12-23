@@ -86,6 +86,23 @@ DROP INDEX IF EXISTS idx_fs_commits_workspace_commit;
 DROP FUNCTION IF EXISTS app_commit_fs_turn(text, text, text, integer, boolean, text, bigint, jsonb);
 
 -- ---------------------------------------------------------------------------
+-- Inline-SQL gate. With RLS off the stores skip the app_* RPCs and run inline SQL, and
+-- every inline statement carries the predicate `_brainfs_inline_mode()`. This version is
+-- a one-line SQL function with no SET clause and no SECURITY DEFINER, so the planner
+-- inlines it to the constant true: the hot path pays no call. Postgres records an inlined
+-- function as a plan dependency, so when the RLS migration replaces it with a version
+-- that raises (SQLSTATE 55000, message prefix `brainfs_inline_sql_off:`), every cached
+-- inline plan is invalidated and a store that cached "RLS off" fails closed on its next
+-- inline statement, a superuser login included. The store then reads the mode again and
+-- retries on the RPC path.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION _brainfs_inline_mode()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+AS $$ SELECT true $$;
+
+-- ---------------------------------------------------------------------------
 -- RLS consistency guard. The schema name is bound when the function is created, so
 -- the function still works after the RLS migration pins its search_path.
 -- Returns true when RLS is enabled; raises 42501 when the ledger and the tables
