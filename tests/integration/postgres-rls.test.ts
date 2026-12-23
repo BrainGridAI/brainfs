@@ -1285,7 +1285,8 @@ describe("BFS-9 Postgres row-level security", () => {
         context: string | null;
         run: (c: pg.Client) => Promise<unknown>;
         expectState?: string;
-        expectRows?: number;
+        /** The `workspace_id, mode` of each row the mutation returned, before the rollback. */
+        expectRows?: Array<[string, number | null]>;
       }> = [
         {
           name: "context unset: INSERT fs_workspaces ('kernos') is rejected with 42501",
@@ -1308,26 +1309,29 @@ describe("BFS-9 Postgres row-level security", () => {
         {
           name: "kernos context: UPDATE fs_files SET mode = 493 updates only kernos (1 row)",
           context: "kernos",
-          run: (c) => c.query("UPDATE fs_files SET mode = 493"),
-          expectRows: 1,
+          run: (c) => c.query("UPDATE fs_files SET mode = 493 RETURNING workspace_id, mode"),
+          expectRows: [["kernos", 493]],
         },
         {
           name: "kernos context: DELETE FROM fs_files deletes only kernos (1 row)",
           context: "kernos",
-          run: (c) => c.query("DELETE FROM fs_files"),
-          expectRows: 1,
+          run: (c) => c.query("DELETE FROM fs_files RETURNING workspace_id, mode"),
+          expectRows: [["kernos", 420]],
         },
         {
           name: "context unset: DELETE FROM fs_files deletes 0 rows",
           context: null,
-          run: (c) => c.query("DELETE FROM fs_files"),
-          expectRows: 0,
+          run: (c) => c.query("DELETE FROM fs_files RETURNING workspace_id, mode"),
+          expectRows: [],
         },
         {
           name: "fresh-ws context: INSERT fs_workspaces ('fresh-ws') inserts 1 row",
           context: "fresh-ws",
-          run: (c) => c.query("INSERT INTO fs_workspaces (workspace_id) VALUES ('fresh-ws')"),
-          expectRows: 1,
+          run: (c) =>
+            c.query(
+              "INSERT INTO fs_workspaces (workspace_id) VALUES ('fresh-ws') RETURNING workspace_id, NULL::int AS mode",
+            ),
+          expectRows: [["fresh-ws", null]],
         },
         {
           name: "kernos context: INSERT fs_commit_changes with rival commit C_r is rejected with 23503",
@@ -1348,7 +1352,8 @@ describe("BFS-9 Postgres row-level security", () => {
               await expectSqlState(tc.run(c), tc.expectState);
             } else {
               const res = (await tc.run(c)) as pg.QueryResult;
-              expect(res.rowCount).toBe(tc.expectRows);
+              expect(res.rows.map((r) => [r.workspace_id, r.mode])).toEqual(tc.expectRows);
+              expect(res.rowCount).toBe(tc.expectRows?.length);
             }
           });
           expect(await rivalCounts()).toEqual(rivalBaseline);
