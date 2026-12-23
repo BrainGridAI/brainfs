@@ -565,14 +565,11 @@ BEGIN
       s AS sha256,
       (
         (SELECT count(*) FROM fs_files f WHERE f.sha256 = s)
+        -- Each change row counts once: (commit_id, path) is the primary key, so one scan
+        -- with OR (a BitmapOr of the two partial indexes) equals the UNION of both sides.
         + (
-          SELECT count(*) FROM (
-            SELECT cc.commit_id, cc.path FROM fs_commit_changes cc
-            WHERE cc.sha256 IS NOT NULL AND cc.sha256 = s
-            UNION
-            SELECT cc.commit_id, cc.path FROM fs_commit_changes cc
-            WHERE cc.previous_sha256 IS NOT NULL AND cc.previous_sha256 = s
-          ) u
+          SELECT count(*) FROM fs_commit_changes cc
+          WHERE cc.sha256 = s OR cc.previous_sha256 = s
         )
         + (SELECT count(*) FROM fs_blob_pins p WHERE p.sha256 = s)
       ) AS new_refs,
