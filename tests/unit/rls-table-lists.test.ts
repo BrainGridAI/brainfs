@@ -51,3 +51,20 @@ describe("BFS-9 RLS table lists", () => {
     expect(setup).toContain(`OPT_IN_MIGRATIONS: readonly string[] = ["${RLS}"]`);
   });
 });
+
+describe("BFS-9 R3: a rotate moves the storage key of a GC-locked blob only", () => {
+  const GUARD =
+    /ON CONFLICT \(sha256\) DO UPDATE\s+SET storage_key = [^;]*?\s+WHERE fs_blobs\.gc_locked_until IS NOT NULL/;
+
+  it("BFS-9 AC7.13: the definer rotate and the inline rotate update a row only while GC holds its lock", () => {
+    const rpcs = read(RPCS);
+    const start = rpcs.indexOf("FUNCTION _brainfs_definer_rotate_object_blob(");
+    expect(start, "definer rotate not found").toBeGreaterThanOrEqual(0);
+    expect(rpcs.slice(start, rpcs.indexOf("$$;", start))).toMatch(GUARD);
+    const store = readFileSync(resolve(REPO_ROOT, "crates/brainfs-core/src/store.rs"), "utf8");
+    const rotates = [...store.matchAll(/SET storage_key = \$3,[^"]*"/g)].map((m) => m[0]);
+    expect(rotates, "inline rotate not found").toHaveLength(1);
+    const at = store.indexOf(rotates[0] as string);
+    expect(store.slice(store.lastIndexOf("INSERT INTO fs_blobs", at), at + 400)).toMatch(GUARD);
+  });
+});

@@ -14,6 +14,7 @@ import {
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { ident, withDatabase } from "./helpers/global-setup-postgres.js";
+import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
 
 // BIGINT columns come back as numbers, as the Rust adapter expects.
 pg.types.setTypeParser(20, (v: string) => Number(v));
@@ -147,7 +148,6 @@ const SUITE_ROLES = [
   "rls_group",
 ] as const;
 const BRAINFS_ROLES = ["brainfs_app", "brainfs_admin"] as const;
-const SUITE_LOCK_KEY = "brainfs-bfs9-postgres-rls-suite";
 
 function sharedServer(): PgContainer {
   const shared = inject("brainfsTestPg");
@@ -160,23 +160,14 @@ function sharedServer(): PgContainer {
 
 let lockClient: pg.Client | null = null;
 
-/** Takes the suite lock on a connection that stays open until releaseSuiteLock. */
 async function takeSuiteLock(c: PgContainer): Promise<void> {
-  const client = new pg.Client({ connectionString: superUrl(c, "postgres") });
-  client.on("error", () => {});
-  await client.connect();
-  await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [SUITE_LOCK_KEY]);
-  lockClient = client;
+  lockClient = await takeRlsSuiteLock(c.adminUrl);
 }
 
 async function releaseSuiteLock(): Promise<void> {
   const client = lockClient;
   lockClient = null;
-  if (!client) return;
-  await client
-    .query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [SUITE_LOCK_KEY])
-    .catch(() => undefined);
-  await client.end().catch(() => undefined);
+  await releaseRlsSuiteLock(client);
 }
 
 /** Puts the suite mark on each named role that exists. */
@@ -2150,6 +2141,44 @@ describe("BFS-9 Postgres row-level security", () => {
         ]);
         expect(rows).toHaveLength(0);
       }
+    });
+
+    it("BFS-9 AC7.13: a brainfs_app login moves the storage key of a GC-locked blob only", async () => {
+      const bytes = patternBytes(300_000, 970);
+      const sha = sha256Hex(bytes);
+      const su = superUrl(main, DB);
+      const row = async () =>
+        (
+          await sql(su, "SELECT storage_key, gc_locked_until FROM fs_blobs WHERE sha256 = $1", [
+            sha,
+          ])
+        )[0];
+      const rotate = (key: string) =>
+        withClient(tenantPinsUrl, (c) =>
+          c.query("SELECT app_rotate_gc_locked_blob($1, $2, $3, $4)", [
+            "outsider",
+            sha,
+            bytes.length,
+            key,
+          ]),
+        );
+      await (await open("kernos-rotate", tenantPinsUrl)).writeFile("live.bin", bytes);
+      const live = await row();
+      expect(live?.storage_key).toBeTruthy();
+      expect(live?.gc_locked_until).toBeNull();
+
+      await rotate("missing-key");
+      expect((await row())?.storage_key).toBe(live?.storage_key);
+      const reader = await open("kernos-rotate", tenantPinsUrl);
+      expect((await reader.readFile("live.bin")).equals(bytes)).toBe(true);
+
+      await sql(
+        su,
+        "UPDATE fs_blobs SET gc_locked_until = now() + interval '60 seconds' WHERE sha256 = $1",
+        [sha],
+      );
+      await rotate("fresh-key");
+      expect(await row()).toEqual({ storage_key: "fresh-key", gc_locked_until: null });
     });
   });
 

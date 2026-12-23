@@ -372,7 +372,8 @@ BEGIN
 END;
 $$;
 
--- Points a GC-locked object-tier blob at a freshly written storage key.
+-- Points a GC-locked object-tier blob at a freshly written storage key. A row that GC has not
+-- locked keeps its key: any caller can name any digest here.
 CREATE OR REPLACE FUNCTION _brainfs_definer_rotate_object_blob(
   p_workspace_id text,
   p_sha256 text,
@@ -388,7 +389,8 @@ BEGIN
   ON CONFLICT (sha256) DO UPDATE
   SET storage_key = EXCLUDED.storage_key,
       gc_locked_until = NULL,
-      pending_until = now() + interval '15 minutes';
+      pending_until = now() + interval '15 minutes'
+  WHERE fs_blobs.gc_locked_until IS NOT NULL;
 END;
 $$;
 

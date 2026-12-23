@@ -2052,7 +2052,8 @@ impl PostgresStore {
                          ON CONFLICT (sha256) DO UPDATE
                          SET storage_key = $3,
                              gc_locked_until = NULL,
-                             pending_until = now() + interval '15 minutes'",
+                             pending_until = now() + interval '15 minutes'
+                         WHERE fs_blobs.gc_locked_until IS NOT NULL",
                     )
                     .await
                     .map_err(|e| pg_err("prepare rotate blob failed", e))?;
