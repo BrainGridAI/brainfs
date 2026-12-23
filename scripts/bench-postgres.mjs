@@ -2210,8 +2210,9 @@ async function main() {
   }
 }
 
-// Run only as a script, so tests can import aggregateRuns and evaluateRegressionGate.
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Run only as a script, so tests can import aggregateRuns and evaluateRegressionGate. Node sets
+// import.meta.main for a path and for --entry-url alike, where argv[1] is a file URL.
+if (import.meta.main === true) {
   main().catch((err) => {
     process.stderr.write(`bench-postgres failed: ${err?.stack ?? err}\n`);
     process.exit(1);

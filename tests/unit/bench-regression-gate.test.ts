@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import * as bench from "../../scripts/bench-postgres.mjs";
 
@@ -410,5 +412,16 @@ describe("BFS-9 R5: the bench CLI refuses a gate input its mode would not use", 
     expect(
       check("--ab-baseline-root", dir, "--with-rls", "--assert-max-regression-pct", "30"),
     ).not.toThrow();
+  });
+
+  it("BFS-9 R5: the CLI runs its gate when started by path and by --entry-url", () => {
+    const script = fileURLToPath(new URL("../../scripts/bench-postgres.mjs", import.meta.url));
+    const missing = join(dir, "missing-entry.json");
+    const gate = ["--compare", missing, "--assert-max-regression-pct", "5"];
+    for (const entry of [[script], ["--no-warnings", "--entry-url", pathToFileURL(script).href]]) {
+      const run = spawnSync(process.execPath, [...entry, ...gate], { encoding: "utf8" });
+      expect(run.status, entry.join(" ")).toBe(1);
+      expect(run.stderr).toContain(`--compare baseline not found: ${missing}`);
+    }
   });
 });
