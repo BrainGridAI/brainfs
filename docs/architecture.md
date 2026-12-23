@@ -47,7 +47,7 @@ Timestamped SQL migrations define the storage engine. `migrate` records each one
 1. `migrations/20261206060000_brainfs_core.sql` creates `fs_workspaces`, `fs_blobs`, `fs_workspace_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_path_claims`, `fs_gateway_sessions`, and the `app_commit_fs_turn` PL/pgSQL function.
 2. `migrations/20261206060001_brainfs_search.sql` enables `vector` (`pgvector`) and creates `fs_chunks` with both a `GIN (tsv)` full-text index and an `HNSW (embedding vector_cosine_ops)` index when `withSearch: true` (or `brainfs migrate --with-search`) is run.
 3. `migrations/20261206221023_perf_bulk_ops.sql` and `migrations/20261207101551_blob_pins.sql` add the bulk read and write functions and the `fs_blob_pins` table.
-4. `migrations/20261207145518_workspace_rpcs.sql` (always applied) routes every store call through one `app_*` SQL function per operation and adds composite `(workspace_id, commit_id)` foreign keys.
+4. `migrations/20261207145518_workspace_rpcs.sql` (always applied) adds one `app_*` SQL function per store operation, which the store calls when row-level security is on, and adds composite `(workspace_id, commit_id)` foreign keys.
 5. `migrations/20261207145519_workspace_rls.sql` (only with `withRls: true` or `--with-rls`) enables row-level security.
 
 ### How `app_commit_fs_turn` serializes mutations
@@ -73,16 +73,22 @@ Every pin function takes its locks in one order: the workspace advisory lock (st
 
 ### Database-level tenant isolation and roles (opt-in `--with-rls`)
 
-Every tenant store method of `PostgresStore` and of the `dbAdapter` store calls one public `app_*` SQL function. The function calls `app_enter_workspace(workspace_id)`, which sets `app.workspace_id` with `set_config(..., true)` (`SET LOCAL` semantics), runs its query with explicit `workspace_id` predicates, and restores the caller's role and `app.workspace_id` before it returns. No tenant state stays on a pooled connection, so the model is safe behind transaction-mode poolers (PgBouncer, Supavisor, RDS Proxy).
+`PostgresStore` and the `dbAdapter` store read the RLS state of the database once and take one of two paths.
+
+- RLS off (the default): reads and writes run inline SQL with explicit `workspace_id` predicates, as before this change. The commit (`app_commit_fs_turn`, `app_stage_and_commit_fs_turn`), claim acquisition, pin (not the pinned-blob read) and `gcBlobs` calls run their `app_*` functions, and the commit stages, locks and recounts its blobs inline in that function. Each inline statement calls `_brainfs_inline_mode()`, which raises SQLSTATE `55000` after the RLS migration runs. A store that cached "RLS off" then switches to the RLS path and retries the call, so it never runs inline SQL on an RLS database.
+- RLS on: every tenant store method calls one public `app_*` SQL function. The function calls `app_enter_workspace(workspace_id)`, which sets `app.workspace_id` with `set_config(..., true)` (`SET LOCAL` semantics), runs its query with explicit `workspace_id` predicates, and restores the caller's role and `app.workspace_id` before it returns. No tenant state stays on a pooled connection, so the model is safe behind transaction-mode poolers (PgBouncer, Supavisor, RDS Proxy).
 
 The two modes:
 
 | | Default (`migrate: true`) | Opt-in (`withRls: true`, Postgres 16+) |
 |---|---|---|
+| Store calls | Inline SQL; commit, claim acquisition, pin (not the pinned-blob read) and `gcBlobs` calls run their `app_*` functions | One `app_*` function per call |
 | `app_*` functions | `SECURITY INVOKER`, run with the caller's own privileges | `SECURITY INVOKER`, and each one runs `SET LOCAL ROLE brainfs_app` |
 | 8 workspace tables (`fs_workspaces`, `fs_workspace_blobs`, `fs_files`, `fs_commits`, `fs_commit_changes`, `fs_path_claims`, `fs_gateway_sessions`, `fs_chunks`) | No row-level security | Policies `brainfs_workspace_isolation` (permissive) and `brainfs_workspace_isolation_strict` (restrictive): `workspace_id = current_setting('app.workspace_id')` for reads and writes. The restrictive policy keeps another permissive policy on the table from widening access. |
 | Global `fs_blobs` and `fs_blob_pins` | Caller's table privileges | No row-level security; every privilege outside `brainfs_admin` is revoked |
-| `_brainfs_definer_*` helpers (the only code that reads or writes `fs_blobs` and `fs_blob_pins`) | `SECURITY INVOKER` | `SECURITY DEFINER` owned by `brainfs_admin`, `EXECUTE` only for `brainfs_app` and `brainfs_admin`, pinned `search_path` |
+| `_brainfs_definer_*` helpers | `SECURITY INVOKER`; the commit does not call them | `SECURITY DEFINER` owned by `brainfs_admin`, `EXECUTE` only for `brainfs_app` and `brainfs_admin`, pinned `search_path`; the only code that reads or writes `fs_blobs` and `fs_blob_pins` |
+
+Cost. With RLS off, `W1` to `W9` in the `scripts/bench-postgres.mjs` A/B against the release before this change stay within 5%, or 40 us per SQL round trip. The single-file edit `W2` (about 1.5 ms) varies by up to 0.15 ms from run to run: in 4 runs it was 0.12 ms slower twice and 0.07 to 0.15 ms faster twice. With RLS on, each store call runs its `app_*` function: the RLS state check, `SET LOCAL ROLE`, `app.workspace_id` and, for blobs, a `SECURITY DEFINER` helper. In two RLS-on A/B runs (3 alternating rounds each, 5,000 files), the 100-file commit `W1` is 2.7 times faster, and `W6` (search index and queries) and `W8` (Mount Gateway commit and replay) stay within 6%. The other workloads pay a fixed cost per SQL round trip: `W7` (Mount Gateway reads) 50 to 72 us, `W3` (point reads) 99 to 111 us, and `W4` (listings) and `W5` (virtual shell) 109 to 239 us. The single-file edit `W2` takes 0.86 to 1.24 ms longer (+51% to +78%), and 8 concurrent agents (`W9`) take 15% to 18% longer. Search queries over 20,000 chunks (`S1` to `S3`) stay within 5%, but seeding and indexing those chunks takes 35.8 s against 13.5 s. In short, RLS on costs 0.1 to 0.25 ms per read round trip and about 1 ms per commit. The RLS-on budget is `max(30%, 250 us x SQL round trips, 1.5 ms)` on `W2` to `W9` and 5% on `W1` (`--with-rls --assert-max-regression-pct 30`).
 
 Roles under RLS:
 

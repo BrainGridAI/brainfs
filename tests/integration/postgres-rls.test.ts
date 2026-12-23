@@ -373,6 +373,7 @@ function pgAdapter(client: pg.Client) {
 
 async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
   const stats = { roundTrips: 0 };
+  const sqlTexts: string[] = [];
   const sockets = new Set<net.Socket>();
   const server = net.createServer({ noDelay: true }, (clientSock) => {
     const upstream = net.connect({ host: targetHost, port: targetPort, noDelay: true });
@@ -401,6 +402,13 @@ async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
         }
         if (buf.length < 1 + msgLen) break;
         if (tag === 0x51 || tag === 0x53) stats.roundTrips += 1;
+        // Parse carries "<name>\0<sql>\0", Query carries "<sql>\0".
+        if (tag === 0x50 || tag === 0x51) {
+          const body = buf.subarray(5, 1 + msgLen);
+          const start = tag === 0x50 ? body.indexOf(0) + 1 : 0;
+          const end = body.indexOf(0, start);
+          if (end > start) sqlTexts.push(body.subarray(start, end).toString("utf8"));
+        }
         buf = buf.subarray(1 + msgLen);
       }
     });
@@ -425,6 +433,8 @@ async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
   return {
     port,
     roundTrips: () => stats.roundTrips,
+    /** The SQL text of every Parse and simple Query message, in wire order. */
+    sqlTexts: () => [...sqlTexts],
     async close() {
       for (const s of sockets) s.destroy();
       await new Promise<void>((res) => server.close(() => res()));
@@ -2457,6 +2467,21 @@ describe("BFS-9 Postgres row-level security", () => {
         });
       }
 
+      // `args` are SQL literals for the statement's parameters, in `$n` order.
+      async function explainPrepared(
+        su: string,
+        statement: string,
+        args: string,
+        forceIndexOrder = false,
+      ): Promise<string> {
+        return withClient(su, async (c) => {
+          if (forceIndexOrder) await c.query("SET enable_sort = off");
+          await c.query(`PREPARE inline_q AS ${statement}`);
+          const res = await c.query(`EXPLAIN (FORMAT TEXT) EXECUTE inline_q(${args})`);
+          return res.rows.map((r) => String(r["QUERY PLAN"])).join("\n");
+        });
+      }
+
       const modes: Array<[string, boolean]> = [
         ["withRls: false (default)", false],
         ["withRls: true (RLS active)", true],
@@ -2512,6 +2537,81 @@ describe("BFS-9 Postgres row-level security", () => {
             expect(point.plans, point.plans).toContain("current_setting('app.workspace_id'");
           } else {
             expect(point.plans, point.plans).not.toContain("current_setting('app.workspace_id'");
+            const proxy = await startPgWireCounterProxy(main.host, main.port);
+            try {
+              const proxied = `postgresql://rls_migrator:${PW}@127.0.0.1:${proxy.port}/rls_plan_off`;
+              const fs = await BrainFs.open({
+                workspaceId: "kernos",
+                databaseUrl: proxied,
+                withSearch: true,
+              });
+              const scopedFs = await BrainFs.open({
+                workspaceId: "kernos",
+                databaseUrl: proxied,
+                withSearch: true,
+                readRoots: ["/dir_7"],
+              });
+              expect((await fs.readFile("dir_7/file_00007.md")).toString("utf8")).toBe("file 7\n");
+              expect(await fs.listFiles("dir_7")).toHaveLength(100);
+              expect((await fs.search("invoice", { limit: 10 })).length).toBeGreaterThan(0);
+              const emb = angleEmbedding(0.5);
+              expect(await fs.search("", { embedding: emb, limit: 10 })).toHaveLength(10);
+              const scopedHits = await scopedFs.search("", { embedding: emb, limit: 10 });
+              expect(scopedHits.length).toBeGreaterThan(0);
+              expect(scopedHits.every((h) => h.path.startsWith("dir_7/"))).toBe(true);
+            } finally {
+              await proxy.close();
+            }
+            // With RLS off the store runs inline SQL (Q5), so the statements it sent are explained
+            // with the values it bound. A search with limit 10 binds a candidate cap of 40.
+            const inline = proxy.sqlTexts().filter((s) => s.includes("_brainfs_inline_mode()"));
+            const sent = (needle: string): string => {
+              const text = inline.find((s) => s.includes(needle));
+              expect(text, `no inline statement with ${needle}`).toBeDefined();
+              return text ?? "";
+            };
+
+            const inlinePoint = await explainPrepared(
+              su,
+              sent("LEFT JOIN fs_blobs b"),
+              "'kernos', 'dir_7/file_00007.md'",
+            );
+            expect(inlinePoint, inlinePoint).toMatch(/fs_files_pkey|idx_fs_files_ws_path_pattern/);
+            expect(inlinePoint, inlinePoint).not.toContain("Seq Scan on fs_files");
+
+            const inlinePrefix = await explainPrepared(
+              su,
+              sent("path ~>=~ $3"),
+              "'kernos', 'dir_7', 'dir_7/', 'dir_70'",
+            );
+            expect(inlinePrefix, inlinePrefix).toMatch(
+              /fs_files_pkey|idx_fs_files_ws_path_pattern/,
+            );
+            expect(inlinePrefix, inlinePrefix).not.toContain("Seq Scan on fs_files");
+
+            const inlineFts = await explainPrepared(
+              su,
+              sent("websearch_to_tsquery"),
+              "'kernos', 'invoice', 40",
+            );
+            expect(inlineFts, inlineFts).toContain("idx_fs_chunks_ws_tsv");
+
+            const inlineUnscoped = await explainPrepared(
+              su,
+              sent("c.embedding <=> $2::text::vector ASC"),
+              `'kernos', '${q}', 40`,
+              true,
+            );
+            expect(inlineUnscoped, inlineUnscoped).toContain("idx_fs_chunks_embedding_hnsw");
+
+            const inlineScoped = await explainPrepared(
+              su,
+              sent("unnest($4::text[])"),
+              `'kernos', '${q}', 40, ARRAY['dir_7']`,
+              true,
+            );
+            expect(inlineScoped, inlineScoped).toContain("fs_chunks");
+            expect(inlineScoped, inlineScoped).not.toContain("idx_fs_chunks_embedding_hnsw");
           }
         });
       }
