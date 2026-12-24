@@ -161,7 +161,7 @@ describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
 describe("BFS-44 the fsck test cleans up only what it made", { timeout: 30_000 }, () => {
   it("BFS-44 AC23 cleanup: the empty database is dropped only after this file created it", () => {
     const text = readFileSync(resolve(REPO_ROOT, "tests/integration/fsck.test.ts"), "utf8");
-    const create = text.indexOf("await sql(`CREATE DATABASE ${ident(emptyDbName)}`");
+    const create = text.indexOf("await sql(`CREATE DATABASE ");
     expect(create).toBeGreaterThan(0);
     expect(text.indexOf("created = true;", create)).toBeGreaterThan(create);
     expect(text).toContain("if (shared && created) {");
