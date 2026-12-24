@@ -410,6 +410,29 @@ describe("BFS-44 J3: brainfs fsck checks one workspace", { timeout: 120_000 }, (
       expect(run.status).toBe(2);
       expect(run.stderr).toContain("no brainfs schema");
     });
+
+    // RR6 FND38: a column of an unexpected type is a query error with exit 2, never a panic.
+    it("BFS-44 AC23.7: a database whose fs_workspaces has a column of another type", async () => {
+      const shared = inject("brainfsTestPg");
+      if (!shared) throw new Error("no shared test Postgres");
+      const name = `brainfs_fsck_int4_${process.pid}_${randomBytes(6).toString("hex")}`;
+      await sql(`CREATE DATABASE ${ident(name)}`, [], shared.adminUrl);
+      try {
+        const url = withDatabase(shared.adminUrl, name);
+        await sql(
+          "CREATE TABLE fs_workspaces (workspace_id text, pruned_through_commit_id integer)",
+          [],
+          url,
+        );
+        await sql("INSERT INTO fs_workspaces VALUES ('kernos', 0)", [], url);
+        const run = runFsck(["--database-url", url, "--workspace", "kernos"]);
+        expect(run.stderr).not.toContain("panicked");
+        expect(run.stderr).toContain("fsck query failed: column pruned_through_commit_id");
+        expect(run.status).toBe(2);
+      } finally {
+        await sql(`DROP DATABASE IF EXISTS ${ident(name)} WITH (FORCE)`, [], shared.adminUrl);
+      }
+    });
   });
 
   it("BFS-44 AC21: the gateway has no fsck route", async () => {
