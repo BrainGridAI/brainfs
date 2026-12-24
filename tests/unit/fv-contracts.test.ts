@@ -99,3 +99,13 @@ describe("BFS-44 the added test files bound their own time", { timeout: 30_000 }
     }
   });
 });
+
+// RR1 FND5: the shrink limit of a seeded bug counts the whole counterexample, prelude included.
+describe("BFS-44 the shrink limit of the seeded bugs", { timeout: 30_000 }, () => {
+  it("BFS-44 AC11 shrink: the limit and the report use every operation of the counterexample", () => {
+    const text = readFileSync(resolve(REPO_ROOT, "tests/integration/seeded-bugs.test.ts"), "utf8");
+    expect(text).not.toMatch(/ops\.slice\(PRELUDE_LENGTH\)/);
+    expect(text).toMatch(/expect\(v\?\.ops\.length \?\? 0, `\$\{m\.id\} shrinks`\)/);
+    expect(text).toMatch(/\$\{v\.ops\.map\(showOp\)\.join\("; "\)\}/);
+  });
+});
