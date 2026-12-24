@@ -190,9 +190,8 @@ describe("BFS-44 R6 every seeded bug is found", () => {
     expect(missed, "every seeded bug is found").toEqual([]);
     for (const m of MUTANTS) {
       const v = verdicts.get(m.id);
-      expect(v?.ops.slice(PRELUDE_LENGTH).length ?? 0, `${m.id} shrinks`).toBeLessThanOrEqual(
-        MAX_SHRUNK_OPS,
-      );
+      // RR1 FND5: the limit counts the whole counterexample, the 4-operation prelude included.
+      expect(v?.ops.length ?? 0, `${m.id} shrinks`).toBeLessThanOrEqual(MAX_SHRUNK_OPS);
     }
   }, 900_000);
 });
