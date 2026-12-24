@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { BrainFs, type BrainFsObjectStore, BrainFsSdkError } from "@braingrid/brainfs";
 import { createGatewayHandler } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fsckEveryWorkspace, runFsck } from "./helpers/fsck.js";
 import {
   DOCKER_ENV,
   dropTestDatabase,
@@ -155,6 +156,8 @@ async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
 
 let databaseUrl = "";
 let testDb: TestDatabase | null = null;
+/** BFS-44 AC13.1: the workspace of the 32-agent chaos test, checked by fsck at the end. */
+let chaosWorkspaceId: string | null = null;
 
 function querySqlLines(sql: string): string[] {
   if (!testDb) {
@@ -851,6 +854,7 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
 
   it("survives 32-agent concurrent CAS/checkpoint/idempotency/quota/GC chaos with exact SQL used_bytes and ref_count invariants", async () => {
     const wsChaos = `kernos-chaos-${randomUUID().slice(0, 8)}`;
+    chaosWorkspaceId = wsChaos;
     const wsIdemp = `kernos-idemp-${randomUUID().slice(0, 8)}`;
     const wsSibling = `kernos-sibling-${randomUUID().slice(0, 8)}`;
     const objStore = new InMemoryTestObjectStore();
@@ -1134,5 +1138,21 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     } finally {
       rmSync(tmpOutDir, { recursive: true, force: true });
     }
+  });
+
+  it("BFS-44 AC13.1: fsck of the chaos workspace after the 32-agent chaos test", () => {
+    if (!testDb || !chaosWorkspaceId) throw new Error("the chaos test did not run");
+    const run = runFsck(["--database-url", testDb.url, "--workspace", chaosWorkspaceId]);
+    expect(run.stdout.trim(), run.stderr).toBe(
+      `${chaosWorkspaceId}: 8 invariants checked, 0 broken`,
+    );
+    expect(run.status).toBe(0);
+  });
+
+  it("BFS-44 AC16.1: fsck runs on every workspace that perf-and-battle.test.ts keeps", async () => {
+    if (!testDb || !chaosWorkspaceId) throw new Error("the chaos test did not run");
+    const { checked, failures } = await fsckEveryWorkspace(testDb.url, [chaosWorkspaceId]);
+    expect(checked.length).toBeGreaterThan(0);
+    expect(failures).toEqual([]);
   });
 });

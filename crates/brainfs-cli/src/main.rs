@@ -152,6 +152,12 @@ enum Commands {
         with_search: bool,
     },
 
+    /// Check the stored invariants of one workspace (exit 0 clean, 1 broken, 2 cannot check)
+    Fsck {
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show rename-aware commit history for a file
     Log {
         path: String,
@@ -467,6 +473,45 @@ fn require_db_url(cli_db: &Option<String>) -> Result<String, String> {
         "missing Postgres URL: pass --database-url or set BRAINFS_DATABASE_URL / DATABASE_URL"
             .to_string(),
     )
+}
+
+/// `brainfs fsck`: 0 when no invariant is broken, 1 when one is, 2 when it cannot check.
+async fn run_fsck(db_url: &Option<String>, workspace: &Option<String>, as_json: bool) -> u8 {
+    let url = match require_db_url(db_url) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("brainfs: {e}");
+            return 2;
+        }
+    };
+    let Some(ws) = workspace.clone().filter(|w| !w.trim().is_empty()) else {
+        eprintln!("brainfs: missing --workspace (or BRAINFS_WORKSPACE)");
+        return 2;
+    };
+    let report = match brainfs_core::fsck::check_workspace(&url, &ws).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("brainfs: {e}");
+            return 2;
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "{}: {} invariants checked, {} broken",
+            report.workspace_id,
+            report.checked.len(),
+            report.broken.len()
+        );
+        for b in &report.broken {
+            println!("  {}: {}", b.id, b.rule);
+            for row in &b.rows {
+                println!("    {row}");
+            }
+        }
+    }
+    if report.ok { 0 } else { 1 }
 }
 
 fn require_gateway_client(
@@ -903,6 +948,8 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             );
             Ok(0)
         }
+
+        Commands::Fsck { json: as_json } => Ok(run_fsck(&db_url_opt, &ws_opt, as_json).await),
 
         Commands::Log {
             path,

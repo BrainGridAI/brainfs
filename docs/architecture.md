@@ -36,7 +36,7 @@ flowchart LR
 | `crates/brainfs-shell` | Turn-scoped virtual Bash (`everruns/bashkit`) with native Rust `rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`, K5 execution limits, and `0555` projected tool shims. |
 | `crates/brainfs-gateway` | Stateless Axum/Fetch HTTP + SSE Mount Gateway, HMAC-SHA256 bearer + rolling refresh tokens, `fs_gateway_sessions` revocation check, ranged blob reads, and `Last-Event-ID` commit replay. |
 | `crates/brainfs-mount` | OS-independent mount VFS engine (`cache.rs`, `budget.rs`, open-fd snapshots, cancellation-safe singleflight hydration, xattrs, `.brainfsignore`), plus `fuse_linux.rs`, `nfs_macos.rs`, and `sync_watch.rs`. |
-| `crates/brainfs-cli` | Standalone `brainfs` binary (`migrate`, `serve`, `token`, `ls`, `tree`, `cat`, `push`, `pull`, `mv`, `log`, `diff`, `restore`, `index`, `search`, `exec`, `mount`, `sync`, `flush`, `status`, `unmount`). |
+| `crates/brainfs-cli` | Standalone `brainfs` binary (`migrate`, `serve`, `token`, `ls`, `tree`, `cat`, `push`, `pull`, `mv`, `log`, `diff`, `restore`, `index`, `search`, `exec`, `mount`, `sync`, `flush`, `status`, `unmount`, `fsck`). |
 
 Every network client in the workspace compiles against `rustls`. `Cargo.lock` contains zero occurrences of `openssl-sys` or `native-tls`, so `cargo zigbuild --release --target x86_64-unknown-linux-musl` produces a single self-contained Linux binary.
 

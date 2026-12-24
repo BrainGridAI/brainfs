@@ -65,6 +65,38 @@ Linux arm64 has no CLI asset yet: build it with
 - `brainfs search <QUERY> [--limit 10] [--hybrid] [--json]`: runs Reciprocal Rank Fusion (`k = 60`) over full-text `tsvector` and `pgvector` chunks.
 - `brainfs exec <COMMAND> [--commit] [-m <MSG>]`: executes a command inside the pure-Rust virtual Bash shell (`rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`).
 
+### Check a workspace
+
+`brainfs fsck [--json]` checks the stored invariants of one workspace. It needs `--database-url`
+and `--workspace` (or `BRAINFS_DATABASE_URL` and `BRAINFS_WORKSPACE`). It runs one read-only
+transaction, reads only the named workspace and the blobs its rows name, and writes nothing.
+
+| Invariant | Rule |
+|---|---|
+| `I1-used-bytes` | `used_bytes` equals the sum of the file sizes |
+| `I2-quota` | `used_bytes` never exceeds `max_bytes` |
+| `I3-head` | `head_commit_id` is the newest commit of the workspace |
+| `I4-blob-present` | every file names a blob that exists, has the same size, and whose inline bytes hash to its digest |
+| `I5-ref-count` | a blob's `ref_count` equals its file rows plus change rows plus pin rows |
+| `I6-file-or-directory` | no path is a file and a directory at the same time |
+| `I7-state-equals-history` | each file equals the newest change of its path, and a path whose newest change is not a delete has a file |
+| `I8-hash-chain` | each change names, as previous content, the content its path (or its rename source) held before |
+
+I7 and I8 read the history after the last `gcBlobs` prune only, and skip a step the history
+cannot prove (a rename row can be a move or a copy).
+
+```
+$ brainfs fsck --workspace kernos
+kernos: 8 invariants checked, 1 broken
+  I1-used-bytes: fs_workspaces.used_bytes equals the sum of the file sizes
+```
+
+`--json` prints `workspaceId`, `ok`, `checked` and `broken` (each with `id`, `rule` and up to 3
+sample `rows`). Exit codes: `0` no invariant is broken, `1` one or more are broken, `2` fsck
+cannot check (no database URL, no workspace, an unknown workspace, no brainfs schema, or a failed
+connection). With row-level security on, the login must be able to assume `brainfs_admin`
+(`GRANT brainfs_admin TO <login> WITH INHERIT FALSE, SET TRUE;`), as for `gcBlobs`.
+
 ### OS mounts and unprivileged directory sync
 
 ```sh

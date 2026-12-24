@@ -49,6 +49,8 @@ bundled app (Next.js, webpack), keep `@braingrid/brainfs` external, for example 
 `serverExternalPackages`, so the native package is not dropped from the build. Each GitHub
 release attaches the static `brainfs` CLI for Linux x64 and macOS, with a `SHA256SUMS` file: see
 [CLI reference](docs/cli.md#install).
+After a load test, `brainfs fsck --workspace <id>` checks that the byte count, the blobs
+and the history of a workspace agree with its files ([CLI reference](docs/cli.md#check-a-workspace)).
 
 ### 2. Commit an atomic turn and run virtual Bash on the host
 
