@@ -273,6 +273,75 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     expect(await judgeFind(details, async () => {})).toMatchObject({ found: true });
   });
 
+  // RR3 FND28: a commit id, head or parent that the model's ids do not map to is found.
+  it("BFS-44 AC1.8: a wrong commit id, head or parent is found", async () => {
+    const ops: Op[] = [...prelude(false)];
+    const wrongId = await alteredStore("kernos-rr3-fnd28-id", (_w, out) => ({
+      ...out,
+      commitId: 999,
+      headCommitId: 999,
+    }));
+    await expect(runAgainstModel(wrongId, ops)).rejects.toThrow(
+      /headCommitId: the model's head maps to 999, the store has/,
+    );
+    const wrongParent = await alteredStore("kernos-rr3-fnd28-parent", (_w, out) => ({
+      ...out,
+      parentCommitId: 999,
+    }));
+    await expect(runAgainstModel(wrongParent, ops)).rejects.toThrow(/returned parent 999/);
+  });
+
+  // RR3 FND29: two claims that come back with one id are found.
+  it("BFS-44 AC1.9: two claims with the same claim id are found", async () => {
+    const real = await BrainFs.open({ workspaceId: "kernos-rr3-fnd29", maxBytes: QUOTA_BYTES });
+    const fs = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "claimPaths") {
+          return async (...args: Parameters<BrainFs["claimPaths"]>) =>
+            (await target.claimPaths(...args)).map((c) => ({ ...c, claimId: "same" }));
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "claim", session: 0, pattern: "a*" },
+      { kind: "claim", session: 0, pattern: "c" },
+    ];
+    await expect(runAgainstModel(fs, ops)).rejects.toThrow(
+      /claim id same was already given to an earlier claim/,
+    );
+  });
+
+  // RR3 FND27: docs/sdk.md says a checkpointed path the turn does not change again is not
+  // checked by the final commit; the store and the model agree.
+  it("BFS-44 AC1.10: a checkpointed path the turn leaves alone is not checked at the final commit", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos-rr3-fnd27", maxBytes: QUOTA_BYTES });
+    const t1 = fs.beginTurn({ sessionId: "s1", turnId: "t1" });
+    await t1.writeFile("a", "one");
+    await t1.checkpoint(true);
+    const t2 = fs.beginTurn({ sessionId: "s2", turnId: "t2" });
+    await t2.writeFile("a", "two");
+    await t2.commit("t2");
+    await t1.writeFile("b", "bee");
+    await t1.commit("t1");
+    expect(await fs.readText("a")).toBe("two");
+    expect(await fs.readText("b")).toBe("bee");
+    await runAgainstModel(
+      await BrainFs.open({ workspaceId: "kernos-rr3-fnd27-model", maxBytes: QUOTA_BYTES }),
+      [
+        ...prelude(false),
+        { kind: "write", session: 0, path: "e", content: "x", expect: "none" },
+        { kind: "checkpoint", session: 0 },
+        { kind: "write", session: 1, path: "e", content: "y", expect: "none" },
+        { kind: "commit", session: 1 },
+        { kind: "write", session: 0, path: "c", content: "z", expect: "none" },
+        { kind: "commit", session: 0 },
+      ],
+    );
+  });
+
   const envCases: ReadonlyArray<{
     label: string;
     env: Record<string, string>;
@@ -280,7 +349,7 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     runs?: number;
     error?: string;
   }> = [
-    { label: "FV_SEED and FV_RUNS unset", env: {}, seed: DEFAULT_SEED },
+    { label: "FV_SEED and FV_RUNS unset", env: {}, seed: 20261224 },
     { label: "FV_SEED 7 and FV_RUNS 12", env: { FV_SEED: "7", FV_RUNS: "12" }, seed: 7, runs: 12 },
     {
       label: "FV_SEED 0x10",
@@ -308,9 +377,10 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
       const cfg = readFvConfig(c.env);
       expect(cfg.seed).toBe(c.seed);
       const runs = c.runs;
+      // RR3 FND32: the plan's numbers, written out, so a changed constant fails here.
       expect(cfg.runs).toEqual(
         runs === undefined
-          ? K1_RUNS
+          ? { memory: 150, dbAdapter: 150, databaseUrl: 40, rls: 40 }
           : { memory: runs, dbAdapter: runs, databaseUrl: runs, rls: runs },
       );
     });

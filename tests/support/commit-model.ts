@@ -877,8 +877,9 @@ export async function runAgainstModel(
     if (out.headCommitId !== out.commitId) {
       fail(`${showOp(op)}: ${what} returned head ${out.headCommitId} and commit ${out.commitId}`);
     }
+    // RR3 FND28: the parent maps too, the empty workspace's 0 included.
     const parent = realIdOf.get(want.parentCommitId);
-    if (parent !== undefined && want.parentCommitId > 0 && out.parentCommitId !== parent) {
+    if (out.parentCommitId !== parent) {
       fail(
         `${showOp(op)}: ${what} returned parent ${out.parentCommitId}, the model's maps to ${parent}`,
       );
@@ -978,6 +979,12 @@ export async function runAgainstModel(
       try {
         const made = await fs.claimPaths(sessionId, [op.pattern], CLAIM_TTL_SECS);
         got = made.map((c) => `ok ${c.pattern} ${c.sessionId}`).join(",");
+        // RR3 FND29: a new claim gets an id no earlier claim had.
+        for (const c of made) {
+          if (claims.some((held) => held.realId === c.claimId)) {
+            fail(`${showOp(op)}: claim id ${c.claimId} was already given to an earlier claim`);
+          }
+        }
         if (want.claim && made[0]) {
           claims.push({ realId: made[0].claimId, modelId: want.claim.id, session: sessionId });
         }
@@ -1033,6 +1040,11 @@ export async function runAgainstModel(
     const stat = await fs.stat();
     if (stat.usedBytes !== server.usedBytes) {
       fail(`usedBytes: the model has ${server.usedBytes}, the store has ${stat.usedBytes}`);
+    }
+    // RR3 FND28: the stored head is the commit the model's head maps to.
+    const head = realIdOf.get(server.head);
+    if (stat.headCommitId !== head) {
+      fail(`headCommitId: the model's head maps to ${head}, the store has ${stat.headCommitId}`);
     }
     // RR1 FND10: the bytes of every regular file, after every operation, in one read.
     const regular = [...server.files].filter(([, f]) => f.symlink === null);

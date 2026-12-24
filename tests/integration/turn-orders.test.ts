@@ -130,7 +130,16 @@ async function exercise(
     count: await observer.readText("count"),
     paths: (await observer.listFiles()).map((f) => f.path).sort(),
     receipts: await Promise.all(
-      actors.map((actor) => observer.readText(`receipt-${actor}`).catch(() => undefined)),
+      // RR3 FND30: only not_found means no receipt; any other error fails the case.
+      actors.map((actor) =>
+        observer.readText(`receipt-${actor}`).then(
+          (text) => text,
+          (err: unknown) => {
+            if (codeOf(err) === "not_found") return undefined;
+            throw err;
+          },
+        ),
+      ),
     ),
     revisions: (await observer.fileHistory("count", 10)).length,
   };
@@ -176,6 +185,8 @@ describe("BFS-44 R3 two writers, every order", { timeout: 120_000 }, () => {
         actors.map((actor, i) => (outcomes[i] === "ok" ? actor : undefined)),
       );
       expect(receipts, order).toEqual(serialModel(order).receipts);
+      // RR3 FND31: these workspaces end with fsck too.
+      expectClean(ws);
     }
   });
 
@@ -188,6 +199,8 @@ describe("BFS-44 R3 two writers, every order", { timeout: 120_000 }, () => {
       paths: ["count", "receipt-A", "receipt-B"],
     });
     expect(actual).not.toEqual(serialModel("ABAB"));
+    // The lost increment is a protocol misuse, not damage: fsck stays clean.
+    expectClean("kernos-ac5-control");
   });
 
   it("BFS-44 AC6: two parallel commits on their own handles give one serial result", async () => {

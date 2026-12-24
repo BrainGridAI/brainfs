@@ -51,12 +51,28 @@ export function runFsck(args: string[], env: Record<string, string | undefined> 
 
 /** Runs fsck on one workspace; returns the broken invariant lines, or throws when it cannot check. */
 export function fsckWorkspace(databaseUrl: string, workspaceId: string): string[] {
-  const run = runFsck(["--database-url", databaseUrl, "--workspace", workspaceId, "--json"]);
+  return brokenLines(
+    workspaceId,
+    runFsck(["--database-url", databaseUrl, "--workspace", workspaceId, "--json"]),
+  );
+}
+
+/**
+ * The broken invariant lines of one fsck run. The exit status and the report must agree: 0 with
+ * no broken invariant, 1 with at least one (RR3 FND25). Anything else is an error of the check.
+ */
+export function brokenLines(workspaceId: string, run: FsckRun): string[] {
   if (run.status !== 0 && run.status !== 1) {
     throw new Error(`brainfs fsck of ${workspaceId} exited ${run.status}: ${run.stderr.trim()}`);
   }
   if (!run.report) throw new Error(`brainfs fsck of ${workspaceId} printed no report`);
-  return run.report.broken.map((b) => `${b.id} (${b.rule}): ${JSON.stringify(b.rows)}`);
+  const broken = run.report.broken;
+  if ((run.status === 1) !== broken.length > 0 || run.report.ok !== (broken.length === 0)) {
+    throw new Error(
+      `brainfs fsck of ${workspaceId} exited ${run.status} with ok ${run.report.ok} and ${broken.length} broken invariants`,
+    );
+  }
+  return broken.map((b) => `${b.id} (${b.rule}): ${JSON.stringify(b.rows)}`);
 }
 
 /**

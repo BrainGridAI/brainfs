@@ -160,16 +160,27 @@ function migrationFiles(): string[] {
 
 /** The active definition of `fn`: the last migration by file name that defines it. */
 export function activeDefinition(fn: string): { file: string; text: string } {
-  const start = `CREATE OR REPLACE FUNCTION ${fn}(`;
+  return lastDefinition(
+    fn,
+    migrationFiles().map((file) => ({ file, sql: readFileSync(join(MIGRATIONS, file), "utf8") })),
+  );
+}
+
+/**
+ * The last definition of `fn` in `sources`, in order. A definition starts at the beginning of a
+ * line, so a header inside a `--` comment is not one (RR3 FND26).
+ */
+export function lastDefinition(
+  fn: string,
+  sources: ReadonlyArray<{ file: string; sql: string }>,
+): { file: string; text: string } {
+  const header = new RegExp(`^CREATE OR REPLACE FUNCTION ${fn}\\(`, "gm");
   let found: { file: string; text: string } | null = null;
-  for (const file of migrationFiles()) {
-    const sql = readFileSync(join(MIGRATIONS, file), "utf8");
-    let at = sql.indexOf(start);
-    while (at >= 0) {
-      const end = sql.indexOf("\n$$;", at);
+  for (const { file, sql } of sources) {
+    for (const m of sql.matchAll(header)) {
+      const end = sql.indexOf("\n$$;", m.index);
       if (end < 0) throw new Error(`${file}: the definition of ${fn} has no closing $$;`);
-      found = { file, text: sql.slice(at, end + "\n$$;".length) };
-      at = sql.indexOf(start, end);
+      found = { file, text: sql.slice(m.index, end + "\n$$;".length) };
     }
   }
   if (!found) throw new Error(`no migration defines ${fn}`);

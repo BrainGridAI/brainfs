@@ -122,7 +122,7 @@ A turn checks each path it changes at commit time:
 
 `renameFile(from, to)` moves the content of `from` to `to` at commit time. With `copySource: true`, `from` stays. With `expectedTargetHash`, `to` must hold that hash (or not exist for `null`). The commit fails with `not_found` when another turn deleted `from` first, and with `cas_conflict` when another turn changed `from` after this turn read it.
 
-`checkpoint(true)` commits what the turn has buffered so far, and other turns see it at once. The turn stays open: its later changes expect the content the checkpoint wrote, so the final `commit()` fails with `cas_conflict` when another turn changed one of those paths after the checkpoint. A refused final commit does not undo a checkpoint.
+`checkpoint(true)` commits what the turn has buffered so far, and other turns see it at once. The turn stays open: a later change to a checkpointed path expects the content the checkpoint wrote, so the final `commit()` fails with `cas_conflict` when another turn changed that path after the checkpoint. A checkpointed path that the turn does not change again is not checked: the other turn's change stands. A refused final commit does not undo a checkpoint.
 
 A dropped reply is safe to retry. Call `commit()` again on the same turn object, or begin a new turn with the same `(sessionId, turnId)`, the same changes and the same commit message: brainfs returns the first `commitId` with `idempotent: true` and applies nothing twice. A retry with other changes or another message fails with `invalid_argument`.
 

@@ -109,3 +109,48 @@ describe("BFS-44 the shrink limit of the seeded bugs", { timeout: 30_000 }, () =
     expect(text).toMatch(/\$\{v\.ops\.map\(showOp\)\.join\("; "\)\}/);
   });
 });
+
+// RR3 FND25 and FND26: helpers of the Postgres tests that need no database.
+describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
+  it("BFS-44 AC16 helper: an fsck exit that disagrees with its report is an error", async () => {
+    const { brokenLines } = await import("../integration/helpers/fsck.js");
+    const report = (ok: boolean, broken: { id: string; rule: string; rows: [] }[]) => ({
+      workspaceId: "kernos",
+      ok,
+      checked: [],
+      broken,
+    });
+    const run = (status: number, r: ReturnType<typeof report>) => ({
+      status,
+      stdout: "",
+      stderr: "",
+      report: r,
+    });
+    expect(brokenLines("kernos", run(0, report(true, [])))).toEqual([]);
+    expect(() => brokenLines("kernos", run(1, report(false, [])))).toThrow(
+      /exited 1 with ok false and 0 broken/,
+    );
+    expect(() =>
+      brokenLines("kernos", run(0, report(true, [{ id: "I1", rule: "r", rows: [] }]))),
+    ).toThrow(/exited 0/);
+    expect(
+      brokenLines("kernos", run(1, report(false, [{ id: "I1", rule: "r", rows: [] }]))),
+    ).toHaveLength(1);
+  });
+
+  it("BFS-44 AC11 definition: a commented function header is not a definition", async () => {
+    const { lastDefinition } = await import("../integration/helpers/sql-mutants.js");
+    const real =
+      "CREATE OR REPLACE FUNCTION f(x int)\nRETURNS int AS $$\nBEGIN RETURN x; END;\n$$;";
+    const comment = "-- CREATE OR REPLACE FUNCTION f(\n-- old body\n$$;";
+    expect(
+      lastDefinition("f", [
+        { file: "1.sql", sql: real },
+        { file: "2.sql", sql: comment },
+      ]),
+    ).toEqual({
+      file: "1.sql",
+      text: real,
+    });
+  });
+});
