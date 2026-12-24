@@ -530,20 +530,25 @@ fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
     let mut broken = Vec::new();
     replay(changes, pruned, |c, r| {
         let mut before = r.get(c.path.as_str());
+        // A rename has a source, so `COALESCE(destination, source)` is never empty (RR3 FND24).
         if c.kind == "rename"
             && let Some(from) = c.previous_path.as_deref()
-            && let Held::Known {
-                absent_ok: true,
-                shas,
-            } = &before
         {
-            before = match r.get(from) {
-                Held::Unknown => Held::Unknown,
-                Held::Known {
-                    absent_ok,
-                    shas: source,
-                } => Held::Known {
-                    absent_ok,
+            before = match (before, r.get(from)) {
+                (Held::Unknown, _) => Held::Unknown,
+                (
+                    Held::Known {
+                        absent_ok: false,
+                        shas,
+                    },
+                    _,
+                ) => Held::Known {
+                    absent_ok: false,
+                    shas,
+                },
+                (Held::Known { .. }, Held::Unknown) => Held::Unknown,
+                (Held::Known { shas, .. }, Held::Known { shas: source, .. }) => Held::Known {
+                    absent_ok: false,
                     shas: shas.union(&source).cloned().collect(),
                 },
             };
@@ -675,6 +680,26 @@ mod tests {
         assert!(state_equals_history(&files, &changes, false).is_empty());
         let mut bad = changes.clone();
         bad[3].previous_sha256 = Some("C".to_string());
+        assert_eq!(hash_chain(&bad, false).len(), 1);
+    }
+
+    #[test]
+    fn bfs_44_i8_a_rename_row_always_names_a_previous_digest() {
+        // RR3 FND24: `x` = A, copy `x` to `y`, then move `x` to a new `z`. A rename row with no
+        // previous digest is broken, though the copy left `x` possibly empty.
+        let rename = |id, to: &str, from: &str, prev: Option<&str>| {
+            let mut c = ch(id, to, "rename", Some("A"), prev);
+            c.previous_path = Some(from.to_string());
+            c
+        };
+        let ok = vec![
+            ch(1, "x", "write", Some("A"), None),
+            rename(2, "y", "x", Some("A")),
+            rename(3, "z", "x", Some("A")),
+        ];
+        assert!(hash_chain(&ok, false).is_empty());
+        let mut bad = ok.clone();
+        bad[2].previous_sha256 = None;
         assert_eq!(hash_chain(&bad, false).len(), 1);
     }
 
