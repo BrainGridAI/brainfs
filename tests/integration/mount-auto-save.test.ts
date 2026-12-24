@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { BrainFs, type ProjectionRegistration } from "@braingrid/brainfs";
 import { createGatewayHandler, mintGatewayToken } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fsckEveryWorkspace } from "./helpers/fsck.js";
 import { PausableTcpProxy } from "./helpers/pausable-tcp-proxy.js";
 import {
   DOCKER_ENV,
@@ -1444,4 +1445,13 @@ describe.each(harnesses)("BFS-17 background saves on $label", (h) => {
       expect(hostWrites).toBe(0);
     });
   });
+});
+
+describe("BFS-44 the mount save tests end with fsck", () => {
+  it("BFS-44 AC16.3: fsck runs on every workspace that mount-auto-save.test.ts keeps", async () => {
+    if (!databaseUrl) throw new Error("the file's database did not start");
+    const { checked, failures } = await fsckEveryWorkspace(databaseUrl);
+    expect(checked.length).toBeGreaterThan(0);
+    expect(failures).toEqual([]);
+  }, 300_000);
 });

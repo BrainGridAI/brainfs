@@ -42,6 +42,7 @@ describe("BFS-9 guard: the RLS suite is safe on a shared server", () => {
     const lockers = files.filter((f) => read(`tests/integration/${f}`).includes(`"--with-rls"`));
     expect(lockers).toEqual(
       expect.arrayContaining([
+        "commit-model-rls.test.ts",
         "commit-rls-branches.test.ts",
         "postgres-rls.test.ts",
         "rls-switch-stale-store.test.ts",

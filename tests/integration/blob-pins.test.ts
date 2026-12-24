@@ -12,6 +12,7 @@ import {
 import { createGatewayHandler, type GatewayFetchHandler } from "@braingrid/brainfs/gateway";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fsckEveryWorkspace } from "./helpers/fsck.js";
 import {
   dropTestDatabase,
   startTestPostgresContainer,
@@ -1726,5 +1727,12 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
       expect(commands).toContain("migrate");
       expect(commands.filter((name) => name.toLowerCase().includes("pin"))).toEqual([]);
     }, 900_000);
+  });
+
+  it("BFS-44 AC16.2: fsck runs on every workspace that blob-pins.test.ts keeps", async () => {
+    if (!databaseUrl) throw new Error("the file's database did not start");
+    const { checked, failures } = await fsckEveryWorkspace(databaseUrl, ["bootstrap-pins"]);
+    expect(checked.length).toBeGreaterThan(0);
+    expect(failures).toEqual([]);
   });
 });

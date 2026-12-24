@@ -1,4 +1,5 @@
 pub mod claims;
+pub mod fsck;
 pub mod history;
 pub mod pins;
 pub mod projection;
