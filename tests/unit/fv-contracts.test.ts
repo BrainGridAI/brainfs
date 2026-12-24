@@ -87,3 +87,15 @@ describe("BFS-44 the replay rule in docs/sdk.md", { timeout: 30_000 }, () => {
     expect(line).toContain("A retry with other changes or another message fails with");
   });
 });
+
+// RR1 FND7 and FND14: every describe block of these files states its own timeout.
+describe("BFS-44 the added test files bound their own time", { timeout: 30_000 }, () => {
+  it("BFS-44 AC24 timeouts: each describe of fsck.test.ts and fv-contracts.test.ts sets a timeout", () => {
+    for (const rel of ["tests/integration/fsck.test.ts", "tests/unit/fv-contracts.test.ts"]) {
+      const text = readFileSync(resolve(REPO_ROOT, rel), "utf8");
+      const blocks = text.split("\n").filter((l) => /^\s*describe\(/.test(l));
+      expect(blocks.length, `${rel} has describe blocks`).toBeGreaterThan(0);
+      for (const b of blocks) expect(b, rel).toMatch(/\{ timeout: [0-9_]+ \}, \(\) => \{$/);
+    }
+  });
+});
