@@ -407,3 +407,49 @@ const credentials = await mintGatewayToken({
   maxSessionSecs: 86_400,
 });
 ```
+
+## Testing your application (`@braingrid/brainfs/testing`)
+
+The testing subpath gives your tests the same checks that brainfs runs on itself. It adds no
+runtime dependency: `runModel` needs `fast-check` (`pnpm add -D fast-check`), and the other
+exports work without it.
+
+| Export | What it does |
+|---|---|
+| `runModel({ open, runs?, seed?, maxOps?, path? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. |
+| `recordHistory(fs)` | Wraps a handle. Each `readFile`, `readFiles`, `writeFile`, `deleteFile`, `renameFile`, `writeSymlink`, `checkpoint` and `commit` on it and on its turns becomes one event, with its start (`seq`) and end (`done`) on one counter. |
+| `checkHistory(events)` | Reports a lost write: a read that started after a write was acknowledged and returns an older version. A read that overlaps the acknowledgement may see either version. An acknowledged write that no read sees is listed as `unread`. |
+| `faultyDbAdapter(inner, plan)` | Wraps a `dbAdapter`: `commit:before` fails the commit before it is sent, `commit:reply` runs it and loses the reply, `commit:socket` closes the socket after the statement is written (needs a `pg.Pool`). |
+| `faultyObjectStore(inner, plan)` | Wraps an `objectStore`: `object:put` fails a put, `object:put-slow` makes a put take 2 s, `object:delete` fails a delete in `gcBlobs`. |
+| `fsck({ databaseUrl, workspaceId })` | Checks the byte count, the blobs and the history of one workspace, and returns the report of `brainfs fsck --json`. It takes a database URL only, never a gateway token or an adapter. |
+
+A plan is `{ at: "<point>", times? }` for a fixed point, `{ at: null }` for no fault, or
+`{ seed }` for a seeded fault at any point. The plan is read on each call, so a test can change it
+between steps.
+
+```ts
+import { BrainFs } from "@braingrid/brainfs";
+import { checkHistory, fsck, recordHistory, runModel } from "@braingrid/brainfs/testing";
+
+const databaseUrl = process.env.DATABASE_URL!;
+
+// 1. The commit rules hold on your store.
+const report = await runModel({
+  open: (workspaceId) => BrainFs.open({ workspaceId, databaseUrl, maxBytes: 64 }),
+  runs: 20,
+});
+if (!report.ok) throw new Error(JSON.stringify(report.failure, null, 2));
+
+// 2. Your application never reads an acknowledged write as lost.
+const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos", databaseUrl }));
+await runYourApplication(fs);
+const verdict = checkHistory(history());
+if (!verdict.ok) throw new Error(JSON.stringify(verdict.lost, null, 2));
+
+// 3. The workspace accounting agrees with the files.
+const audit = await fsck({ databaseUrl, workspaceId: "kernos" });
+if (!audit.ok) throw new Error(JSON.stringify(audit.broken, null, 2));
+```
+
+A failing `runModel` report holds the seed, the smallest failing steps, the expected and actual
+state, the package version and a `replay` call that runs the same steps again.

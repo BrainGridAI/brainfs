@@ -1,4 +1,5 @@
 import { BrainFs, type BrainFsDbAdapter } from "@braingrid/brainfs";
+import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -10,7 +11,7 @@ import {
   readFvConfig,
   runAgainstModel,
   showOp,
-} from "../support/commit-model.js";
+} from "../../packages/brainfs/dist/testing/model.js";
 import { fsckWorkspace } from "./helpers/fsck.js";
 import {
   dropTestDatabase,
@@ -101,7 +102,7 @@ async function hunt(mutant: SqlMutant, pristine: Bench): Promise<Verdict> {
   const started = Date.now();
   const bench = await openBench(mutant);
   try {
-    const details = await checkProperty((ops: Op[]) => runOnBench(bench, ops), {
+    const details = await checkProperty(fc, (ops: Op[]) => runOnBench(bench, ops), {
       seed: FV.seed,
       numRuns: MUTANT_RUNS,
     });

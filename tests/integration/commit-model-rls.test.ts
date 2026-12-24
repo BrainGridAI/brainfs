@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { BrainFs } from "@braingrid/brainfs";
+import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
@@ -10,7 +11,7 @@ import {
   QUOTA_BYTES,
   readFvConfig,
   runAgainstModel,
-} from "../support/commit-model.js";
+} from "../../packages/brainfs/dist/testing/model.js";
 import { CLI_BIN, fsckWorkspace, runFsck } from "./helpers/fsck.js";
 import { ident } from "./helpers/global-setup-postgres.js";
 import {
@@ -138,7 +139,7 @@ describe("BFS-44 the RLS-on store", () => {
         stats,
       });
     };
-    const details = await checkProperty(prop, { seed: FV.seed, numRuns: FV.runs.rls });
+    const details = await checkProperty(fc, prop, { seed: FV.seed, numRuns: FV.runs.rls });
     const ms = Date.now() - started;
     const reached = [...stats].sort().map(([k, n]) => `${k}=${n}`);
     process.stdout.write(

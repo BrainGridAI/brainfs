@@ -3359,3 +3359,20 @@ impl NativeMountVfs {
         }
     }
 }
+
+/// BFS-51 R10: the fsck of `@braingrid/brainfs/testing`. It takes a database URL only (D4); the
+/// report is the JSON of `brainfs fsck --json`.
+#[napi]
+pub async fn fsck_workspace(database_url: String, workspace_id: String) -> Result<String> {
+    let report = brainfs_core::fsck::check_workspace(&database_url, &workspace_id)
+        .await
+        .map_err(|e| {
+            let code = match e {
+                brainfs_core::fsck::FsckError::WorkspaceNotFound(_) => "not_found",
+                _ => "storage_error",
+            };
+            let payload = json!({ "code": code, "message": e.to_string() });
+            Error::new(Status::GenericFailure, format!("BRAINFS_ERR:{payload}"))
+        })?;
+    serde_json::to_string(&report).map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+}

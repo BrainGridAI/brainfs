@@ -23,6 +23,10 @@
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",
       "default": "./dist/gateway/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
     }
   },
   "files": [
@@ -32,10 +36,14 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "ai": ">=5.0.0"
+    "ai": ">=5.0.0",
+    "fast-check": ">=4.0.0"
   },
   "peerDependenciesMeta": {
     "ai": {
+      "optional": true
+    },
+    "fast-check": {
       "optional": true
     }
   },

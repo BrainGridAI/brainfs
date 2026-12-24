@@ -1,6 +1,24 @@
 import { createHash } from "node:crypto";
-import { type BrainFs, BrainFsSdkError, type BrainFsTurn } from "@braingrid/brainfs";
-import * as fc from "fast-check";
+import type * as FastCheck from "fast-check";
+import type { BrainFs, BrainFsTurn } from "../index.js";
+
+/** The fast-check module. The caller passes it in, so this file loads no optional peer (R11). */
+export type FC = typeof FastCheck;
+
+/**
+ * An SDK error, by its name and code. The model never imports the SDK at run time, so an error
+ * from any copy of the package counts (BFS-51 D3).
+ */
+export function sdkErrorCode(err: unknown): string | null {
+  if (
+    err instanceof Error &&
+    err.name === "BrainFsSdkError" &&
+    typeof (err as { code?: unknown }).code === "string"
+  ) {
+    return (err as unknown as { code: string }).code;
+  }
+  return null;
+}
 
 // BFS-44: one executable model of the brainfs turn and commit protocol, a generator of random
 // operations, and a runner that drives the SDK and the model with the same operations and stops
@@ -79,7 +97,8 @@ export type Op =
   | { kind: "checkpoint"; session: number }
   | { kind: "claim"; session: number; pattern: string }
   | { kind: "release"; session: number; claim: number; by: "owner" | "other" | "none" }
-  | { kind: "commit"; session: number };
+  | { kind: "commit"; session: number; fault?: string }
+  | { kind: "gc"; session: number; fault?: string };
 
 export function showOp(op: Op): string {
   const who = `s${op.session}`;
@@ -102,74 +121,11 @@ export function showOp(op: Op): string {
     case "release":
       return `${who}.release(claim #${op.claim}, by ${op.by})`;
     case "commit":
-      return `${who}.commit()`;
+      return `${who}.commit(${op.fault ? `fault ${op.fault}` : ""})`;
+    case "gc":
+      return `gcBlobs(0${op.fault ? `, fault ${op.fault}` : ""})`;
   }
 }
-
-// Biased toward two sessions and one path, so that random runs often make two turns meet.
-const session = fc.constantFrom(0, 0, 0, 1, 1, 1, 2);
-const path = fc.constantFrom("a", "a", "a", "a/b", "c", "c", "d", "e");
-// Mostly small writes, so that most commits land and turns meet; some large ones reach the quota.
-const content = fc
-  .tuple(
-    fc.constantFrom("x", "y", "z"),
-    fc.oneof(
-      { weight: 3, arbitrary: fc.integer({ min: 1, max: 8 }) },
-      // With the 24 bytes of the prelude, one large write of a new path can pass the quota.
-      { weight: 1, arbitrary: fc.integer({ min: 36, max: 56 }) },
-    ),
-  )
-  .map(([letter, size]) => letter.repeat(size));
-const expect = fc.constantFrom<Expect>("none", "none", "absent", "current");
-
-export const opArb: fc.Arbitrary<Op> = fc.oneof(
-  { weight: 3, arbitrary: fc.record({ kind: fc.constant("read" as const), session, path }) },
-  {
-    weight: 6,
-    arbitrary: fc.record({ kind: fc.constant("write" as const), session, path, content, expect }),
-  },
-  { weight: 2, arbitrary: fc.record({ kind: fc.constant("delete" as const), session, path }) },
-  {
-    weight: 4,
-    arbitrary: fc.record({
-      kind: fc.constant("rename" as const),
-      session,
-      from: path,
-      to: path,
-      copy: fc.boolean(),
-      expect,
-    }),
-  },
-  {
-    weight: 1,
-    arbitrary: fc.record({
-      kind: fc.constant("symlink" as const),
-      session,
-      path,
-      target: fc.constantFrom(...LINK_TARGETS),
-    }),
-  },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("checkpoint" as const), session }) },
-  {
-    weight: 2,
-    arbitrary: fc.record({
-      kind: fc.constant("claim" as const),
-      session,
-      // Narrow patterns more often than `*`, which claims nearly every path at once.
-      pattern: fc.constantFrom("a*", "a*", "c", "c", "a/b", "*"),
-    }),
-  },
-  {
-    weight: 2,
-    arbitrary: fc.record({
-      kind: fc.constant("release" as const),
-      session,
-      claim: fc.nat({ max: 3 }),
-      by: fc.constantFrom("owner" as const, "other" as const, "none" as const),
-    }),
-  },
-  { weight: 4, arbitrary: fc.record({ kind: fc.constant("commit" as const), session }) },
-);
 
 export const MAX_OPS = 40;
 /**
@@ -192,12 +148,85 @@ export function prelude(nested: boolean): Op[] {
     { kind: "commit", session: 2 },
   ];
 }
-export const opsArb = fc
-  .tuple(
-    fc.constantFrom(false, false, true),
-    fc.array(opArb, { minLength: 1, maxLength: MAX_OPS - PRELUDE_LENGTH }),
-  )
-  .map(([nested, ops]) => [...prelude(nested), ...ops]);
+
+/** The generator of the BFS-44 model runs: `opArb` is one operation, `opsArb` a run. */
+export function arbitraries(fc: FC): {
+  opArb: FastCheck.Arbitrary<Op>;
+  opsArb: FastCheck.Arbitrary<Op[]>;
+} {
+  // Biased toward two sessions and one path, so that random runs often make two turns meet.
+  const session = fc.constantFrom(0, 0, 0, 1, 1, 1, 2);
+  const path = fc.constantFrom("a", "a", "a", "a/b", "c", "c", "d", "e");
+  // Mostly small writes, so that most commits land and turns meet; some large ones reach the quota.
+  const content = fc
+    .tuple(
+      fc.constantFrom("x", "y", "z"),
+      fc.oneof(
+        { weight: 3, arbitrary: fc.integer({ min: 1, max: 8 }) },
+        // With the 24 bytes of the prelude, one large write of a new path can pass the quota.
+        { weight: 1, arbitrary: fc.integer({ min: 36, max: 56 }) },
+      ),
+    )
+    .map(([letter, size]) => letter.repeat(size));
+  const expect = fc.constantFrom<Expect>("none", "none", "absent", "current");
+
+  const opArb: FastCheck.Arbitrary<Op> = fc.oneof(
+    { weight: 3, arbitrary: fc.record({ kind: fc.constant("read" as const), session, path }) },
+    {
+      weight: 6,
+      arbitrary: fc.record({ kind: fc.constant("write" as const), session, path, content, expect }),
+    },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant("delete" as const), session, path }) },
+    {
+      weight: 4,
+      arbitrary: fc.record({
+        kind: fc.constant("rename" as const),
+        session,
+        from: path,
+        to: path,
+        copy: fc.boolean(),
+        expect,
+      }),
+    },
+    {
+      weight: 1,
+      arbitrary: fc.record({
+        kind: fc.constant("symlink" as const),
+        session,
+        path,
+        target: fc.constantFrom(...LINK_TARGETS),
+      }),
+    },
+    { weight: 1, arbitrary: fc.record({ kind: fc.constant("checkpoint" as const), session }) },
+    {
+      weight: 2,
+      arbitrary: fc.record({
+        kind: fc.constant("claim" as const),
+        session,
+        // Narrow patterns more often than `*`, which claims nearly every path at once.
+        pattern: fc.constantFrom("a*", "a*", "c", "c", "a/b", "*"),
+      }),
+    },
+    {
+      weight: 2,
+      arbitrary: fc.record({
+        kind: fc.constant("release" as const),
+        session,
+        claim: fc.nat({ max: 3 }),
+        by: fc.constantFrom("owner" as const, "other" as const, "none" as const),
+      }),
+    },
+    { weight: 4, arbitrary: fc.record({ kind: fc.constant("commit" as const), session }) },
+  );
+
+  const opsArb = fc
+    .tuple(
+      fc.constantFrom(false, false, true),
+      fc.array(opArb, { minLength: 1, maxLength: MAX_OPS - PRELUDE_LENGTH }),
+    )
+    .map(([nested, ops]) => [...prelude(nested), ...ops]);
+  return { opArb, opsArb };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Paths, globs and symlinks, as the Rust and SQL code compute them
@@ -301,6 +330,37 @@ export class ServerModel {
   private nextClaimId = 0;
 
   constructor(readonly maxBytes: number) {}
+
+  /** A copy of the whole state, for a commit whose outcome a fault hid (BFS-51 R1). */
+  saveState(): string {
+    return JSON.stringify({
+      files: [...this.files],
+      changes: this.changes,
+      claims: this.claims,
+      commits: [...this.commits],
+      head: this.head,
+      nextClaimId: this.nextClaimId,
+    });
+  }
+
+  restoreState(saved: string): void {
+    const s = JSON.parse(saved) as {
+      files: [string, FileRow][];
+      changes: ChangeRow[];
+      claims: ClaimRow[];
+      commits: [number, CommitRow][];
+      head: number;
+      nextClaimId: number;
+    };
+    this.files.clear();
+    for (const [k, v] of s.files) this.files.set(k, v);
+    this.changes.splice(0, this.changes.length, ...s.changes);
+    this.claims.splice(0, this.claims.length, ...s.claims);
+    this.commits.clear();
+    for (const [k, v] of s.commits) this.commits.set(k, v);
+    this.head = s.head;
+    this.nextClaimId = s.nextClaimId;
+  }
 
   get usedBytes(): number {
     let total = 0;
@@ -794,7 +854,8 @@ async function codeOf(run: () => Promise<unknown>): Promise<string> {
     await run();
     return "ok";
   } catch (err) {
-    if (err instanceof BrainFsSdkError) return err.code;
+    const code = sdkErrorCode(err);
+    if (code !== null) return code;
     throw err;
   }
 }
@@ -804,6 +865,9 @@ export class ModelMismatch extends Error {
   constructor(
     message: string,
     readonly opsRun: number,
+    /** What the model gives and what the store gives, when one result differs. */
+    readonly expected?: string,
+    readonly actual?: string,
   ) {
     super(message);
     this.name = "ModelMismatch";
@@ -822,6 +886,13 @@ export interface PinnedDifference {
 export interface RunOptions {
   /** Reads the tables after the last operation: the broken invariants, or none. */
   audit?: () => Promise<string[]>;
+  /**
+   * BFS-51 R1: arms the fault an operation names before the store call runs, and disarms it
+   * after. A commit that fails while a fault is armed has an unknown outcome: the runner replays
+   * the turn once, exactly, and resolves what is still unknown from the workspace head.
+   */
+  arm?: (fault: string) => void;
+  disarm?: () => void;
   pinned?: PinnedDifference[];
   maxBytes?: number;
   /** Counts each operation kind and result the run reached, for the report. */
@@ -844,12 +915,25 @@ export async function runAgainstModel(
   opts: RunOptions = {},
 ): Promise<void> {
   const server = new ServerModel(opts.maxBytes ?? QUOTA_BYTES);
-  const open = new Map<number, { real: BrainFsTurn; model: TurnModel }>();
+  const open = new Map<
+    number,
+    {
+      real: BrainFsTurn;
+      model: TurnModel;
+      ids: { sessionId: string; turnId: string };
+      calls: Array<(turn: BrainFsTurn) => Promise<unknown>>;
+    }
+  >();
   const claims: Array<{ realId: string; modelId: number; session: string }> = [];
   let turnNo = 0;
   const trace: string[] = [];
-  const fail = (what: string): never => {
-    throw new ModelMismatch(`${what}\n  operations: ${trace.join("; ")}`, trace.length);
+  const fail = (what: string, expected?: string, actual?: string): never => {
+    throw new ModelMismatch(
+      `${what}\n  operations: ${trace.join("; ")}`,
+      trace.length,
+      expected,
+      actual,
+    );
   };
   // RR2 FND21: the store's commit ids map to the model's by order. A new commit gets a new id
   // above every earlier one; its parent and the head are the ids the map names.
@@ -890,7 +974,7 @@ export async function runAgainstModel(
     opts.stats?.set(key, (opts.stats.get(key) ?? 0) + 1);
     if (model === store) return;
     if (opts.pinned?.some((d) => d.matches(op, model, store))) return;
-    fail(`${what}: the model gives ${model}, the store gives ${store}`);
+    fail(`${what}: the model gives ${model}, the store gives ${store}`, model, store);
   };
   const turnOf = (s: number) => {
     let t = open.get(s);
@@ -901,6 +985,8 @@ export async function runAgainstModel(
       t = {
         real: fs.beginTurn({ sessionId, turnId }),
         model: new TurnModel(server, sessionId, turnId),
+        ids: { sessionId, turnId },
+        calls: [],
       };
       open.set(s, t);
     }
@@ -920,6 +1006,7 @@ export async function runAgainstModel(
       let bytes = "";
       const code = await codeOf(async () => {
         bytes = (await t.real.readFile(op.path)).toString("utf8");
+        t.calls.push((turn) => turn.readFile(op.path));
       });
       const wantText =
         want.code === "ok" && "bytes" in want ? `ok ${JSON.stringify(want.bytes)}` : want.code;
@@ -928,9 +1015,10 @@ export async function runAgainstModel(
       const t = turnOf(op.session);
       const exp = expectedHash(op.expect, op.path);
       const want = t.model.write(op.path, op.content, null, exp);
-      const got = await codeOf(() =>
-        t.real.writeFile(op.path, op.content, exp === undefined ? {} : { expectedHash: exp }),
-      );
+      const call = (turn: BrainFsTurn) =>
+        turn.writeFile(op.path, op.content, exp === undefined ? {} : { expectedHash: exp });
+      const got = await codeOf(() => call(t.real));
+      if (got === "ok") t.calls.push(call);
       compare(op, "write", want, got);
     } else if (op.kind === "delete") {
       const t = turnOf(op.session);
@@ -938,23 +1026,29 @@ export async function runAgainstModel(
         op,
         "delete",
         t.model.delete(op.path),
-        await codeOf(() => t.real.deleteFile(op.path)),
+        await codeOf(async () => {
+          await t.real.deleteFile(op.path);
+          t.calls.push((turn) => turn.deleteFile(op.path));
+        }),
       );
     } else if (op.kind === "rename") {
       const t = turnOf(op.session);
       const exp = expectedHash(op.expect, op.to);
       const want = t.model.rename(op.from, op.to, op.copy, exp);
-      const got = await codeOf(() =>
-        t.real.renameFile(op.from, op.to, {
+      const call = (turn: BrainFsTurn) =>
+        turn.renameFile(op.from, op.to, {
           copySource: op.copy,
           ...(exp === undefined ? {} : { expectedTargetHash: exp }),
-        }),
-      );
+        });
+      const got = await codeOf(() => call(t.real));
+      if (got === "ok") t.calls.push(call);
       compare(op, "rename", want, got);
     } else if (op.kind === "symlink") {
       const t = turnOf(op.session);
       const want = t.model.write(op.path, op.target, op.target);
-      const got = await codeOf(() => t.real.writeSymlink(op.path, op.target));
+      const call = (turn: BrainFsTurn) => turn.writeSymlink(op.path, op.target);
+      const got = await codeOf(() => call(t.real));
+      if (got === "ok") t.calls.push(call);
       compare(op, "symlink", want, got);
     } else if (op.kind === "checkpoint") {
       const t = turnOf(op.session);
@@ -989,8 +1083,9 @@ export async function runAgainstModel(
           claims.push({ realId: made[0].claimId, modelId: want.claim.id, session: sessionId });
         }
       } catch (err) {
-        if (!(err instanceof BrainFsSdkError)) throw err;
-        got = err.code;
+        const code = sdkErrorCode(err);
+        if (code === null) throw err;
+        got = code;
       }
       compare(
         op,
@@ -1010,19 +1105,81 @@ export async function runAgainstModel(
           compare(op, "release", String(want), String(got));
         }
       }
+    } else if (op.kind === "gc") {
+      // BFS-51 R2: gc changes no live file; a failed object delete is reported and retried later.
+      if (op.fault) opts.arm?.(op.fault);
+      try {
+        await fs.gcBlobs({ retainCommits: 0 });
+      } catch (err) {
+        if (!op.fault) throw err;
+      } finally {
+        if (op.fault) opts.disarm?.();
+      }
     } else {
       const t = turnOf(op.session);
       open.delete(op.session);
+      const before = server.saveState();
       const want = t.model.commit();
-      let got = "";
-      const code = await codeOf(async () => {
-        const out = await t.real.commit("model test");
-        got = `ok ${out.usedBytes}${out.idempotent ? " idempotent" : ""}`;
-        commitIds(op, "commit", want, out);
-      });
       const wantText =
         want.code === "ok" && "usedBytes" in want ? `ok ${want.usedBytes}` : want.code;
-      compare(op, "commit", wantText, code === "ok" ? got : code);
+      let got = "";
+      const attempt = async (turn: BrainFsTurn) => {
+        const out = await turn.commit("model test");
+        got = `ok ${out.usedBytes}${out.idempotent ? " idempotent" : ""}`;
+        commitIds(op, "commit", want, out);
+      };
+      if (!op.fault) {
+        const code = await codeOf(() => attempt(t.real));
+        compare(op, "commit", wantText, code === "ok" ? got : code);
+      } else {
+        // The first call runs with the fault armed. A refusal of the store is a result; any other
+        // failure hides the outcome, so the turn is rebuilt and committed once more, exactly.
+        opts.arm?.(op.fault);
+        let first: string | null = null;
+        try {
+          first = await codeOf(() => attempt(t.real));
+        } catch {
+          first = null;
+        } finally {
+          opts.disarm?.();
+        }
+        if (first === "storage_error") first = null;
+        if (first !== null) {
+          compare(op, "commit", wantText, first === "ok" ? got : first);
+        } else {
+          const replayTurn = fs.beginTurn(t.ids);
+          let replayed: string | null;
+          try {
+            for (const call of t.calls) await call(replayTurn);
+            replayed = await codeOf(() => attempt(replayTurn));
+          } catch {
+            replayed = null;
+          }
+          if (replayed === "storage_error") replayed = null;
+          if (replayed !== null) {
+            compare(
+              op,
+              "commit",
+              wantText,
+              replayed === "ok" ? got.replace(" idempotent", "") : replayed,
+            );
+          } else {
+            // Both replies are lost: the head says whether the commit landed (AC29).
+            const stat = await fs.stat();
+            if (stat.headCommitId > newestReal) {
+              if (!("commitId" in want)) {
+                return fail(
+                  `${showOp(op)}: a hidden commit landed, the model refuses it with ${want.code}`,
+                );
+              }
+              realIdOf.set(want.commitId, stat.headCommitId);
+              newestReal = stat.headCommitId;
+            } else {
+              server.restoreState(before);
+            }
+          }
+        }
+      }
     }
 
     // The committed state, as a reader outside any turn sees it.
@@ -1066,7 +1223,7 @@ export async function runAgainstModel(
 // ---------------------------------------------------------------------------------------------
 // fast-check glue
 
-export type ModelRunDetails = fc.RunDetails<[Op[]]> & {
+export type ModelRunDetails = FastCheck.RunDetails<[Op[]]> & {
   /** Every error other than a ModelMismatch, from any run or shrink attempt (RR1 FND11). */
   harnessErrors: string[];
 };
@@ -1077,8 +1234,10 @@ export type ModelRunDetails = fc.RunDetails<[Op[]]> & {
  * recorded even when shrinking later ends on a ModelMismatch.
  */
 export async function checkProperty(
+  fc: FC,
   predicate: (ops: Op[]) => Promise<void>,
-  params: fc.Parameters<[Op[]]>,
+  params: FastCheck.Parameters<[Op[]]>,
+  opsArb: FastCheck.Arbitrary<Op[]> = arbitraries(fc).opsArb,
 ): Promise<ModelRunDetails> {
   const harnessErrors: string[] = [];
   const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
@@ -1089,8 +1248,8 @@ export async function checkProperty(
       throw err;
     }
   });
-  let details: fc.RunDetails<[Op[]]> | undefined;
-  const plugin: fc.Plugin<[Op[]]> = () => ({
+  let details: FastCheck.RunDetails<[Op[]]> | undefined;
+  const plugin: FastCheck.Plugin<[Op[]]> = () => ({
     onAllRunsComplete: (d) => {
       details = d;
     },

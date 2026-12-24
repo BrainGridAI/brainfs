@@ -40,7 +40,7 @@ describe("BFS-44 fsck stays off the npm package (R9)", { timeout: 30_000 }, () =
 
 // The test files this change adds, other than this one.
 const NEW_TEST_FILES = [
-  "tests/support/commit-model.ts",
+  "packages/brainfs/src/testing/model.ts",
   "tests/unit/commit-model.test.ts",
   "tests/integration/commit-model.test.ts",
   "tests/integration/commit-model-rls.test.ts",

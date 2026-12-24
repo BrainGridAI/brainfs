@@ -1,4 +1,5 @@
 import { BrainFs, type BrainFsDbAdapter, BrainFsSdkError } from "@braingrid/brainfs";
+import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -11,7 +12,7 @@ import {
   ServerModel,
   sha256Hex,
   TurnModel,
-} from "../support/commit-model.js";
+} from "../../packages/brainfs/dist/testing/model.js";
 import { fsckWorkspace } from "./helpers/fsck.js";
 import {
   dropTestDatabase,
@@ -111,7 +112,7 @@ describe("BFS-44 the Postgres commit protocol", () => {
         stats,
       });
     };
-    const details = await checkProperty(prop, { seed, numRuns });
+    const details = await checkProperty(fc, prop, { seed, numRuns });
     const ms = Date.now() - started;
     const reached = [...stats].sort().map(([k, n]) => `${k}=${n}`);
     process.stdout.write(

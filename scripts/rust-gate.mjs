@@ -65,6 +65,9 @@ function buildDist() {
       ...(existsSync("packages/brainfs/src/gateway/index.ts")
         ? ["packages/brainfs/src/gateway/index.ts"]
         : []),
+      ...(existsSync("packages/brainfs/src/testing/index.ts")
+        ? ["packages/brainfs/src/testing/index.ts"]
+        : []),
     ],
     { stdio: "inherit", env },
   );
