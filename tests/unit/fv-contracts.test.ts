@@ -76,3 +76,14 @@ describe("BFS-44 the added tests are deterministic (R12)", { timeout: 30_000 }, 
     }
   });
 });
+
+// RR1 FND8: the request digest of a commit includes its message (store.rs), so the docs say a
+// replay needs the same message; AC26.1 proves the refusal.
+describe("BFS-44 the replay rule in docs/sdk.md", { timeout: 30_000 }, () => {
+  it("BFS-44 AC26 docs: a replay needs the same changes and the same commit message", () => {
+    const sdk = readFileSync(resolve(REPO_ROOT, "docs/sdk.md"), "utf8");
+    const line = sdk.split("\n").find((l) => l.startsWith("A dropped reply is safe to retry."));
+    expect(line).toContain("the same changes and the same commit message");
+    expect(line).toContain("A retry with other changes or another message fails with");
+  });
+});
