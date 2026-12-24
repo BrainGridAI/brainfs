@@ -79,6 +79,8 @@ interface Outcome {
   outcomes: Array<string | undefined>;
   count: string;
   paths: string[];
+  /** RR2 FND23: the bytes of each writer's receipt, or undefined when it has none. */
+  receipts: Array<string | undefined>;
   revisions: number;
 }
 
@@ -127,6 +129,9 @@ async function exercise(
     outcomes: actors.map((actor) => results.get(actor)),
     count: await observer.readText("count"),
     paths: (await observer.listFiles()).map((f) => f.path).sort(),
+    receipts: await Promise.all(
+      actors.map((actor) => observer.readText(`receipt-${actor}`).catch(() => undefined)),
+    ),
     revisions: (await observer.fileHistory("count", 10)).length,
   };
 }
@@ -148,6 +153,7 @@ function serialModel(order: string): Outcome {
     outcomes: actors.map((actor) => (accepted.has(actor) ? "ok" : "cas_conflict")),
     count: String(count),
     paths: ["count", ...Array.from(accepted, (actor) => `receipt-${actor}`)].sort(),
+    receipts: actors.map((actor) => (accepted.has(actor) ? actor : undefined)),
     revisions: count + 1,
   };
 }
@@ -442,8 +448,12 @@ describe("BFS-44 R5 a dropped reply, then the exact replay", { timeout: 60_000 }
     await other.writeFile("other", "x");
     await other.commit("other");
 
-    const replay = await submitPair(await BrainFs.open({ workspaceId: ws, databaseUrl: db.url }));
+    // RR2 FND22: the replay changes no row; its reply names the state from before it.
+    const beforeReplay = await snapshot();
     const stat = await live.stat();
+    const replay = await submitPair(await BrainFs.open({ workspaceId: ws, databaseUrl: db.url }));
+    expect(await snapshot()).toEqual(beforeReplay);
+    expect(await live.stat()).toEqual(stat);
     expect(replay).toMatchObject({
       idempotent: true,
       commitId: landedId,

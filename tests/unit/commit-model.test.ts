@@ -1,13 +1,20 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { BrainFs, BrainFsSdkError } from "@braingrid/brainfs";
+import {
+  BrainFs,
+  BrainFsSdkError,
+  type BrainFsTurn,
+  type CommitTurnOutcome,
+} from "@braingrid/brainfs";
 import { describe, expect, it } from "vitest";
 import {
   checkProperty,
   DEFAULT_SEED,
   describeFailure,
+  judgeFind,
   K1_RUNS,
   ModelMismatch,
+  type ModelRunDetails,
   type Op,
   prelude,
   QUOTA_BYTES,
@@ -180,6 +187,90 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     expect(details.errorInstance).toBeInstanceOf(ModelMismatch);
     expect(details.harnessErrors).toEqual(["Error: harness"]);
     expect(describeFailure(details)).toContain("harness error: Error: harness");
+  });
+
+  // A store whose turn replies pass through `alter`, to prove the runner reads every field.
+  async function alteredStore(
+    workspaceId: string,
+    alter: (what: "checkpoint" | "commit", out: CommitTurnOutcome) => CommitTurnOutcome,
+  ): Promise<BrainFs> {
+    const real = await BrainFs.open({ workspaceId, maxBytes: QUOTA_BYTES });
+    const wrapTurn = (turn: BrainFsTurn) =>
+      new Proxy(turn, {
+        get(target, prop) {
+          if (prop === "checkpoint") {
+            return async (force?: boolean) => {
+              const out = await target.checkpoint(force);
+              return out === null ? null : alter("checkpoint", out);
+            };
+          }
+          if (prop === "commit") {
+            return async (message?: string) => alter("commit", await target.commit(message));
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    return new Proxy(real, {
+      get(target, prop) {
+        if (prop === "beginTurn") {
+          return (...args: Parameters<BrainFs["beginTurn"]>) => wrapTurn(target.beginTurn(...args));
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
+  // RR2 FND20: a checkpoint reply that says idempotent when it is not is a difference.
+  it("BFS-44 AC1.5: a checkpoint reply with a wrong idempotent flag is found", async () => {
+    const fs = await alteredStore("kernos-rr2-fnd20", (what, out) =>
+      what === "checkpoint" ? { ...out, idempotent: true } : out,
+    );
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "e", content: "x", expect: "none" },
+      { kind: "checkpoint", session: 0 },
+    ];
+    await expect(runAgainstModel(fs, ops)).rejects.toThrow(/checkpoint: the model gives ok/);
+  });
+
+  // RR2 FND21: two commits that return one commit id are a difference.
+  it("BFS-44 AC1.6: two commits with the same commit id are found", async () => {
+    let first: number | null = null;
+    const fs = await alteredStore("kernos-rr2-fnd21", (_what, out) => {
+      first ??= out.commitId;
+      return { ...out, commitId: first, headCommitId: first };
+    });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "e", content: "x", expect: "none" },
+      { kind: "commit", session: 0 },
+    ];
+    await expect(runAgainstModel(fs, ops)).rejects.toThrow(/returned commit id .*, not a new one/);
+  });
+
+  // RR2 FND19: an error of the pristine replay is a harness error, not a refuted find.
+  it("BFS-44 AC1.7: a seeded-bug verdict names an error of the pristine replay as a harness error", async () => {
+    const ops = prelude(false);
+    const details = {
+      failed: true,
+      errorInstance: new ModelMismatch("different", ops.length),
+      counterexample: [ops],
+      harnessErrors: [],
+    } as unknown as ModelRunDetails;
+    const broken = await judgeFind(details, async () => {
+      throw new Error("connection terminated");
+    });
+    expect(broken).toMatchObject({
+      found: false,
+      harnessError: "pristine replay: Error: connection terminated",
+    });
+    const refuted = await judgeFind(details, async () => {
+      throw new ModelMismatch("also on pristine", 1);
+    });
+    expect(refuted).toMatchObject({ found: false, harnessError: null, pristinePasses: false });
+    expect(await judgeFind(details, async () => {})).toMatchObject({ found: true });
   });
 
   const envCases: ReadonlyArray<{

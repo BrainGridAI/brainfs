@@ -3,7 +3,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   checkProperty,
-  ModelMismatch,
+  judgeFind,
   type Op,
   PRELUDE_LENGTH,
   QUOTA_BYTES,
@@ -108,24 +108,12 @@ async function hunt(mutant: SqlMutant, pristine: Bench): Promise<Verdict> {
       numRuns: MUTANT_RUNS,
     });
     const failure = details.errorInstance;
-    // RR1 FND6 and FND11: a harness error in any run or shrink attempt voids the verdict.
-    const harnessError = !details.failed
-      ? null
-      : !(failure instanceof ModelMismatch)
-        ? String(failure)
-        : (details.harnessErrors[0] ?? null);
-    const opsRun = failure instanceof ModelMismatch ? failure.opsRun : undefined;
-    const ops = (details.counterexample?.[0] ?? []).slice(0, opsRun);
-    let pristinePasses = false;
-    if (details.failed && harnessError === null) {
-      pristinePasses = await runOnBench(pristine, ops).then(
-        () => true,
-        () => false,
-      );
-    }
+    const { ops, found, pristinePasses, harnessError } = await judgeFind(details, (o) =>
+      runOnBench(pristine, o),
+    );
     return {
       id: mutant.id,
-      found: details.failed && harnessError === null && pristinePasses,
+      found,
       run: details.numRuns,
       shrinks: details.numShrinks,
       ops,

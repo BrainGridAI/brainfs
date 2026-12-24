@@ -288,7 +288,9 @@ export interface Mutation {
   symlink: string | null;
 }
 
-export type CommitResult = { code: "ok"; usedBytes: number } | { code: string };
+export type CommitResult =
+  | { code: "ok"; usedBytes: number; commitId: number; parentCommitId: number }
+  | { code: string };
 
 export class ServerModel {
   readonly files = new Map<string, FileRow>();
@@ -355,9 +357,10 @@ export class ServerModel {
       return this.head;
     };
     if (muts.length === 0) {
+      const parentCommitId = this.head;
       const commitId = record();
       if (checkpointSeq === 0) this.coalesce(owner, commitId, false);
-      return { code: "ok", usedBytes: this.usedBytes };
+      return { code: "ok", usedBytes: this.usedBytes, commitId, parentCommitId };
     }
 
     // The claims of another session, over every path a mutation changes, in mutation order.
@@ -440,6 +443,7 @@ export class ServerModel {
       }
     }
 
+    const parentCommitId = this.head;
     const commitId = record();
     for (const [p] of upserts) {
       const row = next.get(p);
@@ -461,7 +465,7 @@ export class ServerModel {
     this.files.clear();
     for (const [p, row] of next) this.files.set(p, row);
     if (checkpointSeq === 0) this.coalesce(owner, commitId, true);
-    return { code: "ok", usedBytes: this.usedBytes };
+    return { code: "ok", usedBytes: this.usedBytes, commitId, parentCommitId };
   }
 
   /**
@@ -847,6 +851,39 @@ export async function runAgainstModel(
   const fail = (what: string): never => {
     throw new ModelMismatch(`${what}\n  operations: ${trace.join("; ")}`, trace.length);
   };
+  // RR2 FND21: the store's commit ids map to the model's by order. A new commit gets a new id
+  // above every earlier one; its parent and the head are the ids the map names.
+  const realIdOf = new Map<number, number>([[0, 0]]);
+  let newestReal = 0;
+  const commitIds = (
+    op: Op,
+    what: string,
+    want: CommitResult,
+    out: { commitId: number; parentCommitId: number; headCommitId: number },
+  ): void => {
+    if (!("commitId" in want)) return;
+    const seen = realIdOf.get(want.commitId);
+    if (seen === undefined) {
+      if (out.commitId <= newestReal || [...realIdOf.values()].includes(out.commitId)) {
+        fail(`${showOp(op)}: ${what} returned commit id ${out.commitId}, not a new one`);
+      }
+      realIdOf.set(want.commitId, out.commitId);
+      newestReal = out.commitId;
+    } else if (seen !== out.commitId) {
+      fail(
+        `${showOp(op)}: ${what} returned commit id ${out.commitId}, the model's id maps to ${seen}`,
+      );
+    }
+    if (out.headCommitId !== out.commitId) {
+      fail(`${showOp(op)}: ${what} returned head ${out.headCommitId} and commit ${out.commitId}`);
+    }
+    const parent = realIdOf.get(want.parentCommitId);
+    if (parent !== undefined && want.parentCommitId > 0 && out.parentCommitId !== parent) {
+      fail(
+        `${showOp(op)}: ${what} returned parent ${out.parentCommitId}, the model's maps to ${parent}`,
+      );
+    }
+  };
   const compare = (op: Op, what: string, model: string, store: string) => {
     const key = `${what} ${store.split(" ")[0]}`;
     opts.stats?.set(key, (opts.stats.get(key) ?? 0) + 1);
@@ -924,7 +961,8 @@ export async function runAgainstModel(
       let got = "";
       const code = await codeOf(async () => {
         const out = await t.real.checkpoint(true);
-        got = out === null ? "null" : `ok ${out.usedBytes}`;
+        got = out === null ? "null" : `ok ${out.usedBytes}${out.idempotent ? " idempotent" : ""}`;
+        if (out !== null && want !== null) commitIds(op, "checkpoint", want, out);
       });
       const wantText =
         want === null
@@ -973,6 +1011,7 @@ export async function runAgainstModel(
       const code = await codeOf(async () => {
         const out = await t.real.commit("model test");
         got = `ok ${out.usedBytes}${out.idempotent ? " idempotent" : ""}`;
+        commitIds(op, "commit", want, out);
       });
       const wantText =
         want.code === "ok" && "usedBytes" in want ? `ok ${want.usedBytes}` : want.code;
@@ -1047,6 +1086,47 @@ export async function checkProperty(
   await fc.assert(prop, { ...params, plugins: [plugin] }).catch(() => undefined);
   if (!details) throw new Error("fast-check reported no run details");
   return Object.assign(details, { harnessErrors });
+}
+
+export interface FindVerdict {
+  /** The shrunk counterexample, up to the failing operation. */
+  ops: Op[];
+  found: boolean;
+  pristinePasses: boolean;
+  harnessError: string | null;
+}
+
+/**
+ * The verdict of a seeded bug (R6). It is found only when the property failed with a model
+ * difference, no run or shrink attempt raised another error, and the shrunk counterexample
+ * passes on the pristine SQL. Any other error, the replay's included, is a harness error.
+ */
+export async function judgeFind(
+  details: ModelRunDetails,
+  replayPristine: (ops: Op[]) => Promise<void>,
+): Promise<FindVerdict> {
+  const failure = details.errorInstance;
+  const opsRun = failure instanceof ModelMismatch ? failure.opsRun : undefined;
+  const ops = (details.counterexample?.[0] ?? []).slice(0, opsRun);
+  if (!details.failed) return { ops, found: false, pristinePasses: false, harnessError: null };
+  const harnessError = !(failure instanceof ModelMismatch)
+    ? String(failure)
+    : (details.harnessErrors[0] ?? null);
+  if (harnessError !== null) return { ops, found: false, pristinePasses: false, harnessError };
+  try {
+    await replayPristine(ops);
+    return { ops, found: true, pristinePasses: true, harnessError: null };
+  } catch (err) {
+    if (err instanceof ModelMismatch) {
+      return { ops, found: false, pristinePasses: false, harnessError: null };
+    }
+    return {
+      ops,
+      found: false,
+      pristinePasses: false,
+      harnessError: `pristine replay: ${String(err)}`,
+    };
+  }
 }
 
 /** The report line of a failed run: the seed, the shrunk operations up to the failing one, why. */
