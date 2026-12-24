@@ -1,13 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-
 // BFS-44: seeded bugs. Each one is one text edit of a real SQL function of the commit path. The
 // seeded bug test loads the edited function into its own test database only; no product file
-// changes. The active definition of a function is the text from `CREATE OR REPLACE FUNCTION
-// <name>(` to the next line `$$;` in the last migration file, by file name, that defines it.
-
-const REPO_ROOT = resolve(import.meta.dirname, "../../..");
-const MIGRATIONS = join(REPO_ROOT, "migrations");
+// changes. The edit applies to the definition that Postgres installed, as pg_get_functiondef
+// prints it, so no migration text is parsed (RR3 FND26).
 
 export const MUTATED_FUNCTIONS = [
   "app_commit_fs_turn_impl",
@@ -151,69 +145,20 @@ export const MUTANTS: SqlMutant[] = [
   },
 ];
 
-/** The migration files, by file name. */
-function migrationFiles(): string[] {
-  return readdirSync(MIGRATIONS)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-}
+/** Runs one query; a pg.Pool or a pg.Client fits. */
+export type Query = (
+  sql: string,
+  params: unknown[],
+) => Promise<{ rows: Record<string, unknown>[] }>;
 
-/** The active definition of `fn`: the last migration by file name that defines it. */
-export function activeDefinition(fn: string): { file: string; text: string } {
-  return lastDefinition(
-    fn,
-    migrationFiles().map((file) => ({ file, sql: readFileSync(join(MIGRATIONS, file), "utf8") })),
+/** The installed definition of `fn`. Fails unless exactly one function has that name. */
+export async function installedDefinition(query: Query, fn: string): Promise<string> {
+  const { rows } = await query(
+    "SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE proname = $1",
+    [fn],
   );
-}
-
-/**
- * `sql` with every comment blanked, newlines kept, so positions stay the same. Block comments
- * nest, as in Postgres; a `--` comment runs to the end of its line.
- */
-export function blankComments(sql: string): string {
-  const out = sql.split("");
-  let depth = 0;
-  for (let i = 0; i < sql.length; i++) {
-    if (sql.startsWith("/*", i)) {
-      depth += 1;
-      out[i] = " ";
-      out[i + 1] = " ";
-      i += 1;
-    } else if (depth > 0 && sql.startsWith("*/", i)) {
-      depth -= 1;
-      out[i] = " ";
-      out[i + 1] = " ";
-      i += 1;
-    } else if (depth > 0) {
-      if (sql[i] !== "\n") out[i] = " ";
-    } else if (sql.startsWith("--", i)) {
-      while (i < sql.length && sql[i] !== "\n") out[i++] = " ";
-    }
-  }
-  return out.join("");
-}
-
-/**
- * The last definition of `fn` in `sources`, in order. A definition starts at the beginning of a
- * line outside a block comment, so a header inside a line or block comment is not one
- * (RR3 FND26).
- */
-export function lastDefinition(
-  fn: string,
-  sources: ReadonlyArray<{ file: string; sql: string }>,
-): { file: string; text: string } {
-  const header = new RegExp(`^CREATE OR REPLACE FUNCTION ${fn}\\(`, "gm");
-  let found: { file: string; text: string } | null = null;
-  for (const { file, sql } of sources) {
-    const code = blankComments(sql);
-    for (const m of code.matchAll(header)) {
-      const end = code.indexOf("\n$$;", m.index);
-      if (end < 0) throw new Error(`${file}: the definition of ${fn} has no closing $$;`);
-      found = { file, text: sql.slice(m.index, end + "\n$$;".length) };
-    }
-  }
-  if (!found) throw new Error(`no migration defines ${fn}`);
-  return found;
+  if (rows.length !== 1) throw new Error(`${fn} has ${rows.length} overloads, expected 1`);
+  return String(rows[0]?.def);
 }
 
 /** The positions of `find` in `text` that are not inside a `--` comment. */
@@ -229,12 +174,11 @@ function activeSites(text: string, find: string): number[] {
 }
 
 /** The function with one seeded bug. Fails when the edit site does not occur exactly once. */
-export function mutantSql(mutant: SqlMutant): string {
-  const { file, text } = activeDefinition(mutant.fn);
+export function mutantSql(mutant: SqlMutant, text: string): string {
   const sites = activeSites(text, mutant.find);
   if (sites.length !== 1) {
     throw new Error(
-      `${mutant.id}: the edit site occurs ${sites.length} times outside comments in ${mutant.fn} (${file}), expected 1`,
+      `${mutant.id}: the edit site occurs ${sites.length} times outside comments in ${mutant.fn}, expected 1`,
     );
   }
   const at = sites[0] ?? 0;

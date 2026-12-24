@@ -138,23 +138,14 @@ describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
     ).toHaveLength(1);
   });
 
-  it("BFS-44 AC11 definition: a commented function header is not a definition", async () => {
-    const { lastDefinition } = await import("../integration/helpers/sql-mutants.js");
-    const real =
-      "CREATE OR REPLACE FUNCTION f(x int)\nRETURNS int AS $$\nBEGIN RETURN x; END;\n$$;";
-    const comment = "-- CREATE OR REPLACE FUNCTION f(\n-- old body\n$$;";
-    const block = `/*\n${real}\n*/`;
-    const nested = `/* outer /* inner */\n${real}\n*/`;
-    expect(
-      lastDefinition("f", [
-        { file: "1.sql", sql: real },
-        { file: "2.sql", sql: comment },
-        { file: "3.sql", sql: block },
-        { file: "4.sql", sql: nested },
-      ]),
-    ).toEqual({
-      file: "1.sql",
-      text: real,
-    });
+  it("BFS-44 AC11 definition: seeded bugs edit the installed definition, never migration text", () => {
+    const text = readFileSync(
+      resolve(REPO_ROOT, "tests/integration/helpers/sql-mutants.ts"),
+      "utf8",
+    );
+    expect(text).toContain("pg_get_functiondef(oid)");
+    expect(text).not.toMatch(/readFileSync|readdirSync|"migrations"/);
+    const bugs = readFileSync(resolve(REPO_ROOT, "tests/integration/seeded-bugs.test.ts"), "utf8");
+    expect(bugs).toMatch(/mutantSql\(mutant, definition\)/);
   });
 });

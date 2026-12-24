@@ -17,7 +17,13 @@ import {
   startTestPostgresContainer,
   type TestDatabase,
 } from "./helpers/postgres-container.js";
-import { activeDefinition, MUTANTS, mutantSql, type SqlMutant } from "./helpers/sql-mutants.js";
+import {
+  installedDefinition,
+  MUTANTS,
+  mutantSql,
+  type Query,
+  type SqlMutant,
+} from "./helpers/sql-mutants.js";
 
 // BFS-44 R6: every seeded bug in the commit SQL is found. Each seeded bug runs the model property
 // on the dbAdapter store of its own database, with the seed of the model test and at most 400
@@ -57,23 +63,8 @@ async function openBench(mutant?: SqlMutant): Promise<Bench> {
   };
   try {
     if (mutant) {
-      const installed = await pool.query<{ prosrc: string }>(
-        "SELECT prosrc FROM pg_proc WHERE proname = $1",
-        [mutant.fn],
-      );
-      if (installed.rows.length !== 1) {
-        throw new Error(
-          `${mutant.id}: ${mutant.fn} has ${installed.rows.length} overloads, expected 1`,
-        );
-      }
-      // RR3 FND26: the text the harness edits is the body Postgres installed.
-      const body = installed.rows[0]?.prosrc ?? "";
-      if (!activeDefinition(mutant.fn).text.includes(body)) {
-        throw new Error(
-          `${mutant.id}: the active definition of ${mutant.fn} is not the installed body`,
-        );
-      }
-      await pool.query(mutantSql(mutant));
+      const definition = await installedDefinition(pool.query.bind(pool) as Query, mutant.fn);
+      await pool.query(mutantSql(mutant, definition));
     }
   } catch (err) {
     await close();
@@ -146,7 +137,7 @@ describe("BFS-44 R6 every seeded bug is found", () => {
     await pristine?.close();
   });
 
-  it("BFS-44 AC11.1: the list holds 15 to 20 distinct seeded bugs, at least 10 in app_commit_fs_turn_impl, each with one edit site", () => {
+  it("BFS-44 AC11.1: the list holds 15 to 20 distinct seeded bugs, at least 10 in app_commit_fs_turn_impl, each with one edit site", async () => {
     expect(MUTANTS.length).toBeGreaterThanOrEqual(15);
     expect(MUTANTS.length).toBeLessThanOrEqual(20);
     expect(new Set(MUTANTS.map((m) => m.id)).size).toBe(MUTANTS.length);
@@ -154,8 +145,12 @@ describe("BFS-44 R6 every seeded bug is found", () => {
     expect(MUTANTS.filter((m) => m.fn === "app_commit_fs_turn_impl").length).toBeGreaterThanOrEqual(
       10,
     );
-    for (const fn of new Set(MUTANTS.map((m) => m.fn)))
-      expect(activeDefinition(fn).text).toContain(fn);
+    const query = pristine.pool.query.bind(pristine.pool) as Query;
+    for (const m of MUTANTS) {
+      const definition = await installedDefinition(query, m.fn);
+      expect(definition).toContain(m.fn);
+      expect(() => mutantSql(m, definition), m.id).not.toThrow();
+    }
   });
 
   it(`BFS-44 AC11.2: each seeded bug is found within ${MUTANT_RUNS} runs (seed ${FV.seed}) and shrunk to at most ${MAX_SHRUNK_OPS} operations`, async () => {

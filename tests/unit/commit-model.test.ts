@@ -9,10 +9,8 @@ import {
 import { describe, expect, it } from "vitest";
 import {
   checkProperty,
-  DEFAULT_SEED,
   describeFailure,
   judgeFind,
-  K1_RUNS,
   ModelMismatch,
   type ModelRunDetails,
   type Op,
