@@ -1,0 +1,10 @@
+{
+  "name": "brainfs-formal-verification-prototype",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Research prototype. Not part of the pnpm workspace and not part of the check run.",
+  "devDependencies": {
+    "fast-check": "5.0.1"
+  }
+}
