@@ -9,7 +9,7 @@
 //! reference count, the host-wide count of rows that refer to it, and the digest of its inline
 //! bytes. No workspace id, path or content of another workspace is read into the report.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -191,25 +191,74 @@ struct Change {
 }
 
 /// What a path held after a change row, as far as the history can prove it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug)]
 enum Held {
-    Content(String),
-    Absent,
-    /// A rename away from the path: a move empties it, a copy keeps it, and the row does not
-    /// say which. The path is absent or still holds this content.
-    AbsentOr(String),
+    /// The path holds one of `shas`, or no file when `absent_ok`. A rename away from the path
+    /// sets `absent_ok`: a move empties it, a copy keeps it, and the row does not say which.
+    Known {
+        absent_ok: bool,
+        shas: BTreeSet<String>,
+    },
     /// The history cannot prove the content (pruned).
     Unknown,
 }
 
 impl Held {
+    fn absent() -> Held {
+        Held::Known {
+            absent_ok: true,
+            shas: BTreeSet::new(),
+        }
+    }
+
+    fn content(sha: &str) -> Held {
+        Held::Known {
+            absent_ok: false,
+            shas: BTreeSet::from([sha.to_string()]),
+        }
+    }
+
+    /// What a path holds before any history row: nothing, or unknown after a prune.
+    fn initial(pruned: bool) -> Held {
+        if pruned {
+            Held::Unknown
+        } else {
+            Held::absent()
+        }
+    }
+
     /// Whether the path may hold `sha` (`None`: no file).
     fn allows(&self, sha: Option<&str>) -> bool {
         match (self, sha) {
             (Held::Unknown, _) => true,
-            (Held::Absent, None) | (Held::AbsentOr(_), None) => true,
-            (Held::Content(c), Some(s)) | (Held::AbsentOr(c), Some(s)) => c == s,
-            (Held::Absent, Some(_)) | (Held::Content(_), None) => false,
+            (Held::Known { absent_ok, .. }, None) => *absent_ok,
+            (Held::Known { shas, .. }, Some(s)) => shas.contains(s),
+        }
+    }
+
+    /// The rename source after the rename: absent, or what it held before.
+    fn emptied(self) -> Held {
+        match self {
+            Held::Known { shas, .. } => Held::Known {
+                absent_ok: true,
+                shas,
+            },
+            Held::Unknown => Held::Unknown,
+        }
+    }
+
+    fn describe(&self) -> Value {
+        match self {
+            Held::Unknown => Value::Null,
+            Held::Known { absent_ok, shas } => {
+                let list: Vec<&String> = shas.iter().collect();
+                match (absent_ok, list.as_slice()) {
+                    (true, []) => json!("deleted"),
+                    (false, [one]) => json!({ "sha256": one }),
+                    (true, _) => json!({ "deleted_or_sha256": list }),
+                    (false, _) => json!({ "sha256_one_of": list }),
+                }
+            }
         }
     }
 }
@@ -382,148 +431,146 @@ fn db_error_text(e: &tokio_postgres::Error) -> String {
     }
 }
 
-/// What `path` held after change `c`, which touches it as its path or as its rename source.
-fn held_after(by_path: &HashMap<&str, Vec<&Change>>, c: &Change, path: &str, pruned: bool) -> Held {
-    if c.path == path {
-        if c.kind == "delete" {
-            Held::Absent
-        } else {
-            c.sha256.clone().map_or(Held::Absent, Held::Content)
-        }
-    } else {
-        // The rename source: a move empties it, a copy keeps what it held before.
-        match held_before(by_path, path, c.commit_id, pruned) {
-            Held::Content(sha) | Held::AbsentOr(sha) => Held::AbsentOr(sha),
-            Held::Absent => Held::Absent,
-            Held::Unknown => Held::Unknown,
-        }
+/// The state of every path as the history replays it, one commit at a time.
+struct Replay<'a> {
+    state: HashMap<&'a str, Held>,
+    pruned: bool,
+}
+
+impl<'a> Replay<'a> {
+    fn get(&self, path: &str) -> Held {
+        self.state
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| Held::initial(self.pruned))
     }
 }
 
-/// The newest change row before `commit_id` that touches `path`, as its path or as its source.
-fn newest_before<'a>(
-    by_path: &HashMap<&str, Vec<&'a Change>>,
-    path: &str,
-    commit_id: i64,
-) -> Option<&'a Change> {
-    by_path
-        .get(path)
-        .and_then(|rows| rows.iter().rev().find(|c| c.commit_id < commit_id).copied())
-}
-
-/// Every change row by each path it touches, oldest first. Within one commit the path's own row
-/// comes after a rename away from it, so a replacement written in the same commit wins.
-fn index_by_path(changes: &[Change]) -> HashMap<&str, Vec<&Change>> {
-    let mut by_path: HashMap<&str, Vec<&Change>> = HashMap::new();
-    for c in changes {
-        by_path.entry(c.path.as_str()).or_default().push(c);
-        if let Some(prev) = c.previous_path.as_deref()
-            && prev != c.path
-        {
-            by_path.entry(prev).or_default().push(c);
+/// Replays the history in one pass, oldest commit first. `visit` sees each row with the state
+/// before its commit. A rename source is emptied or kept; a row on a path in the same commit
+/// wins over a rename away from it, so a replacement written in that commit counts.
+fn replay<'a>(
+    changes: &'a [Change],
+    pruned: bool,
+    mut visit: impl FnMut(&'a Change, &Replay<'a>),
+) -> Replay<'a> {
+    let mut rows: Vec<&Change> = changes.iter().collect();
+    rows.sort_by(|x, y| (x.commit_id, &x.path).cmp(&(y.commit_id, &y.path)));
+    let mut r = Replay {
+        state: HashMap::new(),
+        pruned,
+    };
+    let mut start = 0;
+    while start < rows.len() {
+        let commit = rows[start].commit_id;
+        let end = rows[start..]
+            .iter()
+            .position(|c| c.commit_id != commit)
+            .map_or(rows.len(), |n| start + n);
+        let group = &rows[start..end];
+        for c in group {
+            visit(c, &r);
         }
+        let own: HashSet<&str> = group.iter().map(|c| c.path.as_str()).collect();
+        let mut next: Vec<(&'a str, Held)> = Vec::new();
+        for c in group {
+            if let Some(from) = c.previous_path.as_deref()
+                && from != c.path
+                && !own.contains(from)
+            {
+                next.push((from, r.get(from).emptied()));
+            }
+        }
+        for c in group {
+            let after = match (c.kind.as_str(), c.sha256.as_deref()) {
+                ("delete", _) | (_, None) => Held::absent(),
+                (_, Some(sha)) => Held::content(sha),
+            };
+            next.push((c.path.as_str(), after));
+        }
+        for (path, held) in next {
+            r.state.insert(path, held);
+        }
+        start = end;
     }
-    for (path, rows) in by_path.iter_mut() {
-        rows.sort_by_key(|c| (c.commit_id, c.path == *path));
-    }
-    by_path
+    r
 }
 
-/// I7: the file of each path equals what the newest change row of that path left there.
+/// I7: the file of each path equals what the history left there.
 fn state_equals_history(
     files: &HashMap<String, String>,
     changes: &[Change],
     pruned: bool,
 ) -> Vec<Value> {
-    let by_path = index_by_path(changes);
-    let mut paths: Vec<&str> = by_path.keys().copied().collect();
-    for p in files.keys() {
-        if !by_path.contains_key(p.as_str()) {
-            paths.push(p.as_str());
-        }
-    }
+    let last = replay(changes, pruned, |_, _| {});
+    let mut paths: Vec<&str> = last.state.keys().copied().collect();
+    paths.extend(files.keys().map(String::as_str));
     paths.sort_unstable();
     paths.dedup();
     let mut broken = Vec::new();
     for path in paths {
         let file = files.get(path);
-        let held = by_path
-            .get(path)
-            .and_then(|rows| rows.last())
-            .map(|c| held_after(&by_path, c, path, pruned));
-        let ok = match &held {
-            Some(h) => h.allows(file.map(String::as_str)),
-            None => pruned,
-        };
-        if !ok {
+        let held = last.get(path);
+        if !held.allows(file.map(String::as_str)) {
             broken.push(json!({
                 "path": path,
                 "file_sha256": file,
-                "history": match held {
-                    Some(Held::Content(sha)) => json!({ "sha256": sha }),
-                    Some(Held::Absent) => json!("deleted"),
-                    Some(Held::AbsentOr(sha)) => json!({ "deleted_or_sha256": sha }),
-                    _ => json!(null),
-                },
+                "history": held.describe(),
             }));
         }
     }
     broken
 }
 
-/// What `path` held before `commit_id`, as the history after the prune shows it.
-fn held_before(
-    by_path: &HashMap<&str, Vec<&Change>>,
-    path: &str,
-    commit_id: i64,
-    pruned: bool,
-) -> Held {
-    match newest_before(by_path, path, commit_id) {
-        Some(prev) => held_after(by_path, prev, path, pruned),
-        None if pruned => Held::Unknown,
-        None => Held::Absent,
-    }
-}
-
 /// I8: each change row's previous digest is the content its path held before the commit. A
 /// rename row names the content of its destination when one was there (the SQL writes
-/// `COALESCE(destination, source)`), else the content of its source.
+/// `COALESCE(destination, source)`), else the content of its source; when the history cannot
+/// say whether the destination was there, both are allowed.
 fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
-    let by_path = index_by_path(changes);
     let mut broken = Vec::new();
-    let mut seen: HashSet<(i64, &str)> = HashSet::new();
-    for c in changes {
-        if !seen.insert((c.commit_id, c.path.as_str())) {
-            continue;
-        }
-        let mut before = held_before(&by_path, c.path.as_str(), c.commit_id, pruned);
+    replay(changes, pruned, |c, r| {
+        let mut before = r.get(c.path.as_str());
         if c.kind == "rename"
-            && matches!(before, Held::Absent)
             && let Some(from) = c.previous_path.as_deref()
+            && let Held::Known {
+                absent_ok: true,
+                shas,
+            } = &before
         {
-            before = held_before(&by_path, from, c.commit_id, pruned);
+            before = match r.get(from) {
+                Held::Unknown => Held::Unknown,
+                Held::Known {
+                    absent_ok,
+                    shas: source,
+                } => Held::Known {
+                    absent_ok,
+                    shas: shas.union(&source).cloned().collect(),
+                },
+            };
         }
         if !before.allows(c.previous_sha256.as_deref()) {
-            let expected = match before {
-                Held::Content(sha) => json!(sha),
-                Held::AbsentOr(sha) => json!({ "deleted_or_sha256": sha }),
-                _ => json!(null),
-            };
             broken.push(json!({
                 "commit_id": c.commit_id,
                 "path": c.path,
                 "op": c.kind,
                 "previous_sha256": c.previous_sha256,
-                "content_before": expected,
+                "content_before": before.describe(),
             }));
         }
-    }
+    });
     broken
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn files_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(p, h)| (p.to_string(), h.to_string()))
+            .collect()
+    }
 
     fn ch(commit_id: i64, path: &str, kind: &str, sha: Option<&str>, prev: Option<&str>) -> Change {
         Change {
@@ -606,6 +653,48 @@ mod tests {
         let mut later = changes.clone();
         later.push(ch(3, "x", "write", Some("C"), Some("B")));
         assert_eq!(hash_chain(&later, false).len(), 1);
+    }
+
+    #[test]
+    fn bfs_44_i8_a_rename_onto_a_vacated_path_names_the_source() {
+        // RR1 FND17: `x` = A and `z` = B; `x` moves to `y`, then `z` moves to `x`. The history
+        // cannot say whether `x` was empty, so its previous digest may be A or B, never C.
+        let rename = |id, to: &str, from: &str, sha, prev| {
+            let mut c = ch(id, to, "rename", Some(sha), Some(prev));
+            c.previous_path = Some(from.to_string());
+            c
+        };
+        let changes = vec![
+            ch(1, "x", "write", Some("A"), None),
+            ch(1, "z", "write", Some("B"), None),
+            rename(2, "y", "x", "A", "A"),
+            rename(3, "x", "z", "B", "B"),
+        ];
+        assert!(hash_chain(&changes, false).is_empty());
+        let files = files_of(&[("x", "B"), ("y", "A")]);
+        assert!(state_equals_history(&files, &changes, false).is_empty());
+        let mut bad = changes.clone();
+        bad[3].previous_sha256 = Some("C".to_string());
+        assert_eq!(hash_chain(&bad, false).len(), 1);
+    }
+
+    #[test]
+    fn bfs_44_fsck_replays_a_long_history_in_one_pass() {
+        // RR1 FND18: 100000 copies of one file must not recurse once per copy.
+        let mut changes = vec![ch(1, "x", "write", Some("A"), None)];
+        for n in 0..100_000 {
+            let mut c = ch(n + 2, &format!("d{n}"), "rename", Some("A"), Some("A"));
+            c.previous_path = Some("x".to_string());
+            changes.push(c);
+        }
+        let started = std::time::Instant::now();
+        assert!(hash_chain(&changes, false).is_empty());
+        let mut files = files_of(&[("x", "A")]);
+        for n in 0..100_000 {
+            files.insert(format!("d{n}"), "A".to_string());
+        }
+        assert!(state_equals_history(&files, &changes, false).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
