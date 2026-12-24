@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { BrainFs } from "@braingrid/brainfs";
 import { createGatewayHandler } from "@braingrid/brainfs/gateway";
 import pg from "pg";
@@ -353,19 +353,22 @@ describe("BFS-44 J3: brainfs fsck checks one workspace", { timeout: 120_000 }, (
 
   describe("BFS-44 AC23: fsck stops with exit 2 when it cannot check", { timeout: 120_000 }, () => {
     let emptyDbUrl = "";
-    const emptyDbName = `brainfs_fsck_empty_${process.pid}`;
+    // A random suffix, and a drop only of a database this file created (RR5 FND35).
+    const emptyDbName = `brainfs_fsck_empty_${process.pid}_${randomBytes(6).toString("hex")}`;
+    let created = false;
 
     beforeAll(async () => {
       const shared = inject("brainfsTestPg");
       if (!shared)
         throw new Error("no shared test Postgres: run this file in the integration project");
       await sql(`CREATE DATABASE ${ident(emptyDbName)}`, [], shared.adminUrl);
+      created = true;
       emptyDbUrl = withDatabase(shared.adminUrl, emptyDbName);
     });
 
     afterAll(async () => {
       const shared = inject("brainfsTestPg");
-      if (shared) {
+      if (shared && created) {
         await sql(
           `DROP DATABASE IF EXISTS ${ident(emptyDbName)} WITH (FORCE)`,
           [],

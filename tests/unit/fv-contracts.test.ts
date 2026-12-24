@@ -156,3 +156,15 @@ describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
     expect(bugs).toMatch(/mutantSql\(mutant, definition\)/);
   });
 });
+
+// RR5 FND35: fsck.test.ts drops only the empty database it created.
+describe("BFS-44 the fsck test cleans up only what it made", { timeout: 30_000 }, () => {
+  it("BFS-44 AC23 cleanup: the empty database is dropped only after this file created it", () => {
+    const text = readFileSync(resolve(REPO_ROOT, "tests/integration/fsck.test.ts"), "utf8");
+    const create = text.indexOf("await sql(`CREATE DATABASE ${ident(emptyDbName)}`");
+    expect(create).toBeGreaterThan(0);
+    expect(text.indexOf("created = true;", create)).toBeGreaterThan(create);
+    expect(text).toContain("if (shared && created) {");
+    expect(text).toMatch(/brainfs_fsck_empty_\$\{process\.pid\}_\$\{randomBytes\(6\)/);
+  });
+});
