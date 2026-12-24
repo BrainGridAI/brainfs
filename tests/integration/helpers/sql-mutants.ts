@@ -168,7 +168,8 @@ export function activeDefinition(fn: string): { file: string; text: string } {
 
 /**
  * The last definition of `fn` in `sources`, in order. A definition starts at the beginning of a
- * line, so a header inside a `--` comment is not one (RR3 FND26).
+ * line outside a block comment, so a header inside a line or block comment is not one
+ * (RR3 FND26).
  */
 export function lastDefinition(
   fn: string,
@@ -177,8 +178,10 @@ export function lastDefinition(
   const header = new RegExp(`^CREATE OR REPLACE FUNCTION ${fn}\\(`, "gm");
   let found: { file: string; text: string } | null = null;
   for (const { file, sql } of sources) {
-    for (const m of sql.matchAll(header)) {
-      const end = sql.indexOf("\n$$;", m.index);
+    // Each block comment is blanked, its newlines kept, so positions stay the same.
+    const code = sql.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
+    for (const m of code.matchAll(header)) {
+      const end = code.indexOf("\n$$;", m.index);
       if (end < 0) throw new Error(`${file}: the definition of ${fn} has no closing $$;`);
       found = { file, text: sql.slice(m.index, end + "\n$$;".length) };
     }

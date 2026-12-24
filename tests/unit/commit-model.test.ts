@@ -273,6 +273,21 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     expect(await judgeFind(details, async () => {})).toMatchObject({ found: true });
   });
 
+  // RR1 FND21: a checkpoint that returns the id of an earlier commit is found too.
+  it("BFS-44 AC1.6 checkpoint: a checkpoint with the commit id of an earlier commit is found", async () => {
+    let first: number | null = null;
+    const fs = await alteredStore("kernos-rr3-fnd21", (what, out) => {
+      first ??= out.commitId;
+      return what === "checkpoint" ? { ...out, commitId: first, headCommitId: first } : out;
+    });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "e", content: "x", expect: "none" },
+      { kind: "checkpoint", session: 0 },
+    ];
+    await expect(runAgainstModel(fs, ops)).rejects.toThrow(/returned commit id .*, not a new one/);
+  });
+
   // RR3 FND28: a commit id, head or parent that the model's ids do not map to is found.
   it("BFS-44 AC1.8: a wrong commit id, head or parent is found", async () => {
     const ops: Op[] = [...prelude(false)];
