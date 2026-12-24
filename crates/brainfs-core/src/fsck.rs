@@ -280,8 +280,8 @@ pub async fn check_workspace(
     let has_schema: bool = client
         .query_one("SELECT to_regclass('fs_workspaces') IS NOT NULL", &[])
         .await
-        .map_err(q)?
-        .get(0);
+        .map_err(q)
+        .and_then(|r| col(&r, 0))?;
     if !has_schema {
         return Err(FsckError::MissingSchema);
     }
@@ -300,13 +300,13 @@ pub async fn check_workspace(
             &[],
         )
         .await
-        .map_err(q)?
-        .get(0);
+        .map_err(q)
+        .and_then(|r| col(&r, 0))?;
     let rls_on = if rls_known {
         tx.query_one("SELECT _brainfs_rls_on()", &[])
             .await
-            .map_err(q)?
-            .get::<_, bool>(0)
+            .map_err(q)
+            .and_then(|r| col::<bool>(&r, 0))?
     } else {
         false
     };
@@ -317,14 +317,14 @@ pub async fn check_workspace(
                 &[],
             )
             .await
-            .map_err(q)?
-            .get(0);
+            .map_err(q)
+            .and_then(|r| col(&r, 0))?;
         if !can_admin {
             let who: String = tx
                 .query_one("SELECT quote_ident(session_user)", &[])
                 .await
-                .map_err(q)?
-                .get(0);
+                .map_err(q)
+                .and_then(|r| col(&r, 0))?;
             return Err(FsckError::AdminRequired(who));
         }
         tx.execute(
@@ -345,7 +345,7 @@ pub async fn check_workspace(
     let Some(row) = row else {
         return Err(FsckError::WorkspaceNotFound(workspace_id.to_string()));
     };
-    let pruned_through: i64 = row.get(0);
+    let pruned_through: i64 = col(&row, 0)?;
 
     let mut broken = Vec::new();
     for inv in &SQL_INVARIANTS {
@@ -357,8 +357,8 @@ pub async fn check_workspace(
                 rows: rows
                     .iter()
                     .take(SAMPLE_ROWS)
-                    .map(|r| r.get::<_, Value>(0))
-                    .collect(),
+                    .map(|r| col::<Value>(r, 0))
+                    .collect::<Result<_, _>>()?,
             });
         }
     }
@@ -371,8 +371,8 @@ pub async fn check_workspace(
         .await
         .map_err(q)?
         .iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
-        .collect();
+        .map(|r| Ok((col::<String>(r, 0)?, col::<String>(r, 1)?)))
+        .collect::<Result<_, FsckError>>()?;
     let changes: Vec<Change> = tx
         .query(
             "SELECT commit_id, path,
@@ -386,15 +386,17 @@ pub async fn check_workspace(
         .await
         .map_err(q)?
         .iter()
-        .map(|r| Change {
-            commit_id: r.get(0),
-            path: r.get(1),
-            previous_path: r.get(2),
-            kind: r.get(3),
-            sha256: r.get(4),
-            previous_sha256: r.get(5),
+        .map(|r| {
+            Ok(Change {
+                commit_id: col(r, 0)?,
+                path: col(r, 1)?,
+                previous_path: col(r, 2)?,
+                kind: col(r, 3)?,
+                sha256: col(r, 4)?,
+                previous_sha256: col(r, 5)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, FsckError>>()?;
     tx.commit().await.map_err(q)?;
 
     let pruned = pruned_through > 0;
@@ -421,6 +423,18 @@ pub async fn check_workspace(
         ok: broken.is_empty(),
         checked: INVARIANT_IDS.to_vec(),
         broken,
+    })
+}
+
+/// One column of a row. A column of an unexpected type is a query error, never a panic (RR6
+/// FND38).
+fn col<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a tokio_postgres::Row,
+    i: usize,
+) -> Result<T, FsckError> {
+    row.try_get(i).map_err(|e| {
+        let name = row.columns().get(i).map_or("?", |c| c.name());
+        FsckError::Query(format!("column {name}: {e}"))
     })
 }
 
