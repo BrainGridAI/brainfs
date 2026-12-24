@@ -105,19 +105,36 @@ const SQL_INVARIANTS: [SqlInvariant; 6] = [
     },
     SqlInvariant {
         id: "I4-blob-present",
-        rule: "every file names a blob that exists, has the same size, and whose inline bytes hash to its digest",
+        rule: "every file names a blob that exists and has the same size, and the inline bytes of every blob that a file or a change row names hash to its digest",
+        // A blob that only the history names is read for its digest: a gcBlobs prune removes
+        // the change rows before their blobs, so a named blob that is gone is not a fault here.
         sql: "SELECT to_jsonb(x) FROM (
                 SELECT f.path, f.sha256, f.byte_size AS file_size, b.byte_size AS blob_size,
                        CASE WHEN b.content IS NULL THEN NULL
-                            ELSE encode(sha256(b.content), 'hex') END AS inline_digest
+                            ELSE encode(sha256(b.content), 'hex') END AS inline_digest,
+                       false AS history_only
                 FROM fs_files f
                 LEFT JOIN fs_blobs b ON b.sha256 = f.sha256
                 WHERE f.workspace_id = $1
+                UNION ALL
+                SELECT NULL, b.sha256, NULL, b.byte_size,
+                       CASE WHEN b.content IS NULL THEN NULL
+                            ELSE encode(sha256(b.content), 'hex') END,
+                       true
+                FROM (
+                  SELECT sha256 AS d FROM fs_commit_changes
+                  WHERE workspace_id = $1 AND sha256 IS NOT NULL
+                  UNION SELECT previous_sha256 FROM fs_commit_changes
+                  WHERE workspace_id = $1 AND previous_sha256 IS NOT NULL
+                ) h
+                JOIN fs_blobs b ON b.sha256 = h.d
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM fs_files f WHERE f.workspace_id = $1 AND f.sha256 = h.d
+                )
               ) x
-              WHERE x.blob_size IS NULL
-                 OR x.blob_size <> x.file_size
+              WHERE (NOT x.history_only AND (x.blob_size IS NULL OR x.blob_size <> x.file_size))
                  OR (x.inline_digest IS NOT NULL AND x.inline_digest <> x.sha256)
-              ORDER BY x.path",
+              ORDER BY x.path, x.sha256",
     },
     SqlInvariant {
         id: "I5-ref-count",
@@ -166,7 +183,8 @@ struct Change {
     commit_id: i64,
     path: String,
     previous_path: Option<String>,
-    /// `physical_op` when the SQL wrote one, else `op`.
+    /// `physical_op` when the SQL wrote one, else `op`. A row with `physical_op` is read as
+    /// the physical change of its path, with no previous path, as the store's history does.
     kind: String,
     sha256: Option<String>,
     previous_sha256: Option<String>,
@@ -178,8 +196,22 @@ enum Held {
     Content(String),
     Absent,
     /// A rename away from the path: a move empties it, a copy keeps it, and the row does not
-    /// say which, so the history cannot prove the content.
+    /// say which. The path is absent or still holds this content.
+    AbsentOr(String),
+    /// The history cannot prove the content (pruned).
     Unknown,
+}
+
+impl Held {
+    /// Whether the path may hold `sha` (`None`: no file).
+    fn allows(&self, sha: Option<&str>) -> bool {
+        match (self, sha) {
+            (Held::Unknown, _) => true,
+            (Held::Absent, None) | (Held::AbsentOr(_), None) => true,
+            (Held::Content(c), Some(s)) | (Held::AbsentOr(c), Some(s)) => c == s,
+            (Held::Absent, Some(_)) | (Held::Content(_), None) => false,
+        }
+    }
 }
 
 /// Checks the invariants of one workspace. Never writes a row.
@@ -294,7 +326,9 @@ pub async fn check_workspace(
         .collect();
     let changes: Vec<Change> = tx
         .query(
-            "SELECT commit_id, path, previous_path, COALESCE(physical_op, op), sha256, previous_sha256
+            "SELECT commit_id, path,
+                    CASE WHEN physical_op IS NULL THEN previous_path END,
+                    COALESCE(physical_op, op), sha256, previous_sha256
              FROM fs_commit_changes
              WHERE workspace_id = $1 AND commit_id > $2 AND is_coalesced = false
              ORDER BY commit_id, path",
@@ -349,7 +383,7 @@ fn db_error_text(e: &tokio_postgres::Error) -> String {
 }
 
 /// What `path` held after change `c`, which touches it as its path or as its rename source.
-fn held_after(c: &Change, path: &str) -> Held {
+fn held_after(by_path: &HashMap<&str, Vec<&Change>>, c: &Change, path: &str, pruned: bool) -> Held {
     if c.path == path {
         if c.kind == "delete" {
             Held::Absent
@@ -357,7 +391,12 @@ fn held_after(c: &Change, path: &str) -> Held {
             c.sha256.clone().map_or(Held::Absent, Held::Content)
         }
     } else {
-        Held::Unknown
+        // The rename source: a move empties it, a copy keeps what it held before.
+        match held_before(by_path, path, c.commit_id, pruned) {
+            Held::Content(sha) | Held::AbsentOr(sha) => Held::AbsentOr(sha),
+            Held::Absent => Held::Absent,
+            Held::Unknown => Held::Unknown,
+        }
     }
 }
 
@@ -411,14 +450,10 @@ fn state_equals_history(
         let held = by_path
             .get(path)
             .and_then(|rows| rows.last())
-            .map(|c| held_after(c, path));
-        let ok = match (&held, file) {
-            // The history cannot prove the content (pruned, or a rename that may be a copy).
-            (Some(Held::Unknown), _) => true,
-            (None, _) => pruned,
-            (Some(Held::Absent), None) => true,
-            (Some(Held::Content(sha)), Some(f)) => sha == f,
-            (Some(Held::Absent), Some(_)) | (Some(Held::Content(_)), None) => false,
+            .map(|c| held_after(&by_path, c, path, pruned));
+        let ok = match &held {
+            Some(h) => h.allows(file.map(String::as_str)),
+            None => pruned,
         };
         if !ok {
             broken.push(json!({
@@ -427,6 +462,7 @@ fn state_equals_history(
                 "history": match held {
                     Some(Held::Content(sha)) => json!({ "sha256": sha }),
                     Some(Held::Absent) => json!("deleted"),
+                    Some(Held::AbsentOr(sha)) => json!({ "deleted_or_sha256": sha }),
                     _ => json!(null),
                 },
             }));
@@ -443,7 +479,7 @@ fn held_before(
     pruned: bool,
 ) -> Held {
     match newest_before(by_path, path, commit_id) {
-        Some(prev) => held_after(prev, path),
+        Some(prev) => held_after(by_path, prev, path, pruned),
         None if pruned => Held::Unknown,
         None => Held::Absent,
     }
@@ -467,12 +503,12 @@ fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
         {
             before = held_before(&by_path, from, c.commit_id, pruned);
         }
-        let expected = match before {
-            Held::Unknown => continue,
-            Held::Absent => None,
-            Held::Content(sha) => Some(sha),
-        };
-        if c.previous_sha256 != expected {
+        if !before.allows(c.previous_sha256.as_deref()) {
+            let expected = match before {
+                Held::Content(sha) => json!(sha),
+                Held::AbsentOr(sha) => json!({ "deleted_or_sha256": sha }),
+                _ => json!(null),
+            };
             broken.push(json!({
                 "commit_id": c.commit_id,
                 "path": c.path,
@@ -530,6 +566,46 @@ mod tests {
         ]
         .into();
         assert!(state_equals_history(&files, &changes, false).is_empty());
+    }
+
+    #[test]
+    fn bfs_44_i7_a_rename_source_is_absent_or_unchanged() {
+        // x = A and z = B, then x is copied to y. x may be absent (a move) or A (a copy), never B.
+        let mut cp = ch(2, "y", "rename", Some("A"), Some("A"));
+        cp.previous_path = Some("x".to_string());
+        let changes = vec![
+            ch(1, "x", "write", Some("A"), None),
+            ch(1, "z", "write", Some("B"), None),
+            cp,
+        ];
+        let file = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(p, s)| (p.to_string(), s.to_string()))
+                .collect()
+        };
+        assert!(
+            state_equals_history(
+                &file(&[("x", "A"), ("y", "A"), ("z", "B")]),
+                &changes,
+                false
+            )
+            .is_empty()
+        );
+        assert!(state_equals_history(&file(&[("y", "A"), ("z", "B")]), &changes, false).is_empty());
+        assert_eq!(
+            state_equals_history(
+                &file(&[("x", "B"), ("y", "A"), ("z", "B")]),
+                &changes,
+                false
+            )
+            .len(),
+            1
+        );
+        // A later write of x must name A or nothing as its previous content, never B.
+        let mut later = changes.clone();
+        later.push(ch(3, "x", "write", Some("C"), Some("B")));
+        assert_eq!(hash_chain(&later, false).len(), 1);
     }
 
     #[test]
