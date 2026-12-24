@@ -144,11 +144,13 @@ describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
       "CREATE OR REPLACE FUNCTION f(x int)\nRETURNS int AS $$\nBEGIN RETURN x; END;\n$$;";
     const comment = "-- CREATE OR REPLACE FUNCTION f(\n-- old body\n$$;";
     const block = `/*\n${real}\n*/`;
+    const nested = `/* outer /* inner */\n${real}\n*/`;
     expect(
       lastDefinition("f", [
         { file: "1.sql", sql: real },
         { file: "2.sql", sql: comment },
         { file: "3.sql", sql: block },
+        { file: "4.sql", sql: nested },
       ]),
     ).toEqual({
       file: "1.sql",

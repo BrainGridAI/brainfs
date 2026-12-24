@@ -167,6 +167,33 @@ export function activeDefinition(fn: string): { file: string; text: string } {
 }
 
 /**
+ * `sql` with every comment blanked, newlines kept, so positions stay the same. Block comments
+ * nest, as in Postgres; a `--` comment runs to the end of its line.
+ */
+export function blankComments(sql: string): string {
+  const out = sql.split("");
+  let depth = 0;
+  for (let i = 0; i < sql.length; i++) {
+    if (sql.startsWith("/*", i)) {
+      depth += 1;
+      out[i] = " ";
+      out[i + 1] = " ";
+      i += 1;
+    } else if (depth > 0 && sql.startsWith("*/", i)) {
+      depth -= 1;
+      out[i] = " ";
+      out[i + 1] = " ";
+      i += 1;
+    } else if (depth > 0) {
+      if (sql[i] !== "\n") out[i] = " ";
+    } else if (sql.startsWith("--", i)) {
+      while (i < sql.length && sql[i] !== "\n") out[i++] = " ";
+    }
+  }
+  return out.join("");
+}
+
+/**
  * The last definition of `fn` in `sources`, in order. A definition starts at the beginning of a
  * line outside a block comment, so a header inside a line or block comment is not one
  * (RR3 FND26).
@@ -178,8 +205,7 @@ export function lastDefinition(
   const header = new RegExp(`^CREATE OR REPLACE FUNCTION ${fn}\\(`, "gm");
   let found: { file: string; text: string } | null = null;
   for (const { file, sql } of sources) {
-    // Each block comment is blanked, its newlines kept, so positions stay the same.
-    const code = sql.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
+    const code = blankComments(sql);
     for (const m of code.matchAll(header)) {
       const end = code.indexOf("\n$$;", m.index);
       if (end < 0) throw new Error(`${file}: the definition of ${fn} has no closing $$;`);

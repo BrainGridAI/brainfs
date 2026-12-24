@@ -57,13 +57,20 @@ async function openBench(mutant?: SqlMutant): Promise<Bench> {
   };
   try {
     if (mutant) {
-      const overloads = await pool.query(
-        "SELECT count(*)::int AS n FROM pg_proc WHERE proname = $1",
+      const installed = await pool.query<{ prosrc: string }>(
+        "SELECT prosrc FROM pg_proc WHERE proname = $1",
         [mutant.fn],
       );
-      if (overloads.rows[0]?.n !== 1) {
+      if (installed.rows.length !== 1) {
         throw new Error(
-          `${mutant.id}: ${mutant.fn} has ${overloads.rows[0]?.n} overloads, expected 1`,
+          `${mutant.id}: ${mutant.fn} has ${installed.rows.length} overloads, expected 1`,
+        );
+      }
+      // RR3 FND26: the text the harness edits is the body Postgres installed.
+      const body = installed.rows[0]?.prosrc ?? "";
+      if (!activeDefinition(mutant.fn).text.includes(body)) {
+        throw new Error(
+          `${mutant.id}: the active definition of ${mutant.fn} is not the installed body`,
         );
       }
       await pool.query(mutantSql(mutant));
