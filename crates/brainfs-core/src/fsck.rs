@@ -530,11 +530,17 @@ fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
     let mut broken = Vec::new();
     replay(changes, pruned, |c, r| {
         let mut before = r.get(c.path.as_str());
-        // A rename has a source, so `COALESCE(destination, source)` is never empty (RR3 FND24).
+        let mut impossible = false;
+        // A rename has a source that held a file, so `COALESCE(destination, source)` is never
+        // empty, pruned history or not (RR3 FND24, RR4 FND33); a source the full history shows
+        // empty cannot be renamed (RR4 FND34).
         if c.kind == "rename"
             && let Some(from) = c.previous_path.as_deref()
         {
-            before = match (before, r.get(from)) {
+            let source = r.get(from);
+            impossible = c.previous_sha256.is_none()
+                || matches!(&source, Held::Known { shas, .. } if shas.is_empty());
+            before = match (before, source) {
                 (Held::Unknown, _) => Held::Unknown,
                 (
                     Held::Known {
@@ -553,7 +559,7 @@ fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
                 },
             };
         }
-        if !before.allows(c.previous_sha256.as_deref()) {
+        if impossible || !before.allows(c.previous_sha256.as_deref()) {
             broken.push(json!({
                 "commit_id": c.commit_id,
                 "path": c.path,
@@ -700,6 +706,34 @@ mod tests {
         assert!(hash_chain(&ok, false).is_empty());
         let mut bad = ok.clone();
         bad[2].previous_sha256 = None;
+        assert_eq!(hash_chain(&bad, false).len(), 1);
+    }
+
+    #[test]
+    fn bfs_44_i8_a_pruned_rename_still_names_a_previous_digest() {
+        // RR4 FND33: the history of `x` is pruned; a rename of `x` to a new `y` with no
+        // previous digest is broken all the same.
+        let mut mv = ch(5, "y", "rename", Some("A"), Some("A"));
+        mv.previous_path = Some("x".to_string());
+        assert!(hash_chain(std::slice::from_ref(&mv), true).is_empty());
+        mv.previous_sha256 = None;
+        assert_eq!(hash_chain(&[mv], true).len(), 1);
+    }
+
+    #[test]
+    fn bfs_44_i8_a_rename_from_a_path_that_never_held_a_file_is_broken() {
+        // RR4 FND34: `x` = A and `y` = B, then a rename onto `y` that names `z`, which never
+        // held a file, as its source.
+        let mut mv = ch(2, "y", "rename", Some("A"), Some("B"));
+        mv.previous_path = Some("x".to_string());
+        let ok = vec![
+            ch(1, "x", "write", Some("A"), None),
+            ch(1, "y", "write", Some("B"), None),
+            mv.clone(),
+        ];
+        assert!(hash_chain(&ok, false).is_empty());
+        let mut bad = ok.clone();
+        bad[2].previous_path = Some("z".to_string());
         assert_eq!(hash_chain(&bad, false).len(), 1);
     }
 
