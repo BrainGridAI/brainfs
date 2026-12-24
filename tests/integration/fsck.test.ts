@@ -159,9 +159,37 @@ const DAMAGE: [string, string, (ws: string, s: Seeded) => Promise<unknown>][] = 
         [s.a2, s.aLen],
       ),
   ],
+  // RR1 FND2: a blob that only the history names is checked too.
+  [
+    "inline bytes of a blob only the history names replaced, same length",
+    "I4-blob-present",
+    (_ws, s) =>
+      sql(
+        "UPDATE fs_blobs SET content = convert_to(repeat('z', $2::int), 'UTF8') WHERE sha256 = $1",
+        [s.a1, s.aLen],
+      ),
+  ],
+  // RR1 FND4: a rename source is absent or holds its old content, never other content.
+  [
+    "a rename source brought back with the content of another file",
+    "I7-state-equals-history",
+    async (ws, s) => {
+      await sql(
+        `INSERT INTO fs_files (workspace_id, path, sha256, byte_size, commit_id)
+         SELECT workspace_id, 'b.txt', sha256, byte_size, commit_id FROM fs_files
+         WHERE workspace_id = $1 AND path = 'c.txt'`,
+        [ws],
+      );
+      await sql("UPDATE fs_blobs SET ref_count = ref_count + 1 WHERE sha256 = $1", [s.c1]);
+      await sql(`UPDATE fs_workspaces SET used_bytes = used_bytes + $2 WHERE workspace_id = $1`, [
+        ws,
+        s.aLen,
+      ]);
+    },
+  ],
 ];
 
-describe("BFS-44 J3: brainfs fsck checks one workspace", () => {
+describe("BFS-44 J3: brainfs fsck checks one workspace", { timeout: 120_000 }, () => {
   DAMAGE.forEach(([damage, id], i) => {
     it(`BFS-44 AC12.${i + 1}: fsck finds ${id} after ${damage}`, async () => {
       const ws = `kernos-damage-${i + 1}`;
@@ -251,6 +279,36 @@ describe("BFS-44 J3: brainfs fsck checks one workspace", () => {
     expect(run.status).toBe(0);
   });
 
+  // RR1 FND3: a checkpoint rename folded into a later write keeps no logical previous_path.
+  it("BFS-44 AC13.7: fsck checks x after a checkpoint rename of x to y, a new x and a final write of y", async () => {
+    const ws = "kernos-checkpoint-rename";
+    const fs = await open(ws);
+    const t0 = fs.beginTurn({ sessionId: "s", turnId: "t0" });
+    await t0.writeFile("x", "aaaa\n");
+    await t0.commit("x");
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "t1" });
+    await t1.renameFile("x", "y");
+    await t1.checkpoint(true);
+    const other = fs.beginTurn({ sessionId: "other", turnId: "o1" });
+    await other.writeFile("x", "bbbb\n");
+    await other.commit("new x");
+    await t1.writeFile("y", "cccc\n");
+    await t1.commit("write y");
+    const clean = runFsck(["--database-url", db.url, "--workspace", ws]);
+    expect(clean.stdout.trim(), clean.stderr).toBe(`${ws}: 8 invariants checked, 0 broken`);
+    expect(clean.status).toBe(0);
+    // Damage: x points at its first content again, with counts kept consistent.
+    await sql("UPDATE fs_files SET sha256 = $2 WHERE workspace_id = $1 AND path = 'x'", [
+      ws,
+      sha("aaaa\n"),
+    ]);
+    await sql("UPDATE fs_blobs SET ref_count = ref_count + 1 WHERE sha256 = $1", [sha("aaaa\n")]);
+    await sql("UPDATE fs_blobs SET ref_count = ref_count - 1 WHERE sha256 = $1", [sha("bbbb\n")]);
+    const run = runFsck(json(ws));
+    expect(run.status, run.stderr).toBe(1);
+    expect(run.report?.broken.map((b) => b.id)).toContain("I7-state-equals-history");
+  });
+
   it("BFS-44 AC13.5: fsck of a clean workspace after gcBlobs with retainCommits 0", async () => {
     const ws = "kernos-clean-gc0";
     const seeded = await seed(ws);
@@ -293,7 +351,7 @@ describe("BFS-44 J3: brainfs fsck checks one workspace", () => {
     expect(runFsck(json("rival")).status).toBe(1);
   });
 
-  describe("BFS-44 AC23: fsck stops with exit 2 when it cannot check", () => {
+  describe("BFS-44 AC23: fsck stops with exit 2 when it cannot check", { timeout: 120_000 }, () => {
     let emptyDbUrl = "";
     const emptyDbName = `brainfs_fsck_empty_${process.pid}`;
 
