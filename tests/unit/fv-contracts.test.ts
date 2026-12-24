@@ -38,7 +38,7 @@ describe("BFS-44 fsck stays off the npm package (R9)", () => {
   });
 });
 
-// The test files this change adds, other than this one. C5 extends the list with its files.
+// The test files this change adds, other than this one.
 const NEW_TEST_FILES = [
   "tests/support/commit-model.ts",
   "tests/unit/commit-model.test.ts",
@@ -46,12 +46,16 @@ const NEW_TEST_FILES = [
   "tests/integration/commit-model-rls.test.ts",
   "tests/integration/fsck.test.ts",
   "tests/integration/helpers/fsck.ts",
+  "tests/integration/turn-orders.test.ts",
+  "tests/integration/seeded-bugs.test.ts",
+  "tests/integration/helpers/sql-mutants.ts",
 ];
 /** The files that run the model: each takes its seed and runs from the one reader. */
 const MODEL_TEST_FILES = [
   "tests/unit/commit-model.test.ts",
   "tests/integration/commit-model.test.ts",
   "tests/integration/commit-model-rls.test.ts",
+  "tests/integration/seeded-bugs.test.ts",
 ];
 
 describe("BFS-44 the added tests are deterministic (R12)", () => {
