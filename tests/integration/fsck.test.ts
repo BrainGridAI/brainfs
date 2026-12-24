@@ -234,6 +234,23 @@ describe("BFS-44 J3: brainfs fsck checks one workspace", () => {
     expect(run.status).toBe(0);
   });
 
+  // Found by the model test (BFS-44 AC2): a rename onto an existing file names the
+  // destination's old content as its previous digest, and fsck read the source's.
+  it("BFS-44 AC13.6: fsck of a clean workspace after a rename of a onto an existing c", async () => {
+    const ws = "kernos-clean-rename-onto";
+    const fs = await open(ws);
+    const t0 = fs.beginTurn({ sessionId: "s", turnId: "t0" });
+    await t0.writeFile("a", "pppppppp");
+    await t0.writeFile("c", "qqqqqqqq");
+    await t0.commit("a and c");
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "t1" });
+    await t1.renameFile("a", "c");
+    await t1.commit("rename a onto c");
+    const run = runFsck(["--database-url", db.url, "--workspace", ws]);
+    expect(run.stdout.trim(), run.stderr).toBe(`${ws}: 8 invariants checked, 0 broken`);
+    expect(run.status).toBe(0);
+  });
+
   it("BFS-44 AC13.5: fsck of a clean workspace after gcBlobs with retainCommits 0", async () => {
     const ws = "kernos-clean-gc0";
     const seeded = await seed(ws);

@@ -4533,6 +4533,8 @@ impl BrainFsStore for MemoryStore {
             }
         }
         st.claims.retain(|c| c.expires_at > now);
+        // The claims of every mutation come before any hash check, as app_commit_fs_turn_impl
+        // does, so a commit that breaks both rules gets path_claimed from every store.
         for m in &input.mutations {
             let abs = format!("/{}", m.path);
             for claim in &st.claims {
@@ -4558,6 +4560,8 @@ impl BrainFsStore for MemoryStore {
                     }
                 }
             }
+        }
+        for m in &input.mutations {
             if m.check_expected {
                 let actual = st
                     .files

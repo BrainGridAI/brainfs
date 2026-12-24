@@ -1,4 +1,8 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 // BFS-44: contracts of the verification work that need no database.
 
@@ -31,5 +35,40 @@ describe("BFS-44 fsck stays off the npm package (R9)", () => {
     names.push(...namesOf(fs), ...namesOf(fs.beginTurn({ sessionId: "s", turnId: "t" })));
     expect(names.length).toBeGreaterThan(20);
     expect(names.filter((n) => n.toLowerCase().includes("fsck"))).toEqual([]);
+  });
+});
+
+// The test files this change adds, other than this one. C5 extends the list with its files.
+const NEW_TEST_FILES = [
+  "tests/support/commit-model.ts",
+  "tests/unit/commit-model.test.ts",
+  "tests/integration/commit-model.test.ts",
+  "tests/integration/commit-model-rls.test.ts",
+  "tests/integration/fsck.test.ts",
+  "tests/integration/helpers/fsck.ts",
+];
+/** The files that run the model: each takes its seed and runs from the one reader. */
+const MODEL_TEST_FILES = [
+  "tests/unit/commit-model.test.ts",
+  "tests/integration/commit-model.test.ts",
+  "tests/integration/commit-model-rls.test.ts",
+];
+
+describe("BFS-44 the added tests are deterministic (R12)", () => {
+  it("BFS-44 AC24: no added test retries, and each model test file reads FV_SEED and FV_RUNS through the one reader", () => {
+    const retry = [/retry\s*:/, /\.retry\(/];
+    for (const rel of ["vitest.config.ts", ...NEW_TEST_FILES]) {
+      const file = resolve(REPO_ROOT, rel);
+      expect(existsSync(file), `${rel} exists`).toBe(true);
+      const text = readFileSync(file, "utf8");
+      for (const rx of retry) expect(rx.test(text), `${rel} matches ${rx}`).toBe(false);
+    }
+    for (const rel of MODEL_TEST_FILES) {
+      const text = readFileSync(resolve(REPO_ROOT, rel), "utf8");
+      expect(text, `${rel} calls readFvConfig`).toMatch(/const FV = readFvConfig\(\);/);
+      expect(text, `${rel} reads no FV_ variable itself`).not.toMatch(
+        /process\.env\.FV_|env\[["']FV_/,
+      );
+    }
   });
 });

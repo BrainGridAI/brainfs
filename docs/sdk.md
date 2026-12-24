@@ -114,6 +114,18 @@ If another session modified `/src/billing/calc.ts` after `turn` observed its bas
 
 A commit that breaks more than one rule gets one code, the same on every store (in-memory, `databaseUrl` and `dbAdapter`). The checks run in this order: `path_claimed`, then each mutation in turn (`cas_conflict` for a changed digest, `not_found` for a missing rename source), then `quota_exceeded` when the turn would pass `maxBytes`, then `invalid_argument` when a path would be both a file and a directory.
 
+A turn checks each path it changes at commit time:
+
+- A path the turn read must still hold the content it read (`cas_conflict` otherwise).
+- A path written with `expectedHash` must hold that hash, or not exist for `expectedHash: null`.
+- A path written blind (no read, no `expectedHash`) must not have changed in another turn since the turn's first blind change.
+
+`renameFile(from, to)` moves the content of `from` to `to` at commit time. With `copySource: true`, `from` stays. With `expectedTargetHash`, `to` must hold that hash (or not exist for `null`). The commit fails with `not_found` when another turn deleted `from` first, and with `cas_conflict` when another turn changed `from` after this turn read it.
+
+`checkpoint(true)` commits what the turn has buffered so far, and other turns see it at once. The turn stays open: its later changes expect the content the checkpoint wrote, so the final `commit()` fails with `cas_conflict` when another turn changed one of those paths after the checkpoint. A refused final commit does not undo a checkpoint.
+
+A dropped reply is safe to retry. Call `commit()` again on the same turn object, or begin a new turn with the same `(sessionId, turnId)` and the same changes: brainfs returns the first `commitId` with `idempotent: true` and applies nothing twice. A retry with other changes fails with `invalid_argument`.
+
 ### Batch reads and writes (`readFiles` and `writeFiles`)
 
 Use `fs.readFiles(paths)`, `turn.readFiles(paths)`, and `turn.writeFiles(items)` to read or stage many files in one round trip. Each method still resolves symlinks, routes projected paths, and records Compare-And-Set base digests:

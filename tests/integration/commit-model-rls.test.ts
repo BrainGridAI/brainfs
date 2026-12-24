@@ -1,9 +1,19 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { BrainFs } from "@braingrid/brainfs";
+import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { CLI_BIN, runFsck } from "./helpers/fsck.js";
+import {
+  checkProperty,
+  describeFailure,
+  type Op,
+  opsArb,
+  QUOTA_BYTES,
+  readFvConfig,
+  runAgainstModel,
+} from "../support/commit-model.js";
+import { CLI_BIN, fsckWorkspace, runFsck } from "./helpers/fsck.js";
 import { ident } from "./helpers/global-setup-postgres.js";
 import {
   dropTestDatabase,
@@ -21,6 +31,7 @@ const BRAINFS_ROLES = ["brainfs_app", "brainfs_admin"] as const;
 const PW = randomBytes(18).toString("hex");
 const ROLE_VALID_UNTIL = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
 const APP_LOGIN = `brainfs_fsck_app_${process.pid}`;
+const FV = readFvConfig();
 
 let lockClient: pg.Client | null = null;
 let rlsDb: TestDatabase | null = null;
@@ -108,6 +119,36 @@ afterAll(async () => {
 }, 180_000);
 
 describe("BFS-44 the RLS-on store", () => {
+  it(`BFS-44 AC2.3: the databaseUrl store with RLS on agrees with the model (seed ${FV.seed}, ${FV.runs.rls} runs)`, async () => {
+    const db = rlsDatabase();
+    const rls = await sql(db.url, "SELECT _brainfs_rls_on() AS on");
+    expect(rls[0]?.on).toBe(true);
+    let workspaceNo = 0;
+    const stats = new Map<string, number>();
+    const started = Date.now();
+    const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
+      workspaceNo += 1;
+      const workspaceId = `kernos-model-rls-${workspaceNo}`;
+      const fs = await BrainFs.open({
+        workspaceId,
+        databaseUrl: db.url,
+        maxBytes: QUOTA_BYTES,
+        withRls: true,
+      });
+      await runAgainstModel(fs, ops, {
+        audit: async () => fsckWorkspace(db.url, workspaceId),
+        stats,
+      });
+    });
+    const details = await checkProperty(prop, { seed: FV.seed, numRuns: FV.runs.rls });
+    const ms = Date.now() - started;
+    const reached = [...stats].sort().map(([k, n]) => `${k}=${n}`);
+    process.stdout.write(
+      `[FV] rls: ${details.numRuns} runs, ${ms} ms\n[FV]   ${reached.join(", ")}\n`,
+    );
+    expect(details.failed, details.failed ? describeFailure(details) : "").toBe(false);
+  }, 600_000);
+
   it("BFS-44 AC23.4: with RLS on, fsck as a login without brainfs_admin stops with exit 2 and the grant", async () => {
     const db = rlsDatabase();
     const fs = await BrainFs.open({ workspaceId: "kernos", databaseUrl: db.url });

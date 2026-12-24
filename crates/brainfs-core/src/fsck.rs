@@ -72,7 +72,7 @@ pub const INVARIANT_IDS: [&str; 8] = [
 ];
 
 const I7_RULE: &str = "each file equals the newest change row of its path, and a path whose newest change is not a delete has a file";
-const I8_RULE: &str = "each change row names, as previous content, the content its path (or its rename source) held before the commit";
+const I8_RULE: &str = "each change row names, as previous content, the content its path held before the commit (for a rename onto an empty path, the content of its source)";
 
 const SQL_INVARIANTS: [SqlInvariant; 6] = [
     SqlInvariant {
@@ -435,8 +435,23 @@ fn state_equals_history(
     broken
 }
 
-/// I8: each change row's previous digest is the content its path held before the commit (for a
-/// rename, the content of its source).
+/// What `path` held before `commit_id`, as the history after the prune shows it.
+fn held_before(
+    by_path: &HashMap<&str, Vec<&Change>>,
+    path: &str,
+    commit_id: i64,
+    pruned: bool,
+) -> Held {
+    match newest_before(by_path, path, commit_id) {
+        Some(prev) => held_after(prev, path),
+        None if pruned => Held::Unknown,
+        None => Held::Absent,
+    }
+}
+
+/// I8: each change row's previous digest is the content its path held before the commit. A
+/// rename row names the content of its destination when one was there (the SQL writes
+/// `COALESCE(destination, source)`), else the content of its source.
 fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
     let by_path = index_by_path(changes);
     let mut broken = Vec::new();
@@ -445,16 +460,13 @@ fn hash_chain(changes: &[Change], pruned: bool) -> Vec<Value> {
         if !seen.insert((c.commit_id, c.path.as_str())) {
             continue;
         }
-        let from = if c.kind == "rename" {
-            c.previous_path.as_deref().unwrap_or(c.path.as_str())
-        } else {
-            c.path.as_str()
-        };
-        let before = match newest_before(&by_path, from, c.commit_id) {
-            Some(prev) => held_after(prev, from),
-            None if pruned => Held::Unknown,
-            None => Held::Absent,
-        };
+        let mut before = held_before(&by_path, c.path.as_str(), c.commit_id, pruned);
+        if c.kind == "rename"
+            && matches!(before, Held::Absent)
+            && let Some(from) = c.previous_path.as_deref()
+        {
+            before = held_before(&by_path, from, c.commit_id, pruned);
+        }
         let expected = match before {
             Held::Unknown => continue,
             Held::Absent => None,
@@ -518,6 +530,27 @@ mod tests {
         ]
         .into();
         assert!(state_equals_history(&files, &changes, false).is_empty());
+    }
+
+    #[test]
+    fn bfs_44_i8_reads_a_rename_onto_a_file_against_its_destination() {
+        // `a` = A and `c` = C, then `a` renames onto `c`: the SQL writes C, what `c` held.
+        let mut mv = ch(2, "c", "rename", Some("A"), Some("C"));
+        mv.previous_path = Some("a".to_string());
+        let changes = vec![
+            ch(1, "a", "write", Some("A"), None),
+            ch(1, "c", "write", Some("C"), None),
+            mv.clone(),
+        ];
+        assert!(hash_chain(&changes, false).is_empty());
+        let mut wrong = mv;
+        wrong.previous_sha256 = Some("A".to_string());
+        let bad = vec![
+            ch(1, "a", "write", Some("A"), None),
+            ch(1, "c", "write", Some("C"), None),
+            wrong,
+        ];
+        assert_eq!(hash_chain(&bad, false).len(), 1);
     }
 
     #[test]

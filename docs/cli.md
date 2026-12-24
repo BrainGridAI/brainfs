@@ -80,7 +80,7 @@ transaction, reads only the named workspace and the blobs its rows name, and wri
 | `I5-ref-count` | a blob's `ref_count` equals its file rows plus change rows plus pin rows |
 | `I6-file-or-directory` | no path is a file and a directory at the same time |
 | `I7-state-equals-history` | each file equals the newest change of its path, and a path whose newest change is not a delete has a file |
-| `I8-hash-chain` | each change names, as previous content, the content its path (or its rename source) held before |
+| `I8-hash-chain` | each change names, as previous content, the content its path held before (for a rename onto an empty path, the content of its source) |
 
 I7 and I8 read the history after the last `gcBlobs` prune only, and skip a step the history
 cannot prove (a rename row can be a move or a copy).
