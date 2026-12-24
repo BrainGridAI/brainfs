@@ -1,12 +1,10 @@
 import { BrainFs, type BrainFsDbAdapter } from "@braingrid/brainfs";
-import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   checkProperty,
   ModelMismatch,
   type Op,
-  opsArb,
   PRELUDE_LENGTH,
   QUOTA_BYTES,
   readFvConfig,
@@ -105,11 +103,17 @@ async function hunt(mutant: SqlMutant, pristine: Bench): Promise<Verdict> {
   const started = Date.now();
   const bench = await openBench(mutant);
   try {
-    const prop = fc.asyncProperty(opsArb, (ops: Op[]) => runOnBench(bench, ops));
-    const details = await checkProperty(prop, { seed: FV.seed, numRuns: MUTANT_RUNS });
+    const details = await checkProperty((ops: Op[]) => runOnBench(bench, ops), {
+      seed: FV.seed,
+      numRuns: MUTANT_RUNS,
+    });
     const failure = details.errorInstance;
-    const harnessError =
-      details.failed && !(failure instanceof ModelMismatch) ? String(failure) : null;
+    // RR1 FND6 and FND11: a harness error in any run or shrink attempt voids the verdict.
+    const harnessError = !details.failed
+      ? null
+      : !(failure instanceof ModelMismatch)
+        ? String(failure)
+        : (details.harnessErrors[0] ?? null);
     const opsRun = failure instanceof ModelMismatch ? failure.opsRun : undefined;
     const ops = (details.counterexample?.[0] ?? []).slice(0, opsRun);
     let pristinePasses = false;
@@ -171,11 +175,10 @@ describe("BFS-44 R6 every seeded bug is found", () => {
     for (const m of MUTANTS) {
       const v = verdicts.get(m.id);
       if (!v) continue;
-      const generated = v.ops.slice(PRELUDE_LENGTH);
       lines.push(
         `[FV] ${v.id}: ${v.found ? "FOUND" : "MISSED"} at run ${v.run}, ${v.shrinks} shrinks, ${v.ms} ms`,
         `[FV]   bug: ${m.breaks}`,
-        `[FV]   shortest counterexample (${generated.length} operations after the prelude): ${generated.map(showOp).join("; ")}`,
+        `[FV]   shortest counterexample (${v.ops.length} operations, ${Math.max(0, v.ops.length - PRELUDE_LENGTH)} after the prelude): ${v.ops.map(showOp).join("; ")}`,
         `[FV]   ${v.harnessError ?? v.why}`,
       );
     }

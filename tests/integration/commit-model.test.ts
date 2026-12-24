@@ -1,12 +1,10 @@
 import { BrainFs, type BrainFsDbAdapter, BrainFsSdkError } from "@braingrid/brainfs";
-import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   checkProperty,
   describeFailure,
   type Op,
-  opsArb,
   QUOTA_BYTES,
   readFvConfig,
   runAgainstModel,
@@ -101,7 +99,7 @@ describe("BFS-44 the Postgres commit protocol", () => {
   async function modelRuns(kind: "dbAdapter" | "databaseUrl", seed: number, numRuns: number) {
     const started = Date.now();
     const stats = new Map<string, number>();
-    const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
+    const prop = async (ops: Op[]) => {
       workspaceNo += 1;
       const workspaceId = `kernos-model-${kind}-${workspaceNo}`;
       const fs =
@@ -112,7 +110,7 @@ describe("BFS-44 the Postgres commit protocol", () => {
         audit: async () => fsckWorkspace(databaseUrl, workspaceId),
         stats,
       });
-    });
+    };
     const details = await checkProperty(prop, { seed, numRuns });
     const ms = Date.now() - started;
     const reached = [...stats].sort().map(([k, n]) => `${k}=${n}`);

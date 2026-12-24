@@ -1,14 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { BrainFs } from "@braingrid/brainfs";
-import * as fc from "fast-check";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import {
   checkProperty,
   describeFailure,
   type Op,
-  opsArb,
   QUOTA_BYTES,
   readFvConfig,
   runAgainstModel,
@@ -126,7 +124,7 @@ describe("BFS-44 the RLS-on store", () => {
     let workspaceNo = 0;
     const stats = new Map<string, number>();
     const started = Date.now();
-    const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
+    const prop = async (ops: Op[]) => {
       workspaceNo += 1;
       const workspaceId = `kernos-model-rls-${workspaceNo}`;
       const fs = await BrainFs.open({
@@ -139,7 +137,7 @@ describe("BFS-44 the RLS-on store", () => {
         audit: async () => fsckWorkspace(db.url, workspaceId),
         stats,
       });
-    });
+    };
     const details = await checkProperty(prop, { seed: FV.seed, numRuns: FV.runs.rls });
     const ms = Date.now() - started;
     const reached = [...stats].sort().map(([k, n]) => `${k}=${n}`);

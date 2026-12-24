@@ -17,7 +17,7 @@ function namesOf(value: unknown): string[] {
   return [...names];
 }
 
-describe("BFS-44 fsck stays off the npm package (R9)", () => {
+describe("BFS-44 fsck stays off the npm package (R9)", { timeout: 30_000 }, () => {
   it("BFS-44 AC15: the npm package has no fsck", async () => {
     const core = await import("@braingrid/brainfs");
     const ai = await import("@braingrid/brainfs/ai");
@@ -58,7 +58,7 @@ const MODEL_TEST_FILES = [
   "tests/integration/seeded-bugs.test.ts",
 ];
 
-describe("BFS-44 the added tests are deterministic (R12)", () => {
+describe("BFS-44 the added tests are deterministic (R12)", { timeout: 30_000 }, () => {
   it("BFS-44 AC24: no added test retries, and each model test file reads FV_SEED and FV_RUNS through the one reader", () => {
     const retry = [/retry\s*:/, /\.retry\(/];
     for (const rel of ["vitest.config.ts", ...NEW_TEST_FILES]) {

@@ -124,7 +124,7 @@ A turn checks each path it changes at commit time:
 
 `checkpoint(true)` commits what the turn has buffered so far, and other turns see it at once. The turn stays open: its later changes expect the content the checkpoint wrote, so the final `commit()` fails with `cas_conflict` when another turn changed one of those paths after the checkpoint. A refused final commit does not undo a checkpoint.
 
-A dropped reply is safe to retry. Call `commit()` again on the same turn object, or begin a new turn with the same `(sessionId, turnId)` and the same changes: brainfs returns the first `commitId` with `idempotent: true` and applies nothing twice. A retry with other changes fails with `invalid_argument`.
+A dropped reply is safe to retry. Call `commit()` again on the same turn object, or begin a new turn with the same `(sessionId, turnId)`, the same changes and the same commit message: brainfs returns the first `commitId` with `idempotent: true` and applies nothing twice. A retry with other changes or another message fails with `invalid_argument`.
 
 ### Batch reads and writes (`readFiles` and `writeFiles`)
 

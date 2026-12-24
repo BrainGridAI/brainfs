@@ -33,7 +33,7 @@ export interface FvConfig {
 }
 
 function positiveInteger(name: string, raw: string | undefined): number | undefined {
-  if (raw === undefined || raw === "") return undefined;
+  if (raw === undefined) return undefined;
   const n = Number(raw);
   if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(n)) {
     throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
@@ -258,6 +258,14 @@ interface ChangeRow {
   commitId: number;
   path: string;
   prev: string | null;
+  op: "write" | "rename" | "delete";
+}
+
+/** The commits of one (session, turn): its checkpoints, then its final commit. */
+interface CommitRow {
+  owner: string;
+  checkpointSeq: number;
+  superseded: boolean;
 }
 
 interface ClaimRow {
@@ -286,7 +294,7 @@ export class ServerModel {
   readonly files = new Map<string, FileRow>();
   readonly changes: ChangeRow[] = [];
   readonly claims: ClaimRow[] = [];
-  private readonly commitOwner = new Map<number, string>();
+  private readonly commits = new Map<number, CommitRow>();
   head = 0;
   private nextClaimId = 0;
 
@@ -328,16 +336,27 @@ export class ServerModel {
     return true;
   }
 
-  commit(session: string, turn: string, base: number | null, muts: Mutation[]): CommitResult {
+  /**
+   * One commit. `checkpointSeq` is 0 for the final commit of a turn and 1 or more for a
+   * checkpoint; a final commit folds the change rows of its live checkpoints into its own.
+   */
+  commit(
+    session: string,
+    turn: string,
+    base: number | null,
+    muts: Mutation[],
+    checkpointSeq = 0,
+  ): CommitResult {
     const owner = `${session}\u0000${turn}`;
-    const own = (commitId: number) => this.commitOwner.get(commitId) === owner;
+    const own = (commitId: number) => this.commits.get(commitId)?.owner === owner;
     const record = () => {
       this.head += 1;
-      this.commitOwner.set(this.head, owner);
+      this.commits.set(this.head, { owner, checkpointSeq, superseded: false });
       return this.head;
     };
     if (muts.length === 0) {
-      record();
+      const commitId = record();
+      if (checkpointSeq === 0) this.coalesce(owner, commitId, false);
       return { code: "ok", usedBytes: this.usedBytes };
     }
 
@@ -428,14 +447,75 @@ export class ServerModel {
     }
     for (const m of muts) {
       if (m.op === "delete") {
-        if (pre.has(m.path)) this.changes.push({ commitId, path: m.path, prev: null });
+        if (pre.has(m.path))
+          this.changes.push({ commitId, path: m.path, prev: null, op: "delete" });
       } else {
-        this.changes.push({ commitId, path: m.path, prev: m.op === "rename" ? m.from : null });
+        this.changes.push({
+          commitId,
+          path: m.path,
+          prev: m.op === "rename" ? m.from : null,
+          op: m.op,
+        });
       }
     }
     this.files.clear();
     for (const [p, row] of next) this.files.set(p, row);
+    if (checkpointSeq === 0) this.coalesce(owner, commitId, true);
     return { code: "ok", usedBytes: this.usedBytes };
+  }
+
+  /**
+   * `app_commit_fs_turn_impl` coalescing: each change row of a live checkpoint of this turn
+   * joins the final commit, unless another turn changed its path later, or this turn later
+   * renamed away from it or deleted it. The empty-commit path only inserts; the other path
+   * merges a rename origin into a row the final commit already has on that path.
+   */
+  private coalesce(owner: string, commitId: number, merge: boolean): void {
+    const live = (id: number) => {
+      const c = this.commits.get(id);
+      return c !== undefined && c.owner === owner && c.checkpointSeq >= 1 && !c.superseded;
+    };
+    if (![...this.commits.keys()].some(live)) return;
+    const own = (id: number) => this.commits.get(id)?.owner === owner;
+    const candidates = this.changes
+      .filter((cc) => live(cc.commitId))
+      .filter(
+        (cc) =>
+          !this.changes.some(
+            (ext) =>
+              (ext.path === cc.path || ext.prev === cc.path) &&
+              ext.commitId > cc.commitId &&
+              !own(ext.commitId),
+          ),
+      )
+      .filter(
+        (cc) =>
+          !this.changes.some(
+            (self) =>
+              own(self.commitId) &&
+              self.commitId > cc.commitId &&
+              (self.prev === cc.path || (self.path === cc.path && self.op === "delete")),
+          ),
+      )
+      .sort((a, b) => {
+        const sa = this.commits.get(a.commitId)?.checkpointSeq ?? 0;
+        const sb = this.commits.get(b.commitId)?.checkpointSeq ?? 0;
+        return sb - sa || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+      });
+    for (const cc of candidates) {
+      const cur = this.changes.find((r) => r.commitId === commitId && r.path === cc.path);
+      if (cur) {
+        if (merge && cc.prev !== null && cur.op !== "delete") {
+          cur.prev = cur.prev ?? cc.prev;
+          if (cc.op === "rename" && cur.op === "write") cur.op = "rename";
+        }
+      } else {
+        this.changes.push({ commitId, path: cc.path, prev: cc.prev, op: cc.op });
+      }
+    }
+    for (const c of this.commits.values()) {
+      if (c.owner === owner && c.checkpointSeq >= 1) c.superseded = true;
+    }
   }
 }
 
@@ -664,7 +744,7 @@ export class TurnModel {
     const muts = this.mutations(snapshot, this.expected);
     const seq = this.checkpointSeq + 1;
     // A checkpoint belongs to its turn: the server knows it by (session, turn), as the final commit.
-    const res = this.server.commit(this.session, this.turn, this.base, muts);
+    const res = this.server.commit(this.session, this.turn, this.base, muts, seq);
     if (res.code !== "ok") return res;
     for (const [p, ov] of snapshot) {
       if (ov.kind === "deleted") {
@@ -796,7 +876,6 @@ export async function runAgainstModel(
 
   for (const op of ops) {
     trace.push(showOp(op));
-    let stateMayChange = false;
     if (op.kind === "read") {
       const t = turnOf(op.session);
       const want = t.model.read(op.path);
@@ -854,7 +933,6 @@ export async function runAgainstModel(
             ? `ok ${want.usedBytes}`
             : want.code;
       compare(op, "checkpoint", wantText, code === "ok" ? got : code);
-      stateMayChange = true;
     } else if (op.kind === "claim") {
       const sessionId = `s${op.session}`;
       const want = server.claim(sessionId, op.pattern);
@@ -899,7 +977,6 @@ export async function runAgainstModel(
       const wantText =
         want.code === "ok" && "usedBytes" in want ? `ok ${want.usedBytes}` : want.code;
       compare(op, "commit", wantText, code === "ok" ? got : code);
-      stateMayChange = true;
     }
 
     // The committed state, as a reader outside any turn sees it.
@@ -918,13 +995,17 @@ export async function runAgainstModel(
     if (stat.usedBytes !== server.usedBytes) {
       fail(`usedBytes: the model has ${server.usedBytes}, the store has ${stat.usedBytes}`);
     }
-    if (stateMayChange) {
-      for (const [p, f] of server.files) {
-        if (f.symlink !== null) continue;
-        const bytes = (await fs.readFile(p)).toString("utf8");
-        if (bytes !== f.content) fail(`content of ${p} differs from the model`);
+    // RR1 FND10: the bytes of every regular file, after every operation, in one read.
+    const regular = [...server.files].filter(([, f]) => f.symlink === null);
+    const contents = await fs.readFiles(regular.map(([p]) => p));
+    regular.forEach(([p, f], i) => {
+      const bytes = contents[i]?.toString("utf8");
+      if (bytes !== f.content) {
+        fail(
+          `content of ${p}: the model has ${JSON.stringify(f.content)}, the store has ${JSON.stringify(bytes)}`,
+        );
       }
-    }
+    });
   }
 
   const broken = opts.audit ? await opts.audit() : [];
@@ -934,24 +1015,42 @@ export async function runAgainstModel(
 // ---------------------------------------------------------------------------------------------
 // fast-check glue
 
-/** Runs a property and returns the run details: a failure is a result here, not a throw. */
-export async function checkProperty<T>(
-  prop: fc.Property<T>,
-  params: fc.Parameters<T>,
-): Promise<fc.RunDetails<T>> {
-  let details: fc.RunDetails<T> | undefined;
-  const plugin: fc.Plugin<T> = () => ({
+export type ModelRunDetails = fc.RunDetails<[Op[]]> & {
+  /** Every error other than a ModelMismatch, from any run or shrink attempt (RR1 FND11). */
+  harnessErrors: string[];
+};
+
+/**
+ * Runs `predicate` over generated operations and returns the run details: a failure is a
+ * result here, not a throw. A thrown error that is not a ModelMismatch is a harness error,
+ * recorded even when shrinking later ends on a ModelMismatch.
+ */
+export async function checkProperty(
+  predicate: (ops: Op[]) => Promise<void>,
+  params: fc.Parameters<[Op[]]>,
+): Promise<ModelRunDetails> {
+  const harnessErrors: string[] = [];
+  const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
+    try {
+      await predicate(ops);
+    } catch (err) {
+      if (!(err instanceof ModelMismatch)) harnessErrors.push(String(err));
+      throw err;
+    }
+  });
+  let details: fc.RunDetails<[Op[]]> | undefined;
+  const plugin: fc.Plugin<[Op[]]> = () => ({
     onAllRunsComplete: (d) => {
       details = d;
     },
   });
   await fc.assert(prop, { ...params, plugins: [plugin] }).catch(() => undefined);
   if (!details) throw new Error("fast-check reported no run details");
-  return details;
+  return Object.assign(details, { harnessErrors });
 }
 
 /** The report line of a failed run: the seed, the shrunk operations up to the failing one, why. */
-export function describeFailure(details: fc.RunDetails<[Op[]]>): string {
+export function describeFailure(details: ModelRunDetails): string {
   const failure = details.errorInstance as { opsRun?: number; message?: string } | null;
   const ops = (details.counterexample?.[0] ?? []).slice(0, failure?.opsRun);
   return [
@@ -961,5 +1060,6 @@ export function describeFailure(details: fc.RunDetails<[Op[]]>): string {
       .split("\n")
       .filter((line) => !line.startsWith("  operations: "))
       .join("\n"),
+    ...details.harnessErrors.map((e) => `harness error: ${e}`),
   ].join("\n");
 }

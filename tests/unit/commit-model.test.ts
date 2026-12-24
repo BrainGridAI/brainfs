@@ -1,15 +1,15 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { BrainFs, BrainFsSdkError } from "@braingrid/brainfs";
-import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   checkProperty,
   DEFAULT_SEED,
   describeFailure,
   K1_RUNS,
+  ModelMismatch,
   type Op,
-  opsArb,
+  prelude,
   QUOTA_BYTES,
   readFvConfig,
   runAgainstModel,
@@ -80,14 +80,14 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
 
   it(`BFS-44 AC1: the in-memory store agrees with the model (seed ${FV.seed}, ${FV.runs.memory} runs)`, async () => {
     const started = Date.now();
-    const prop = fc.asyncProperty(opsArb, async (ops: Op[]) => {
+    const prop = async (ops: Op[]) => {
       workspaceNo += 1;
       const fs = await BrainFs.open({
         workspaceId: `kernos-model-${workspaceNo}`,
         maxBytes: QUOTA_BYTES,
       });
       await runAgainstModel(fs, ops);
-    });
+    };
     const details = await checkProperty(prop, { seed: FV.seed, numRuns: FV.runs.memory });
     const ms = Date.now() - started;
     process.stdout.write(`[FV] in-memory: ${details.numRuns} runs, ${ms} ms\n`);
@@ -120,6 +120,68 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     expect((caught as BrainFsSdkError).code).toBe("path_claimed");
   });
 
+  // RR1 FND9: a final commit with no changes folds the change rows of its checkpoint into
+  // itself, so a turn that began after the checkpoint and deletes the same path is stale.
+  it("BFS-44 AC1.2: a checkpoint folded into an empty final commit makes a later delete stale", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos-rr1-fnd9", maxBytes: QUOTA_BYTES });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "e", content: "x", expect: "none" },
+      { kind: "checkpoint", session: 0 },
+      { kind: "delete", session: 1, path: "e" },
+      { kind: "commit", session: 0 },
+      { kind: "commit", session: 1 },
+    ];
+    await runAgainstModel(fs, ops);
+  });
+
+  // RR1 FND10 and FND13: the runner reads every file after every operation, not only after a
+  // commit, and a content mismatch names both sides.
+  it("BFS-44 AC1.3: wrong bytes after a claim are found, with the model's and the store's bytes", async () => {
+    const real = await BrainFs.open({ workspaceId: "kernos-rr1-fnd10", maxBytes: QUOTA_BYTES });
+    let claimed = false;
+    const fs = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "claimPaths") {
+          return async (...args: Parameters<BrainFs["claimPaths"]>) => {
+            const out = await target.claimPaths(...args);
+            claimed = true;
+            return out;
+          };
+        }
+        if (prop === "readFiles") {
+          return async (paths: string[]) => {
+            const out = await target.readFiles(paths);
+            return out.map((b, i) => (claimed && paths[i] === "c" ? Buffer.from("bad") : b));
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const ops: Op[] = [...prelude(false), { kind: "claim", session: 1, pattern: "c" }];
+    await expect(runAgainstModel(fs, ops)).rejects.toThrow(
+      'content of c: the model has "qqqqqqqq", the store has "bad"',
+    );
+  });
+
+  // RR1 FND11: a harness error stays recorded when a shrink attempt ends on a ModelMismatch.
+  it("BFS-44 AC1.4: a harness error in the first run is kept after shrinking", async () => {
+    let calls = 0;
+    const details = await checkProperty(
+      async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("harness");
+        throw new ModelMismatch("different", 1);
+      },
+      { seed: 123, numRuns: 5 },
+    );
+    expect(details.failed).toBe(true);
+    expect(details.errorInstance).toBeInstanceOf(ModelMismatch);
+    expect(details.harnessErrors).toEqual(["Error: harness"]);
+    expect(describeFailure(details)).toContain("harness error: Error: harness");
+  });
+
   const envCases: ReadonlyArray<{
     label: string;
     env: Record<string, string>;
@@ -136,6 +198,16 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     },
     { label: "FV_RUNS -3", env: { FV_RUNS: "-3" }, error: "FV_RUNS must be a positive integer" },
   ];
+
+  // RR1 FND12: an empty value is a mistake, not an unset variable.
+  it("BFS-44 AC19 FND12: an empty FV_SEED or FV_RUNS fails", () => {
+    expect(() => readFvConfig({ FV_SEED: "" })).toThrow(
+      'FV_SEED must be a positive integer, got ""',
+    );
+    expect(() => readFvConfig({ FV_RUNS: "" })).toThrow(
+      'FV_RUNS must be a positive integer, got ""',
+    );
+  });
   envCases.forEach((c, i) => {
     it(`BFS-44 AC19.${i + 1}: ${c.label}`, () => {
       if (c.error) {
