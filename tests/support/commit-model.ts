@@ -109,8 +109,16 @@ export function showOp(op: Op): string {
 // Biased toward two sessions and one path, so that random runs often make two turns meet.
 const session = fc.constantFrom(0, 0, 0, 1, 1, 1, 2);
 const path = fc.constantFrom("a", "a", "a", "a/b", "c", "c", "d", "e");
+// Mostly small writes, so that most commits land and turns meet; some large ones reach the quota.
 const content = fc
-  .tuple(fc.constantFrom("x", "y", "z"), fc.integer({ min: 1, max: 40 }))
+  .tuple(
+    fc.constantFrom("x", "y", "z"),
+    fc.oneof(
+      { weight: 3, arbitrary: fc.integer({ min: 1, max: 8 }) },
+      // With the 24 bytes of the prelude, one large write of a new path can pass the quota.
+      { weight: 1, arbitrary: fc.integer({ min: 36, max: 56 }) },
+    ),
+  )
   .map(([letter, size]) => letter.repeat(size));
 const expect = fc.constantFrom<Expect>("none", "none", "absent", "current");
 
@@ -122,7 +130,7 @@ export const opArb: fc.Arbitrary<Op> = fc.oneof(
   },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("delete" as const), session, path }) },
   {
-    weight: 3,
+    weight: 4,
     arbitrary: fc.record({
       kind: fc.constant("rename" as const),
       session,
@@ -143,15 +151,16 @@ export const opArb: fc.Arbitrary<Op> = fc.oneof(
   },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("checkpoint" as const), session }) },
   {
-    weight: 1,
+    weight: 2,
     arbitrary: fc.record({
       kind: fc.constant("claim" as const),
       session,
-      pattern: fc.constantFrom(...CLAIM_PATTERNS),
+      // Narrow patterns more often than `*`, which claims nearly every path at once.
+      pattern: fc.constantFrom("a*", "a*", "c", "c", "a/b", "*"),
     }),
   },
   {
-    weight: 1,
+    weight: 2,
     arbitrary: fc.record({
       kind: fc.constant("release" as const),
       session,
@@ -165,17 +174,30 @@ export const opArb: fc.Arbitrary<Op> = fc.oneof(
 export const MAX_OPS = 40;
 /**
  * Every run starts from 3 committed files (24 of the 64 bytes), so that reads, renames and the
- * quota meet real content. The random operations follow; the shrinker never removes the prelude.
+ * quota meet real content: `a`, `c` and `d`, or `a/b`, `c` and `d`, so that a write of `a` meets
+ * a file below it. The random operations follow; the shrinker never removes the prelude.
  */
-export const PRELUDE: readonly Op[] = [
-  { kind: "write", session: 2, path: "a", content: "p".repeat(8), expect: "none" },
-  { kind: "write", session: 2, path: "c", content: "q".repeat(8), expect: "none" },
-  { kind: "write", session: 2, path: "d", content: "r".repeat(8), expect: "none" },
-  { kind: "commit", session: 2 },
-];
+export const PRELUDE_LENGTH = 4;
+export function prelude(nested: boolean): Op[] {
+  return [
+    {
+      kind: "write",
+      session: 2,
+      path: nested ? "a/b" : "a",
+      content: "p".repeat(8),
+      expect: "none",
+    },
+    { kind: "write", session: 2, path: "c", content: "q".repeat(8), expect: "none" },
+    { kind: "write", session: 2, path: "d", content: "r".repeat(8), expect: "none" },
+    { kind: "commit", session: 2 },
+  ];
+}
 export const opsArb = fc
-  .array(opArb, { minLength: 1, maxLength: MAX_OPS - PRELUDE.length })
-  .map((ops) => [...PRELUDE, ...ops]);
+  .tuple(
+    fc.constantFrom(false, false, true),
+    fc.array(opArb, { minLength: 1, maxLength: MAX_OPS - PRELUDE_LENGTH }),
+  )
+  .map(([nested, ops]) => [...prelude(nested), ...ops]);
 
 // ---------------------------------------------------------------------------------------------
 // Paths, globs and symlinks, as the Rust and SQL code compute them
@@ -914,7 +936,7 @@ export async function runAgainstModel(
 
 /** Runs a property and returns the run details: a failure is a result here, not a throw. */
 export async function checkProperty<T>(
-  prop: fc.IAsyncProperty<T>,
+  prop: fc.Property<T>,
   params: fc.Parameters<T>,
 ): Promise<fc.RunDetails<T>> {
   let details: fc.RunDetails<T> | undefined;
