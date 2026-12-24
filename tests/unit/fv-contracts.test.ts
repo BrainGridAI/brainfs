@@ -127,6 +127,13 @@ describe("BFS-44 the fsck and SQL helpers", { timeout: 30_000 }, () => {
       report: r,
     });
     expect(brokenLines("kernos", run(0, report(true, [])))).toEqual([]);
+    // RR4 FND25: a report whose ok flag alone disagrees is an error too.
+    expect(() => brokenLines("kernos", run(0, report(false, [])))).toThrow(
+      /exited 0 with ok false and 0 broken/,
+    );
+    expect(() =>
+      brokenLines("kernos", run(1, report(true, [{ id: "I1", rule: "r", rows: [] }]))),
+    ).toThrow(/exited 1 with ok true and 1 broken/);
     expect(() => brokenLines("kernos", run(1, report(false, [])))).toThrow(
       /exited 1 with ok false and 0 broken/,
     );
