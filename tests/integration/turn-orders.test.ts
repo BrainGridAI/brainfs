@@ -167,6 +167,18 @@ describe("BFS-44 R3 two writers, every order", { timeout: 120_000 }, () => {
     });
   });
 
+  // RR2 FND23: each accepted writer's receipt holds the bytes that writer sent.
+  it("BFS-44 AC5 receipts: in every order, each accepted writer's receipt holds its own bytes", async () => {
+    for (const order of ORDERS) {
+      const ws = `kernos-ac5-receipts-${order}`;
+      const { receipts, outcomes } = await exercise(ws, order);
+      expect(receipts, order).toEqual(
+        actors.map((actor, i) => (outcomes[i] === "ok" ? actor : undefined)),
+      );
+      expect(receipts, order).toEqual(serialModel(order).receipts);
+    }
+  });
+
   it("BFS-44 AC5.7: control: a wrapper that drops expectedHash loses an increment in ABAB, and the model sees it", async () => {
     const actual = await exercise("kernos-ac5-control", "ABAB", true);
     expect(actual).toMatchObject({
@@ -418,8 +430,8 @@ describe("BFS-44 R5 a dropped reply, then the exact replay", { timeout: 60_000 }
     expect(await reader.readText("right")).toBe("new");
   });
 
-  it("BFS-44 AC10: the commit lands and the reply is lost; the replay on a new handle returns the landed commit", async () => {
-    const ws = "kernos-lost-reply";
+  /** Commits the pair through a handle that loses the reply, then lets session B commit. */
+  async function lostReply(ws: string) {
     await seedLeft(ws);
     const live = await BrainFs.open({ workspaceId: ws, databaseUrl: db.url });
     const historyBefore = {
@@ -442,18 +454,17 @@ describe("BFS-44 R5 a dropped reply, then the exact replay", { timeout: 60_000 }
       [ws],
     );
     expect(landed.rows).toHaveLength(1);
-    const landedId = Number(landed.rows[0]?.commit_id);
-
     const other = live.beginTurn({ sessionId: "B", turnId: "other" });
     await other.writeFile("other", "x");
     await other.commit("other");
+    return { live, historyBefore, landedId: Number(landed.rows[0]?.commit_id) };
+  }
 
-    // RR2 FND22: the replay changes no row; its reply names the state from before it.
-    const beforeReplay = await snapshot();
-    const stat = await live.stat();
+  it("BFS-44 AC10: the commit lands and the reply is lost; the replay on a new handle returns the landed commit", async () => {
+    const ws = "kernos-lost-reply";
+    const { live, historyBefore, landedId } = await lostReply(ws);
     const replay = await submitPair(await BrainFs.open({ workspaceId: ws, databaseUrl: db.url }));
-    expect(await snapshot()).toEqual(beforeReplay);
-    expect(await live.stat()).toEqual(stat);
+    const stat = await live.stat();
     expect(replay).toMatchObject({
       idempotent: true,
       commitId: landedId,
@@ -462,6 +473,22 @@ describe("BFS-44 R5 a dropped reply, then the exact replay", { timeout: 60_000 }
     });
     expect((await live.fileHistory("left")).length).toBe(historyBefore.left + 1);
     expect((await live.fileHistory("right")).length).toBe(historyBefore.right + 1);
+  });
+
+  // RR2 FND22: the reply alone cannot show that the replay wrote nothing.
+  it("BFS-44 AC10 rows: the replay after a lost reply changes no row and no stat", async () => {
+    const ws = "kernos-lost-reply-rows";
+    const { live } = await lostReply(ws);
+    const beforeReplay = await snapshot();
+    const stat = await live.stat();
+    const replay = await submitPair(await BrainFs.open({ workspaceId: ws, databaseUrl: db.url }));
+    expect(await snapshot()).toEqual(beforeReplay);
+    expect(await live.stat()).toEqual(stat);
+    expect(replay).toMatchObject({
+      idempotent: true,
+      headCommitId: stat.headCommitId,
+      usedBytes: stat.usedBytes,
+    });
   });
 
   const changed: ReadonlyArray<{ label: string; opts: { message?: string; left?: string } }> = [
