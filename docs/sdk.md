@@ -112,6 +112,8 @@ if (claim) {
 
 If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
 
+A commit that breaks more than one rule gets one code, the same on every store (in-memory, `databaseUrl` and `dbAdapter`). The checks run in this order: `path_claimed`, then each mutation in turn (`cas_conflict` for a changed digest, `not_found` for a missing rename source), then `quota_exceeded` when the turn would pass `maxBytes`, then `invalid_argument` when a path would be both a file and a directory.
+
 ### Batch reads and writes (`readFiles` and `writeFiles`)
 
 Use `fs.readFiles(paths)`, `turn.readFiles(paths)`, and `turn.writeFiles(items)` to read or stage many files in one round trip. Each method still resolves symlinks, routes projected paths, and records Compare-And-Set base digests:

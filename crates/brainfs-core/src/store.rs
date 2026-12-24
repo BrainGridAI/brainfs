@@ -4839,26 +4839,6 @@ impl BrainFsStore for MemoryStore {
             }
         }
 
-        // Enforce POSIX file/directory prefix exclusivity across next_files
-        for m in &input.mutations {
-            if m.op == "delete" {
-                continue;
-            }
-            let p = &m.path;
-            let p_slash = format!("{p}/");
-            for (ws_k, other_p) in next_files.keys() {
-                if ws_k != &input.workspace_id || other_p == p {
-                    continue;
-                }
-                let other_slash = format!("{other_p}/");
-                if p.starts_with(&other_slash) || other_p.starts_with(&p_slash) {
-                    return Err(BrainFsError::InvalidArgument(format!(
-                        "path '{p}' conflicts with existing file or symlink prefix '{other_p}'"
-                    )));
-                }
-            }
-        }
-
         if input.checkpoint_seq == 0 {
             let mut cp_commits: Vec<(i32, i64)> = st
                 .commits
@@ -4948,6 +4928,28 @@ impl BrainFsStore for MemoryStore {
             return Err(BrainFsError::QuotaExceeded {
                 max_bytes: ws.max_bytes,
             });
+        }
+
+        // Enforce POSIX file/directory prefix exclusivity across next_files. This runs after
+        // the quota check, as app_commit_fs_turn_impl does, so a commit that breaks both
+        // rules gets quota_exceeded from every store.
+        for m in &input.mutations {
+            if m.op == "delete" {
+                continue;
+            }
+            let p = &m.path;
+            let p_slash = format!("{p}/");
+            for (ws_k, other_p) in next_files.keys() {
+                if ws_k != &input.workspace_id || other_p == p {
+                    continue;
+                }
+                let other_slash = format!("{other_p}/");
+                if p.starts_with(&other_slash) || other_p.starts_with(&p_slash) {
+                    return Err(BrainFsError::InvalidArgument(format!(
+                        "path '{p}' conflicts with existing file or symlink prefix '{other_p}'"
+                    )));
+                }
+            }
         }
 
         st.next_commit_id = commit_id;
