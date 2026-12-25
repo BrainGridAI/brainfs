@@ -12,6 +12,7 @@ type ProxyMode = "pass" | "drop" | "fail503";
 /** One proxied connection, for the response hold. */
 interface Conn {
   client: Socket;
+  upstream: Socket;
   lastPath: string;
   /** The prefix that holds the responses of this connection now, with the held bytes. */
   hold: { prefix: string; chunks: Buffer[]; ended: boolean } | null;
@@ -34,6 +35,10 @@ export class PausableTcpProxy {
   private readonly heldFlushes: Array<() => void> = [];
   private readonly responseHolds = new Set<string>();
   private readonly conns = new Set<Conn>();
+  /** The one-shot hold of `holdNextResponse`, armed until a reply is held. */
+  private next: { prefix: string; key: string; onHeld: () => void } | null = null;
+  private nextKey: string | null = null;
+  private nextSeq = 0;
   private readonly server = createServer((clientSock) => this.onConnection(clientSock));
 
   constructor(private readonly targetPort: number) {}
@@ -152,7 +157,59 @@ export class PausableTcpProxy {
     }
   }
 
+  /**
+   * BFS-51 K5: hold the reply to the next request whose path starts with `pathPrefix`, and only
+   * that one. The promise resolves when the first byte of that reply is held. Later replies on
+   * the same connection wait behind it, as they would behind a slow reply.
+   */
+  holdNextResponse(pathPrefix: string): Promise<void> {
+    this.cancelNextResponse();
+    this.nextSeq += 1;
+    const key = `next#${this.nextSeq}:${pathPrefix}`;
+    return new Promise<void>((resolveHeld) => {
+      this.next = { prefix: pathPrefix, key, onHeld: resolveHeld };
+    });
+  }
+
+  /** Stop waiting for the reply of `holdNextResponse` when none is held yet. */
+  cancelNextResponse(): void {
+    this.next = null;
+  }
+
+  /** Whether a reply of `holdNextResponse` is held now. */
+  get nextResponseHeld(): boolean {
+    return this.nextKey !== null;
+  }
+
+  /** Send the reply that `holdNextResponse` held, and every reply behind it. */
+  releaseNextResponse(): void {
+    this.next = null;
+    const key = this.nextKey;
+    this.nextKey = null;
+    if (key !== null) {
+      this.releaseResponses(key);
+    }
+  }
+
+  /**
+   * BFS-51 K5: drop the open connections whose last request path starts with `pathPrefix`, for
+   * example the `/v1/events` stream. New connections pass.
+   */
+  dropStreams(pathPrefix = "/v1/events"): number {
+    let n = 0;
+    for (const c of [...this.conns]) {
+      if (c.lastPath.startsWith(pathPrefix)) {
+        c.client.destroy();
+        c.upstream.destroy();
+        this.conns.delete(c);
+        n += 1;
+      }
+    }
+    return n;
+  }
+
   async close(): Promise<void> {
+    this.releaseNextResponse();
     for (const prefix of [...this.responseHolds]) {
       this.releaseResponses(prefix);
     }
@@ -209,11 +266,12 @@ export class PausableTcpProxy {
     this.sockets.add(upstream);
     upstream.on("close", () => this.sockets.delete(upstream));
 
-    const conn: Conn = { client: clientSock, lastPath: "", hold: null };
+    const conn: Conn = { client: clientSock, upstream, lastPath: "", hold: null };
     this.conns.add(conn);
     clientSock.on("close", () => this.conns.delete(conn));
 
     let held: Buffer[] | null = null;
+    let heldNotify: (() => void) | null = null;
     clientSock.on("data", (chunk: Buffer) => {
       const lines = this.count(chunk, carry);
       const last = lines.at(-1);
@@ -222,6 +280,14 @@ export class PausableTcpProxy {
         const holdBy = [...this.responseHolds].find((p) => last.path.startsWith(p));
         if (conn.hold === null && holdBy !== undefined) {
           conn.hold = { prefix: holdBy, chunks: [], ended: false };
+        }
+        const next = this.next;
+        if (conn.hold === null && next !== null && last.path.startsWith(next.prefix)) {
+          this.next = null;
+          this.nextKey = next.key;
+          this.responseHolds.add(next.key);
+          conn.hold = { prefix: next.key, chunks: [], ended: false };
+          heldNotify = next.onHeld;
         }
       }
       const prefix = this.holdPrefix;
@@ -249,6 +315,11 @@ export class PausableTcpProxy {
     upstream.on("data", (chunk: Buffer) => {
       if (conn.hold !== null) {
         conn.hold.chunks.push(chunk);
+        if (heldNotify !== null) {
+          const notify = heldNotify;
+          heldNotify = null;
+          notify();
+        }
       } else {
         clientSock.write(chunk);
       }

@@ -238,6 +238,19 @@ impl MountVfsCore {
         Ok(())
     }
 
+    /// A save of this mount committed `paths` as `commit_id`: their nodes take that commit id.
+    /// The event of that commit does not apply here, because the save moved the head past it.
+    pub fn note_saved_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>, commit_id: i64) {
+        let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        for p in paths {
+            if let Some(node) = guard.files.get_mut(&normalize_mount_rel(p))
+                && node.commit_id < commit_id
+            {
+                node.commit_id = commit_id;
+            }
+        }
+    }
+
     pub fn apply_tree_snapshot(
         &self,
         head_commit_id: i64,

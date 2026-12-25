@@ -4,7 +4,7 @@ FROM alpine:3.20
 
 # pjdfstest names its files with `openssl md5`; without it every name is the same and
 # namegen_len never ends.
-RUN apk add --no-cache fuse3 openssl perl perl-utils build-base git linux-headers autoconf automake libtool
+RUN apk add --no-cache fuse3 attr openssl perl perl-utils build-base git linux-headers autoconf automake libtool
 
 ARG XFSTESTS_TAG=v2026.12.07
 ARG PJDFSTEST_COMMIT=85a8aea9e685999ef0540392fd80535f873d7ff7

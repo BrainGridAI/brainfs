@@ -3067,6 +3067,11 @@ impl WorkspaceStagingDaemon {
             }
         }
 
+        let saved_paths: Vec<String> = mutations
+            .iter()
+            .filter(|m| m.op != "delete")
+            .map(|m| m.path.clone())
+            .collect();
         let head_before_commit = self.head_commit_id();
         let turn_id = format!("mnt-{}", Uuid::new_v4());
         let outcome = self
@@ -3085,6 +3090,8 @@ impl WorkspaceStagingDaemon {
             base.remove(&del);
         }
         self.save_persisted_sync_baseline(&base);
+        self.core
+            .note_saved_paths(saved_paths.iter().map(String::as_str), outcome.commit_id);
         let foreign_commit_intervened = outcome.head_commit_id > outcome.commit_id;
         if !foreign_commit_intervened && outcome.commit_id == head_before_commit + 1 {
             self.set_head_commit_id(outcome.commit_id);
