@@ -182,8 +182,9 @@ class FakeTurn {
     this.changes.push({ kind: "rename", from, to, copy: opts?.copySource === true });
   }
 
-  async checkpoint(): Promise<Outcome | null> {
-    if (this.changes.length === 0) return null;
+  /** As a real store may do, an unforced checkpoint saves nothing and answers null. */
+  async checkpoint(force = false): Promise<Outcome | null> {
+    if (!force || this.changes.length === 0) return null;
     const out = await this.commit("checkpoint");
     return out;
   }
@@ -307,10 +308,8 @@ describe("BFS-51 AC20 history regressions on the source, round 2", () => {
     await t1.writeFile("a", "one");
     await t1.commit("one");
     const t2 = fs.beginTurn({ sessionId: "s", turnId: "two" });
-    await t2.checkpoint();
     await t2.writeFile("a", "two");
-    const t3 = fs.beginTurn({ sessionId: "s", turnId: "three" });
-    await t3.checkpoint();
+    expect(await t2.checkpoint()).toBeNull();
     expect((await t2.readFile("a")).toString()).toBe("two");
     expect(checkHistory(history()).lost).toEqual([]);
   });
