@@ -125,6 +125,8 @@ describe("BFS-51 the testing subpath on Postgres", { timeout: 600_000 }, () => {
     const commit = await first.commit("t1");
     await second.writeFile("a", "two", { expectedHash: sha256Hex(read.toString()) });
     const stale = await refusal(() => second.commit("t2"));
+    // The second turn read "zero" and t1 then wrote "one": the store refuses it as stale.
+    expect(stale.code).toBe("cas_conflict");
     await fs.readFiles(["a", "b"]);
 
     const events = history();
@@ -150,7 +152,7 @@ describe("BFS-51 the testing subpath on Postgres", { timeout: 600_000 }, () => {
     expect(events[0]?.sha256).toBe(sha256Hex("zero"));
     expect(events[2]).toMatchObject({ outcome: "ok", commitId: checkpoint?.commitId });
     expect(events[4]).toMatchObject({ outcome: "ok", commitId: commit.commitId });
-    expect(events[6]?.outcome).toBe(stale.code);
+    expect(events[6]?.outcome).toBe("cas_conflict");
     expect(events[6]?.commitId).toBeUndefined();
     const [ra, rb] = [events[7], events[8]];
     expect(ra?.seq).toBe(rb?.seq);
