@@ -33,23 +33,33 @@ const SQL: Record<Pair, string> = {
   symlink: "SELECT app_is_valid_rel_symlink($1, $2) AS v",
 };
 
-/** R5: the alphabet of patterns, at most 12 characters. */
+/** R5: every input is at most 12 characters. */
+const MAX_INPUT = 12;
+const short = (s: string) => s.length <= MAX_INPUT;
+/** R5: the alphabet of patterns. */
 const TOKENS = ["a", "b", "m", "d", "t", "x", "/", "*", "**", "?", "."] as const;
 const NAME = fc.stringMatching(/^[abmdtx.]{1,3}$/);
 const pattern = fc
   .array(fc.constantFrom(...TOKENS), { minLength: 1, maxLength: 12 })
-  .map((t) => t.join("").slice(0, 12))
+  .map((t) => t.join("").slice(0, MAX_INPUT))
   .filter((p) => p.length > 0);
 /** An absolute path of 1 to 4 segments. */
-const absPath = fc.array(NAME, { minLength: 1, maxLength: 4 }).map((s) => `/${s.join("/")}`);
+const absPath = fc
+  .array(NAME, { minLength: 1, maxLength: 4 })
+  .map((s) => `/${s.join("/")}`)
+  .filter(short);
 /** A link path of 1 to 4 segments, and a target of 1 to 4 segments of `..`, `.`, names or none. */
-const linkPath = fc.array(NAME, { minLength: 1, maxLength: 4 }).map((s) => s.join("/"));
+const linkPath = fc
+  .array(NAME, { minLength: 1, maxLength: 4 })
+  .map((s) => s.join("/"))
+  .filter(short);
 const target = fc
   .array(fc.oneof(fc.constant(".."), fc.constant("."), fc.constant(""), NAME), {
     minLength: 1,
     maxLength: 4,
   })
-  .map((s) => s.join("/"));
+  .map((s) => s.join("/"))
+  .filter(short);
 
 async function cases(pair: Pair): Promise<Case[]> {
   const arb: fc.Arbitrary<[string, string]> =
@@ -58,9 +68,9 @@ async function cases(pair: Pair): Promise<Case[]> {
       : pair === "overlap"
         ? fc.tuple(pattern, pattern)
         : fc.tuple(linkPath, target);
-  // One seed per pair, so a change of one pair's generator keeps the others' cases.
-  const seed = FV_NEXT.seed + ["glob", "overlap", "symlink"].indexOf(pair);
-  return (await fc.sample(arb, { seed, numRuns: FV_NEXT.twinCases })).map(([a, b]) => ({
+  // K2: each pair draws its cases from the seed of K2, the seed its title reports.
+  const all = await fc.sample(arb, { seed: FV_NEXT.seed, numRuns: FV_NEXT.twinCases });
+  return all.map(([a, b]) => ({
     pair,
     a,
     b,
@@ -168,6 +178,10 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
     it(`BFS-51 AC11.${pair}: ${FV_NEXT.twinCases} generated cases get one answer from Rust and SQL (seed ${FV_NEXT.seed})`, async () => {
       const all = await cases(pair);
       expect(all).toHaveLength(FV_NEXT.twinCases);
+      expect(
+        all.filter((c) => !short(c.a) || !short(c.b)),
+        "inputs over 12 characters",
+      ).toEqual([]);
       const rust = rustAnswers(all);
       const differences: string[] = [];
       let refused = 0;
