@@ -364,6 +364,7 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
   });
 
   const schedules = Array.from({ length: FV_NEXT.schedules }, (_, n) => n);
+  let executed = 0;
   it.each(
     schedules,
   )("BFS-51 AC17.%i: a seeded schedule of saves and catch-ups keeps every edit", async (n) => {
@@ -372,6 +373,7 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
     await withMount(h, `sched-${n}`, { seed: SEED, mountFlags: AUTO_SYNC }, async (m) => {
       try {
         const out = await runSchedule(m, n, events);
+        executed += 1;
         process.stdout.write(
           `[SCHED] ${n} seed ${seed}: ${events.length} events, ${out.held} held replies, ${out.made} mount commits for ${out.localVersions} local versions${out.log.length > 0 ? `; ${out.log.join("; ")}` : ""}\n`,
         );
@@ -384,6 +386,10 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
       }
     });
   }, 120_000);
+
+  it("BFS-51 AC17.count: every seeded schedule ran", () => {
+    expect(executed).toBe(FV_NEXT.schedules);
+  });
 
   it("BFS-51 AC18: a late catch-up reply after a save does not roll the path back", async () => {
     await withMount(

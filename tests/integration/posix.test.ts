@@ -198,6 +198,7 @@ describe("BFS-51 POSIX on the Linux FUSE3 mount", { timeout: 3_600_000 }, () => 
 
   it(`BFS-51 AC6: fsx runs ${FV_NEXT.fsxSeeds.length} seeds, then the SDK reads the good copy`, async () => {
     await withMount(harness, "fsx", {}, async (m) => {
+      let ran = 0;
       for (const seed of FV_NEXT.fsxSeeds) {
         const name = `fsx-${seed}.dat`;
         const fsx = await harness.sh(
@@ -215,7 +216,9 @@ describe("BFS-51 POSIX on the Linux FUSE3 mount", { timeout: 3_600_000 }, () => 
         const stored = await m.hostFs.readFile(name);
         expect(stored.length, `seed ${seed}: size`).toBe(goodBytes.length);
         expect(stored.equals(goodBytes), `seed ${seed}: the SDK reads the good copy`).toBe(true);
+        ran += 1;
       }
+      expect(ran).toBe(FV_NEXT.fsxSeeds.length);
     });
   });
 

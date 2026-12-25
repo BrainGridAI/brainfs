@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { BrainFs, type BrainFsDbAdapter, BrainFsSdkError } from "@braingrid/brainfs";
 import * as fc from "fast-check";
@@ -250,4 +250,25 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
       }
     });
   }
+
+  // BFS-51 R14: the docs give the lock that the installed commit function takes.
+  it("BFS-51 AC26: docs/architecture.md and README.md give the advisory lock of app_commit_fs_turn_impl", async () => {
+    const def = (
+      await pool.query(
+        "SELECT pg_get_functiondef(p.oid) AS d FROM pg_proc p WHERE p.proname = 'app_commit_fs_turn_impl'",
+      )
+    ).rows.map((r) => r.d as string);
+    expect(def).toHaveLength(1);
+    const locks = [...(def[0] ?? "").matchAll(/pg_advisory_xact_lock\(([^;]*?)\);/g)].map(
+      (m) => `pg_advisory_xact_lock(${m[1]})`,
+    );
+    expect(locks.length, "the commit takes one workspace lock").toBe(1);
+    const lock = locks[0] as string;
+    expect(lock).toBe("pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0))");
+    for (const rel of ["docs/architecture.md", "README.md"]) {
+      const text = readFileSync(join(REPO_ROOT, rel), "utf8");
+      expect(text, rel).toContain(lock);
+      expect(text, rel).not.toContain("hashtext('brainfs')");
+    }
+  });
 });
