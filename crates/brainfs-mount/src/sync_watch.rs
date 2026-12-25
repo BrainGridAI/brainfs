@@ -1517,7 +1517,11 @@ impl WorkspaceStagingDaemon {
                 return format_xattr_reply(&val_vec, size);
             }
         }
-        self.core.getxattr(&rel, attr_name, size)
+        match self.core.getxattr(&rel, attr_name, size) {
+            // The local file exists, but no save has written it yet: it has no such attribute.
+            Err(MountErrno::Enoent) if !rel.is_empty() => Err(MountErrno::Enodata),
+            other => other,
+        }
     }
 
     pub fn ensure_hydrated_blocking(&self, rel_path: &str) -> Result<(), MountErrno> {
@@ -3086,6 +3090,12 @@ impl WorkspaceStagingDaemon {
             base.remove(&del);
         }
         self.save_persisted_sync_baseline(&base);
+        // A removed path that the user wrote again during the save keeps its node: the next save
+        // sends the new file, and its node must still answer until then.
+        let saved_files: Vec<crate::SavedFile> = saved_files
+            .into_iter()
+            .filter(|f| !f.deleted || local_path_not_found(&self.work_dir, &f.path))
+            .collect();
         self.core.note_saved_files(&saved_files, outcome.commit_id);
         let foreign_commit_intervened = outcome.head_commit_id > outcome.commit_id;
         if !foreign_commit_intervened && outcome.commit_id == head_before_commit + 1 {
