@@ -12,7 +12,14 @@ import {
   type TestDatabase,
 } from "./helpers/postgres-container.js";
 import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
-import { PROBES, type ProbeEntry, type Rows, VEC } from "./rls-probes.js";
+import {
+  jsonRefusal,
+  PROBES,
+  type ProbeEntry,
+  probeProblems,
+  type Rows,
+  VEC,
+} from "./rls-probes.js";
 
 // BFS-51 R7 and R8: a check generated from the catalog gives every table and every `app_` function
 // a verdict, and a probe of each scoped function keeps another workspace out. This file turns RLS
@@ -300,11 +307,30 @@ function markersOfB(params: unknown[]): string[] {
   );
 }
 
+/**
+ * RR4 FND116: the holds of workspace A, or of a pin scope that is not B's, on B's digest: a
+ * staging row, a file and a pin. A probe that adds one has let A use B's bytes, whether or not
+ * its answer names them.
+ */
+async function holdsOfB(c: pg.ClientBase): Promise<string[]> {
+  return (
+    await c.query(
+      `SELECT 'fs_workspace_blobs' AS h FROM fs_workspace_blobs WHERE workspace_id = $1 AND sha256 = $2
+       UNION ALL SELECT 'fs_files ' || path FROM fs_files WHERE workspace_id = $1 AND sha256 = $2
+       UNION ALL SELECT 'fs_blob_pins ' || scope_id FROM fs_blob_pins WHERE sha256 = $2 AND scope_id <> $3
+       ORDER BY 1`,
+      [rows.a.ws, rows.b.sha, rows.b.scope],
+    )
+  ).rows.map((r) => r.h as string);
+}
+
 type Outcome = {
   rows?: Record<string, unknown>[];
   error?: string;
   snapshotBefore: string;
   snapshotAfter: string;
+  holdsBefore: string[];
+  holdsAfter: string[];
 };
 
 /** One call as brainfs_app in the context of workspace A, in a transaction that rolls back. */
@@ -313,6 +339,7 @@ async function callAsApp(e: ProbeEntry, params: unknown[]): Promise<Outcome> {
     await c.query("BEGIN");
     try {
       const snapshotBefore = await snapshotB(c);
+      const holdsBefore = await holdsOfB(c);
       await c.query("SET LOCAL ROLE brainfs_app");
       await c.query("SELECT app_enter_workspace($1)", [rows.a.ws]);
       await c.query("SAVEPOINT probe");
@@ -327,7 +354,8 @@ async function callAsApp(e: ProbeEntry, params: unknown[]): Promise<Outcome> {
       }
       await c.query("RESET ROLE");
       const snapshotAfter = await snapshotB(c);
-      return { rows: result, error, snapshotBefore, snapshotAfter };
+      const holdsAfter = await holdsOfB(c);
+      return { rows: result, error, snapshotBefore, snapshotAfter, holdsBefore, holdsAfter };
     } finally {
       await c.query("ROLLBACK");
     }
@@ -553,14 +581,7 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
         if (changed.length > 0)
           problems.push(`${e.name}: changed the rows of kernos-b in ${changed.join(", ")}`);
       }
-      if (probe.error !== undefined) {
-        if (!e.refusal?.test(probe.error)) problems.push(`${e.name}: probe raised ${probe.error}`);
-      } else {
-        const text = JSON.stringify(probe.rows);
-        const leaked = markersOfB(params).filter((m) => text.includes(m));
-        if (leaked.length > 0)
-          problems.push(`${e.name}: returned rows of kernos-b (${leaked.join(", ")})`);
-      }
+      problems.push(...probeProblems(e, probe, markersOfB(params)));
       const control = await callAsApp(e, (e.controlCall ?? e.call)(rows.a.ws, rows.a));
       if (e.controlRefusal) {
         if (!e.controlRefusal.test(control.error ?? "")) {
@@ -570,6 +591,8 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
         }
       } else if (control.error !== undefined) {
         problems.push(`${e.name}: control raised ${control.error}`);
+      } else if (jsonRefusal(control.rows) !== undefined) {
+        problems.push(`${e.name}: control refused with ${jsonRefusal(control.rows)}`);
       } else if (!e.success(control.rows ?? [], rows.a)) {
         problems.push(`${e.name}: control returned ${JSON.stringify(control.rows).slice(0, 300)}`);
       }

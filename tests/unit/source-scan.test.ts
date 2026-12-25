@@ -27,4 +27,30 @@ describe("BFS-51 R13 the guard source scans", () => {
     expect(testTitles('$test("BFS-1 AC3: a name"); my_it("BFS-1 AC4: another")')).toEqual([]);
     expect(testTitles('test("BFS-1 AC5: a call", () => {})')).toEqual(["BFS-1 AC5: a call"]);
   });
+
+  it("BFS-51 AC13 FND118: a commented seed or a block without the config is no fixed seed", async () => {
+    const { propertyConfigProblems } = await scan();
+    const good = [
+      "const PROPERTY_CASES: u32 = 256;",
+      "fn config() -> ProptestConfig { ProptestConfig {",
+      "  cases: PROPERTY_CASES,",
+      "  rng_seed: RngSeed::Fixed(20261224),",
+      "  failure_persistence: None,",
+      "  ..ProptestConfig::default() } }",
+      "proptest! {",
+      "    #![proptest_config(config())]",
+      "    fn p(x in 0u8..) {}",
+      "}",
+    ].join("\n");
+    expect(propertyConfigProblems(good, 256, 20261224)).toEqual([]);
+    const commented = good.replace(
+      "  rng_seed: RngSeed::Fixed(20261224),",
+      "  rng_seed: RngSeed::Random,\n  // rng_seed: RngSeed::Fixed(20261224),",
+    );
+    expect(propertyConfigProblems(commented, 256, 20261224)).toEqual(["seed"]);
+    const unapplied = good.replace("    #![proptest_config(config())]\n", "");
+    expect(propertyConfigProblems(unapplied, 256, 20261224)).toEqual([
+      "a proptest! block without #![proptest_config(config())]",
+    ]);
+  });
 });

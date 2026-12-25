@@ -176,3 +176,25 @@ export function stripRustComments(source: string): string {
   }
   return out;
 }
+
+/**
+ * RR4 FND118: what keeps the proptest properties of one Rust file off K2: a config that is not
+ * the live code (comments are stripped first), or a `proptest!` block that does not apply it.
+ */
+export function propertyConfigProblems(source: string, cases: number, seed: number): string[] {
+  const code = stripRustComments(source);
+  const problems: string[] = [];
+  if (!code.includes(`const PROPERTY_CASES: u32 = ${cases};`)) problems.push("PROPERTY_CASES");
+  if (!/\bcases:\s*PROPERTY_CASES\s*,/.test(code)) problems.push("cases");
+  if (!new RegExp(`\\brng_seed:\\s*RngSeed::Fixed\\(${seed}\\)\\s*,`).test(code))
+    problems.push("seed");
+  if (!/\bfailure_persistence:\s*None\s*,/.test(code)) problems.push("failure_persistence");
+  const blocks = [...code.matchAll(/\bproptest!\s*\{\s*([^\n]*)/g)];
+  if (blocks.length === 0) problems.push("no proptest! block");
+  for (const b of blocks) {
+    if (!/^#!\[proptest_config\(config\(\)\)\]/.test((b[1] ?? "").trim())) {
+      problems.push("a proptest! block without #![proptest_config(config())]");
+    }
+  }
+  return problems;
+}

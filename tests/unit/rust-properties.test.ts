@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { FV_NEXT } from "../support/fv-next-counts.js";
+import { propertyConfigProblems } from "../support/source-scan.js";
 
 const ROOT = process.cwd();
 
@@ -31,12 +32,9 @@ describe("BFS-51 R6 the path and token properties", () => {
     "BFS-51 AC13: the path and token properties hold for 256 cases each at seed 20261224",
     () => {
       for (const rel of FILES) {
+        // RR4 FND118: the live code, comments stripped, and every proptest! block applies it.
         const src = readFileSync(join(ROOT, rel), "utf8");
-        expect(src, rel).toContain(`const PROPERTY_CASES: u32 = ${FV_NEXT.propertyCases};`);
-        expect(src, rel).toContain("cases: PROPERTY_CASES,");
-        expect(src, rel).toContain(`rng_seed: RngSeed::Fixed(${FV_NEXT.seed}),`);
-        // No persistence file: a failure reports its shrunk input in the test output only.
-        expect(src, rel).toContain("failure_persistence: None,");
+        expect(propertyConfigProblems(src, FV_NEXT.propertyCases, FV_NEXT.seed), rel).toEqual([]);
       }
       const r = spawnSync(
         "cargo",

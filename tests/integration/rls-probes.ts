@@ -3,8 +3,9 @@
 // function has no entry or an entry has no function, and runs each entry by its kind (K4):
 //
 // - scoped: called as brainfs_app in the context of workspace A, with the workspace argument set
-//   to A and each row argument set to a row of B. It must return its refusal or no row of B, and
-//   leave B's rows as they were. The control call with A's rows must return its success.
+//   to A and each row argument set to a row of B. It must return its refusal or no row of B,
+//   leave B's rows as they were, and give A no hold on B's digest. The control call with A's rows
+//   must return its success, and a jsonb answer {ok: false} is a refusal, never a success.
 // - admin: its EXECUTE grant is to brainfs_admin only; brainfs_app is refused.
 // - global: it touches no tenant table; its definition names none and calls only global functions.
 
@@ -39,8 +40,17 @@ export interface ProbeEntry {
    * on a change to B's tenant rows, but not on a change to the pins of B's scope.
    */
   scopeCapability?: true;
-  /** scoped: an error the probe with B's rows may raise instead of returning no row of B. */
+  /**
+   * scoped: the refusal the probe with B's rows may give instead of returning no row of B: a
+   * raised error, or a jsonb answer `{ok: false, code}` (matched as `<code> <answer>`).
+   */
   refusal?: RegExp;
+  /**
+   * scoped: why the probe may give workspace A a hold on B's digest (a staging row, a file or a
+   * pin): the call proves possession, or the host's word is the proof. Every other entry fails
+   * when it does (RR4 FND116).
+   */
+  holdsDigest?: string;
   /** scoped: the control with A's rows succeeds when this returns true (rows of the call). */
   success?: (rows: Record<string, unknown>[], a: Rows) => boolean;
   /**
@@ -53,6 +63,61 @@ export interface ProbeEntry {
    * (for example an object-tier blob that A's inline fixture does not hold).
    */
   controlCall?: (ws: string, a: Rows) => unknown[];
+}
+
+/**
+ * RR4 FND117: a jsonb refusal in an answer, `{ok: false, code}`, as `<code> <answer>`, so that it
+ * is judged as a refusal and never as a success.
+ */
+export function jsonRefusal(result: Record<string, unknown>[] | undefined): string | undefined {
+  for (const row of result ?? []) {
+    for (const v of Object.values(row)) {
+      let o: unknown = v;
+      if (typeof v === "string" && v.startsWith("{")) {
+        try {
+          o = JSON.parse(v);
+        } catch {
+          continue;
+        }
+      }
+      if (o && typeof o === "object" && (o as { ok?: unknown }).ok === false) {
+        return `${String((o as { code?: unknown }).code ?? "")} ${JSON.stringify(o)}`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** What one probe with B's rows did, as rls-catalog.test.ts reads it. */
+export interface ProbeOutcome {
+  rows?: Record<string, unknown>[];
+  error?: string;
+  /** A's holds on B's digest before and after the call (staging rows, files, pins). */
+  holdsBefore: string[];
+  holdsAfter: string[];
+}
+
+/**
+ * The problems of one scoped probe with B's rows (RR4 FND116, FND117): a new hold of A on B's
+ * digest (unless the entry trusts the host's digest), a refusal its entry does not name, raised
+ * or as jsonb, and a marker of B in an answer that is no refusal.
+ */
+export function probeProblems(e: ProbeEntry, out: ProbeOutcome, markers: string[]): string[] {
+  const problems: string[] = [];
+  const gained = out.holdsAfter.filter((h) => !out.holdsBefore.includes(h));
+  if (gained.length > 0 && !e.holdsDigest) {
+    problems.push(`${e.name}: gave kernos-a a hold on kernos-b's digest (${gained.join(", ")})`);
+  }
+  const refused = out.error ?? jsonRefusal(out.rows);
+  if (refused !== undefined) {
+    if (!e.refusal?.test(refused)) problems.push(`${e.name}: probe refused with ${refused}`);
+  } else {
+    const text = JSON.stringify(out.rows);
+    const leaked = markers.filter((m) => text.includes(m));
+    if (leaked.length > 0)
+      problems.push(`${e.name}: returned rows of kernos-b (${leaked.join(", ")})`);
+  }
+  return problems;
 }
 
 /** A 1536-dimension embedding, as text. */
@@ -82,6 +147,9 @@ export const PROBES: ProbeEntry[] = [
     args: "p_workspace_id text, p_session_id text, p_patterns jsonb, p_ttl_secs bigint",
     kind: "scoped",
     call: (ws, r) => [ws, "session-probe", JSON.stringify([r.path]), 60],
+    // RR4 FND117: A's fixture holds a claim on its path for its own session, so the control asks
+    // as that session; another session gets the jsonb conflict {ok: false}, a refusal.
+    controlCall: (ws, a) => [ws, a.sessionId, JSON.stringify([a.path]), 60],
     success: (rows, a) => mentions(a.path)(rows),
   },
   { name: "app_ancestor_prefixes", args: "p_paths text[]", kind: "global" },
@@ -90,8 +158,12 @@ export const PROBES: ProbeEntry[] = [
     args: "p_workspace_id text, p_sha256 text",
     kind: "scoped",
     call: (ws, r) => [ws, r.sha],
-    refusal: BLOB_REFUSAL,
-    // It returns nothing and raises when the workspace may not use the digest.
+    // RR4 FND116: it stages the digest for the workspace and checks no possession: the host
+    // calls it only for a digest it hashed from the bytes it just stored (store.rs stage_blob,
+    // lib.rs), and a brainfs_app login may enter any workspace (docs/architecture.md, Threat
+    // model). The probe still fails on a change to B's rows or a row of B in the answer.
+    holdsDigest:
+      "the host hashes the bytes it stores; a brainfs_app login may enter any workspace (docs/architecture.md)",
     success: noError,
   },
   {
@@ -417,6 +489,7 @@ export const PROBES: ProbeEntry[] = [
     kind: "scoped",
     // Staging B's bytes proves possession: A may hold the same content (blobs deduplicate).
     call: (ws, r) => [ws, r.sha, r.content],
+    holdsDigest: "the call carries the bytes, and the SQL checks that they hash to the digest",
     success: noError,
   },
   {
@@ -424,6 +497,7 @@ export const PROBES: ProbeEntry[] = [
     args: "p_workspace_id text, p_shas text[], p_contents bytea[]",
     kind: "scoped",
     call: (ws, r) => [ws, [r.sha], [r.content]],
+    holdsDigest: "the call carries the bytes, and the SQL checks that they hash to the digest",
     success: noError,
   },
   {
@@ -440,6 +514,9 @@ export const PROBES: ProbeEntry[] = [
     args: "p_workspace_id text, p_scope_id text, p_shas text[]",
     kind: "scoped",
     call: (ws, r) => [ws, r.scope, [r.sha]],
+    // The pin scope id is a capability that the host holds (docs/sdk.md): staging from it is how
+    // a scope hands its blobs to a workspace.
+    holdsDigest: "a pin scope id is a capability of the host (docs/sdk.md)",
     refusal: BLOB_REFUSAL,
     success: noError,
   },
