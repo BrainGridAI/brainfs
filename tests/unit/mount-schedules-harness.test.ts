@@ -98,7 +98,8 @@ const sha = (t: string) => createHash("sha256").update(t).digest("hex");
  * A mount that does not catch up until the end: a remote commit reaches the workspace only, so
  * the mount shows the older bytes. A write or a rename on the mount saves at once.
  */
-function staleMount() {
+function staleMount(opts: { eioReads?: string } = {}) {
+  let eio = opts.eioReads;
   const mount = new Map<string, string>([
     ["a.txt", "seed a\n"],
     ["b.txt", "seed b\n"],
@@ -143,6 +144,11 @@ function staleMount() {
           return { code: 0, stdout: "", stderr: "" };
         }
         if (script.startsWith("cat ")) {
+          if (eio === rel) {
+            // One read of an existing file fails with EIO.
+            eio = undefined;
+            return { code: 1, stdout: "", stderr: `cat: ${rel}: Input/output error` };
+          }
           const bytes = mount.get(rel);
           return bytes === undefined
             ? { code: 1, stdout: "", stderr: `cat: ${rel}: No such file or directory` }
@@ -155,7 +161,13 @@ function staleMount() {
       mount.set(rel, text);
       commit([[rel, text]], "mount");
     },
-    read: async (rel: string) => mount.get(rel) ?? null,
+    read: async (rel: string) => {
+      if (eio === rel) {
+        eio = undefined;
+        return null;
+      }
+      return mount.get(rel) ?? null;
+    },
     workspaceText: async (rel: string) => workspace.get(rel) ?? null,
     // The end of a schedule asks for the status: the mount catches up then.
     status: async () => {
@@ -210,5 +222,18 @@ describe("BFS-51 R9 the schedule harness keeps its expectations", () => {
       passed && !remote,
       `the run passed and the workspace holds ${JSON.stringify([...workspace])}`,
     ).toBe(false);
+  });
+
+  it("BFS-51 AC17 harness: a read error of a rename source fails the run, it is not a missing file", async () => {
+    const { runSchedule } = await loadHarness();
+    const { m, workspace } = staleMount({ eioReads: "a.txt" });
+    const events = [{ kind: "rename", from: "a.txt", to: "b.txt", delayMs: 0 }];
+    const outcome = await runSchedule(m, 0, events).then(
+      (r) => r.log.join("; "),
+      (e: unknown) => `failed: ${String(e)}`,
+    );
+    // a.txt exists: a run that skips its rename as missing and passes has lost an event.
+    expect(outcome).not.toMatch(/skipped, a\.txt does not exist/);
+    expect(workspace.get("a.txt")).toBe("seed a\n");
   });
 });
