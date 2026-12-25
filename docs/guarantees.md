@@ -29,8 +29,9 @@ own application, use [`@braingrid/brainfs/testing`](#check-your-application).
   sees no conflict.
 - **What a checkpoint leaves.** When the final commit of a turn is refused, the checkpoints of
   that turn stay: they are commits.
-- **Local `fsync` is not a commit.** On a mount, `fsync` and `close` make a file safe on the local
-  disk. The file is in the workspace only after the background save or `brainfs flush`.
+- **Local `fsync` is not a commit.** On a mount, `fsync` makes a file safe on the local disk;
+  `close` does not. The file is in the workspace only after the background save or
+  `brainfs flush`.
 - **The unsupported POSIX cases** in the table below.
 
 ## The POSIX table
@@ -54,9 +55,9 @@ support yet.
 | `rmdir` | 11 | 0 | 5 |
 | `symlink` | 10 | 0 | 3 |
 | `truncate` | 14 | 0 | 1 |
-| `unlink` | 10 | 0 | 5 |
+| `unlink` | 9 | 0 | 6 |
 | `utimensat` | 1 | 9 | 0 |
-| **All** | **127** | **45** | **44** |
+| **All** | **126** | **45** | **45** |
 
 The reasons for an unsupported file:
 
@@ -68,9 +69,12 @@ The reasons for an unsupported file:
 | No hard links. | 6 |
 | Mode bits beyond what a workspace stores. | 2 |
 
-The known differences come from six causes: the mount checks no permission for other users, it
+The known differences come from seven causes: the mount checks no permission for other users, it
 cannot create special files, it refuses hard links with `EPERM`, it keeps only some mode bits, a
-directory reports a link count of 2, and a file that is open and then unlinked cannot be read.
+directory reports a link count of 2, a file that is open and then unlinked cannot be read, and
+`unlink` of a directory returns `EISDIR` where POSIX names `EPERM`. A pjdfstest result marked
+`TODO` counts as a failure. A known difference holds only while the file fails at exactly the
+assertions that `expected.json` lists for it.
 `fsx` with the seeds 20261224, 20261225 and 20261226 runs clean on the same mount.
 
 ## Check your application
