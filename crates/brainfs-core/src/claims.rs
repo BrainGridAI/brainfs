@@ -28,6 +28,13 @@ pub fn normalize_claim_pattern(raw: &str) -> Result<String, BrainFsError> {
     } else {
         format!("/{trimmed}")
     };
+    // A '..' segment anywhere, also after a wildcard, is refused: a claim names paths as they
+    // are stored, and a stored path holds no '..' (R6).
+    if abs.split('/').any(|s| s == "..") {
+        return Err(BrainFsError::InvalidArgument(format!(
+            "claim pattern {raw:?} cannot hold a '..' segment"
+        )));
+    }
     // Ensure static prefix contains no '..' escape
     let prefix = static_glob_prefix(&abs);
     let _ = normalize_rel_path_allow_root(&prefix, PathViolationContext::Write)?;
@@ -119,6 +126,18 @@ mod property_tests {
 
     /// K2: the cases of each property; tests/unit/fv-next-contracts.test.ts pins this number.
     const PROPERTY_CASES: u32 = 256;
+
+    /// RR1 FND7: the counterexamples of the property, fixed: a '..' segment is refused wherever
+    /// it stands, and a pattern with a '.' name or a '...' name still passes.
+    #[test]
+    fn a_parent_segment_is_refused_anywhere() {
+        for raw in ["/a/../b", "/*/../b", "a/..", "..", "/a/**/../b", "/../x"] {
+            assert!(normalize_claim_pattern(raw).is_err(), "{raw:?} was accepted");
+        }
+        for raw in ["/a/.b", "/a/.../b", "/a..b/**"] {
+            assert!(normalize_claim_pattern(raw).is_ok(), "{raw:?} was refused");
+        }
+    }
 
     fn config() -> ProptestConfig {
         ProptestConfig {
