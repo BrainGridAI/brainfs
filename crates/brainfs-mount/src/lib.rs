@@ -85,7 +85,29 @@ struct CoreTreeState {
     dirty_pins: BTreeMap<String, String>,
     explicit_dirs: BTreeSet<String>,
     deleted_expected: BTreeMap<String, Option<String>>,
+    /// The commit of each path that a remote delete or rename removed and that no newer write
+    /// has filled again. A save that committed before that removal adds no node for the path.
+    removed_at: BTreeMap<String, i64>,
     ignore: BrainFsIgnore,
+}
+
+/// The most removals that `removed_at` keeps; past it the oldest go first.
+const REMOVED_AT_LIMIT: usize = 4096;
+
+impl CoreTreeState {
+    fn note_removed(&mut self, rel: &str, commit_id: i64) {
+        self.removed_at.insert(rel.to_string(), commit_id);
+        if self.removed_at.len() > REMOVED_AT_LIMIT {
+            let oldest = self
+                .removed_at
+                .iter()
+                .min_by_key(|(_, cid)| **cid)
+                .map(|(p, _)| p.clone());
+            if let Some(p) = oldest {
+                self.removed_at.remove(&p);
+            }
+        }
+    }
 }
 
 pub struct MountVfsCore {
@@ -134,6 +156,7 @@ impl MountVfsCore {
                 dirty_pins: BTreeMap::new(),
                 explicit_dirs,
                 deleted_expected: BTreeMap::new(),
+                removed_at: BTreeMap::new(),
                 ignore: BrainFsIgnore::default(),
             }),
             handles: RwLock::new(BTreeMap::new()),
@@ -303,6 +326,14 @@ impl MountVfsCore {
             let Some(sha256) = f.sha256.clone() else {
                 continue;
             };
+            // RR8 FND55: a remote delete or rename newer than this save removed the path.
+            if guard
+                .removed_at
+                .get(&rel)
+                .is_some_and(|cid| *cid > commit_id)
+            {
+                continue;
+            }
             ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
             guard.files.insert(
                 rel.clone(),
@@ -437,6 +468,7 @@ impl MountVfsCore {
                     continue;
                 }
                 guard.files.remove(&rel);
+                guard.note_removed(&rel, event.commit_id);
                 continue;
             }
 
@@ -448,6 +480,7 @@ impl MountVfsCore {
                     let is_dirty = guard.files.get(&prev_rel).is_some_and(|n| n.dirty);
                     if !is_dirty {
                         guard.files.remove(&prev_rel);
+                        guard.note_removed(&prev_rel, event.commit_id);
                     }
                 }
             }
@@ -455,6 +488,7 @@ impl MountVfsCore {
             let Some(ref new_sha) = ch.sha256 else {
                 continue;
             };
+            guard.removed_at.remove(&rel);
             ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
             let tier = if ch.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
                 "inline".to_string()
@@ -918,6 +952,50 @@ mod tests {
         core.note_saved_files(&[file("a.txt", b"x", false), file("new.txt", b"", true)], 4);
         assert_eq!(core.stat_node("/a.txt").unwrap().byte_size, 300_000);
         assert!(core.stat_node("/new.txt").is_ok());
+    }
+
+    /// BFS-51 R9 (RR8 FND55): a save whose commit is older than a remote delete that the mount
+    /// already applied adds no node for the deleted path; a newer save does.
+    #[test]
+    fn a_save_older_than_a_remote_delete_does_not_bring_the_path_back() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        let delete = |commit_id: i64, path: &str| brainfs_core::history::CommitEvent {
+            commit_id,
+            workspace_id: "kernos".to_string(),
+            session_id: "remote".to_string(),
+            turn_id: format!("t{commit_id}"),
+            message: "delete".to_string(),
+            created_at: chrono::Utc::now(),
+            changes: vec![brainfs_core::history::CommitChange {
+                commit_id,
+                workspace_id: "kernos".to_string(),
+                path: path.to_string(),
+                previous_path: None,
+                op: "delete".to_string(),
+                sha256: None,
+                previous_sha256: Some(sha256_hex(b"fresh")),
+                mode: 0o644,
+                symlink_target: None,
+                byte_size: 0,
+            }],
+        };
+        let saved = |path: &str| SavedFile {
+            path: path.to_string(),
+            sha256: Some(sha256_hex(b"fresh")),
+            byte_size: 5,
+            mode: 0o644,
+            symlink_target: None,
+            deleted: false,
+        };
+        // The save committed at 5; the catch-up applied a remote delete at 6 before the save
+        // reached its bookkeeping.
+        core.apply_remote_commit_event(&delete(6, "new.txt"), 1000);
+        core.note_saved_files(&[saved("new.txt")], 5);
+        assert!(core.stat_node("/new.txt").is_err());
+        // A save newer than the delete makes the path again.
+        core.note_saved_files(&[saved("new.txt")], 7);
+        assert_eq!(core.stat_node("/new.txt").unwrap().commit_id, 7);
     }
 
     struct CountingTestFetcher {

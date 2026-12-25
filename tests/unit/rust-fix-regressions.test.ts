@@ -44,6 +44,39 @@ describe("BFS-51 review round 3 Rust fixes", () => {
   });
 
   it(
+    "BFS-51 AC17 FND55: a save older than an applied remote delete does not bring the path back",
+    () => {
+      const r = spawnSync(
+        "cargo",
+        [
+          "test",
+          "-p",
+          "brainfs-mount",
+          "--lib",
+          "--locked",
+          "--",
+          "--exact",
+          "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
+        ],
+        {
+          cwd: ROOT,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          // The PATH of scripts/rust-gate.mjs, so that cargo is found as in the check run.
+          env: {
+            ...process.env,
+            PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+          },
+        },
+      );
+      const out = `${r.stdout}\n${r.stderr}`;
+      expect(r.status, out.slice(-4000)).toBe(0);
+      expect(out).toMatch(/test result: ok\. 1 passed/);
+    },
+    15 * 60 * 1000,
+  );
+
+  it(
     "BFS-51 AC12 FND65: a recursive claim with a wildcard base matches as in SQL",
     () => {
       const r = spawnSync(
