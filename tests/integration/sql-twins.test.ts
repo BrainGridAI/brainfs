@@ -39,13 +39,15 @@ const short = (s: string) => s.length <= MAX_INPUT;
 /** R5: the alphabet of patterns. */
 const TOKENS = ["a", "b", "m", "d", "t", "x", "/", "*", "**", "?", "."] as const;
 const NAME = fc.stringMatching(/^[abmdtx.]{1,3}$/);
+/** A name of a matched path may hold a literal wildcard character, as a stored name may (FND65). */
+const PATH_NAME = fc.stringMatching(/^[abmdtx.*?]{1,3}$/);
 const pattern = fc
   .array(fc.constantFrom(...TOKENS), { minLength: 1, maxLength: 12 })
   .map((t) => t.join("").slice(0, MAX_INPUT))
   .filter((p) => p.length > 0);
 /** An absolute path of 1 to 4 segments. */
 const absPath = fc
-  .array(NAME, { minLength: 1, maxLength: 4 })
+  .array(PATH_NAME, { minLength: 1, maxLength: 4 })
   .map((s) => `/${s.join("/")}`)
   .filter(short);
 /** A link path of 1 to 4 segments, and a target of 1 to 4 segments of `..`, `.`, names or none. */
@@ -244,6 +246,8 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
     { pair: "glob", a: "**a", b: "/b/a", expected: false },
     { pair: "glob", a: "a/**/b", b: "/a/b", expected: true },
     { pair: "glob", a: "**", b: "/a/b", expected: true },
+    { pair: "glob", a: "/*/**", b: "/*", expected: false },
+    { pair: "glob", a: "/*/**", b: "/a/b", expected: true },
     { pair: "symlink", a: "x/l", b: "a//", expected: false },
     { pair: "symlink", a: "x/l", b: "a/", expected: true },
   ];

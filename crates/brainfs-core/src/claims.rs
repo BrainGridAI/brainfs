@@ -44,7 +44,11 @@ pub fn normalize_claim_pattern(raw: &str) -> Result<String, BrainFsError> {
 
 pub fn pattern_matches_abs_path(pattern: &str, abs_path: &str) -> Result<bool, BrainFsError> {
     let norm_pat = normalize_claim_pattern(pattern)?;
-    if let Some(base) = norm_pat.strip_suffix("/**") {
+    // The shortcut is for a literal base only: a base with a wildcard (or a literal '*' in a
+    // name) goes to the glob matcher, as the SQL twin does (RR2 FND65).
+    if let Some(base) = norm_pat.strip_suffix("/**")
+        && !has_glob_meta(base)
+    {
         let base_dir = if base.is_empty() { "/" } else { base };
         if abs_path == base_dir
             || abs_path
@@ -126,6 +130,15 @@ mod property_tests {
 
     /// K2: the cases of each property; tests/unit/fv-next-contracts.test.ts pins this number.
     const PROPERTY_CASES: u32 = 256;
+
+    /// RR2 FND65: a recursive pattern whose base holds a wildcard takes no literal shortcut, so
+    /// a path named with a literal '*' matches as in SQL.
+    #[test]
+    fn a_wildcard_base_takes_no_recursive_shortcut() {
+        assert!(!pattern_matches_abs_path("/*/**", "/*").unwrap());
+        assert!(pattern_matches_abs_path("/*/**", "/a/b").unwrap());
+        assert!(pattern_matches_abs_path("/a/**", "/a").unwrap());
+    }
 
     /// RR1 FND7: the counterexamples of the property, fixed: a '..' segment is refused wherever
     /// it stands, and a pattern with a '.' name or a '...' name still passes.
