@@ -166,6 +166,10 @@ class FakeTurn {
     this.changes.push({ kind: "write", path, content: link ?? content, symlink: link });
   }
 
+  async writeSymlink(path: string, target: string) {
+    this.changes.push({ kind: "write", path, content: target, symlink: target });
+  }
+
   async writeFiles(items: { path: string; content: string }[]) {
     for (const it of items) await this.writeFile(it.path, it.content);
   }
@@ -254,6 +258,19 @@ describe("BFS-51 AC20 history regressions on the source, round 2", () => {
     await t1.commit("one");
     const t2 = fs.beginTurn({ sessionId: "s", turnId: "two" });
     await t2.writeFile("b", "a", { symlinkTarget: "a" });
+    await t2.commit("link");
+    expect((await fs.readFile("b")).toString()).toBe("one");
+    expect(checkHistory(history()).lost).toEqual([]);
+  });
+
+  it("BFS-51 AC20 writeSymlink: a read of a link gives its target's bytes, not the link text", async () => {
+    const { fs: raw } = fake();
+    const { fs, history } = recordHistory(raw);
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFile("a", "one");
+    await t1.commit("one");
+    const t2 = fs.beginTurn({ sessionId: "s", turnId: "two" });
+    await t2.writeSymlink("b", "a");
     await t2.commit("link");
     expect((await fs.readFile("b")).toString()).toBe("one");
     expect(checkHistory(history()).lost).toEqual([]);
