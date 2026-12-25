@@ -1109,7 +1109,7 @@ impl Filesystem for BrainFsLinuxFuse {
     fn write(
         &self,
         req: &Request,
-        ino: INodeNo,
+        _ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
@@ -1140,33 +1140,9 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.written(data.len() as u32);
             return;
         }
-        drop(fds);
-
-        let Ok(rel) = self.resolve_ino(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let rel_str = rel.to_string_lossy().to_string();
-        if let Err(e) = self.daemon.ensure_hydrated_blocking(&rel_str) {
-            reply.error(Errno::from_i32(e.os_errno()));
-            return;
-        }
-        let _wg = self.daemon.acquire_write_guard(&rel_str);
-        match confined_openat_file(&self.work_dir, &rel, libc::O_WRONLY, 0) {
-            Ok(mut f) => {
-                if let Err(e) = f.seek(SeekFrom::Start(offset)) {
-                    reply.error(io_to_errno(e));
-                    return;
-                }
-                if let Err(e) = f.write_all(data) {
-                    reply.error(io_to_errno(e));
-                    return;
-                }
-                self.daemon.note_local_activity();
-                reply.written(data.len() as u32);
-            }
-            Err(e) => reply.error(io_to_errno(e)),
-        }
+        // BFS-51 R4: every open and create keeps its handle, so a write with any other handle
+        // has no file to write and no handle to keep its error on: EBADF, as flush and fsync.
+        reply.error(Errno::EBADF);
     }
 
     fn flush(
