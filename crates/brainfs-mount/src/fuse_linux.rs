@@ -1147,12 +1147,17 @@ impl Filesystem for BrainFsLinuxFuse {
 
     fn flush(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        // RR3 FND108: as open, read and write, a flush is the mount owner's or its peer's only.
+        if let Err(e) = self.check_caller(req) {
+            reply.error(e);
+            return;
+        }
         // BFS-51 R4: the first error of the handle reaches the caller once. Neither flush nor
         // fsync commits to Postgres: `brainfs flush` is the barrier.
         let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
@@ -1172,12 +1177,16 @@ impl Filesystem for BrainFsLinuxFuse {
 
     fn fsync(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
+        if let Err(e) = self.check_caller(req) {
+            reply.error(e);
+            return;
+        }
         let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = fds.get(&fh.0) else {
             reply.error(Errno::EBADF);
