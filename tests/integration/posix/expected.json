@@ -1,0 +1,739 @@
+{
+  "chmod/00.t": {
+    "status": "unsupported",
+    "reason": "mode bits beyond what a workspace stores"
+  },
+  "chmod/01.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "chmod/02.t": {
+    "status": "supported"
+  },
+  "chmod/03.t": {
+    "status": "supported"
+  },
+  "chmod/04.t": {
+    "status": "supported"
+  },
+  "chmod/05.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chmod/06.t": {
+    "status": "supported"
+  },
+  "chmod/07.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chmod/08.t": {
+    "status": "supported"
+  },
+  "chmod/09.t": {
+    "status": "supported"
+  },
+  "chmod/10.t": {
+    "status": "supported"
+  },
+  "chmod/11.t": {
+    "status": "unsupported",
+    "reason": "mode bits beyond what a workspace stores"
+  },
+  "chmod/12.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/00.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/01.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/02.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/03.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/04.t": {
+    "status": "supported"
+  },
+  "chown/05.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/06.t": {
+    "status": "supported"
+  },
+  "chown/07.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "chown/08.t": {
+    "status": "supported"
+  },
+  "chown/09.t": {
+    "status": "supported"
+  },
+  "chown/10.t": {
+    "status": "supported"
+  },
+  "ftruncate/00.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "ftruncate/01.t": {
+    "status": "supported"
+  },
+  "ftruncate/02.t": {
+    "status": "supported"
+  },
+  "ftruncate/03.t": {
+    "status": "supported"
+  },
+  "ftruncate/04.t": {
+    "status": "supported"
+  },
+  "ftruncate/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "ftruncate/06.t": {
+    "status": "supported"
+  },
+  "ftruncate/07.t": {
+    "status": "supported"
+  },
+  "ftruncate/08.t": {
+    "status": "supported"
+  },
+  "ftruncate/09.t": {
+    "status": "supported"
+  },
+  "ftruncate/10.t": {
+    "status": "supported"
+  },
+  "ftruncate/11.t": {
+    "status": "supported"
+  },
+  "ftruncate/12.t": {
+    "status": "supported"
+  },
+  "ftruncate/13.t": {
+    "status": "supported"
+  },
+  "ftruncate/14.t": {
+    "status": "supported"
+  },
+  "link/00.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/01.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/02.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/03.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/04.t": {
+    "status": "supported"
+  },
+  "link/05.t": {
+    "status": "supported"
+  },
+  "link/06.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "link/07.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "link/08.t": {
+    "status": "supported"
+  },
+  "link/09.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/10.t": {
+    "status": "unsupported",
+    "reason": "no hard links"
+  },
+  "link/11.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "link/12.t": {
+    "status": "supported"
+  },
+  "link/13.t": {
+    "status": "supported"
+  },
+  "link/14.t": {
+    "status": "supported"
+  },
+  "link/15.t": {
+    "status": "supported"
+  },
+  "link/16.t": {
+    "status": "supported"
+  },
+  "link/17.t": {
+    "status": "supported"
+  },
+  "mkdir/00.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "mkdir/01.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "mkdir/02.t": {
+    "status": "supported"
+  },
+  "mkdir/03.t": {
+    "status": "supported"
+  },
+  "mkdir/04.t": {
+    "status": "supported"
+  },
+  "mkdir/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "mkdir/06.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "mkdir/07.t": {
+    "status": "supported"
+  },
+  "mkdir/08.t": {
+    "status": "supported"
+  },
+  "mkdir/09.t": {
+    "status": "supported"
+  },
+  "mkdir/10.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "mkdir/11.t": {
+    "status": "supported"
+  },
+  "mkdir/12.t": {
+    "status": "supported"
+  },
+  "mkfifo/00.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mkfifo/01.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mkfifo/02.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mkfifo/03.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mkfifo/04.t": {
+    "status": "supported"
+  },
+  "mkfifo/05.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "mkfifo/06.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "mkfifo/07.t": {
+    "status": "supported"
+  },
+  "mkfifo/08.t": {
+    "status": "supported"
+  },
+  "mkfifo/09.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mkfifo/10.t": {
+    "status": "supported"
+  },
+  "mkfifo/11.t": {
+    "status": "supported"
+  },
+  "mkfifo/12.t": {
+    "status": "supported"
+  },
+  "mknod/00.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mknod/01.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mknod/02.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mknod/03.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mknod/04.t": {
+    "status": "supported"
+  },
+  "mknod/05.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "mknod/06.t": {
+    "status": "unsupported",
+    "reason": "no owners (chown)"
+  },
+  "mknod/07.t": {
+    "status": "supported"
+  },
+  "mknod/08.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "mknod/09.t": {
+    "status": "supported"
+  },
+  "mknod/10.t": {
+    "status": "supported"
+  },
+  "mknod/11.t": {
+    "status": "unsupported",
+    "reason": "no special files (FIFO, device, socket)"
+  },
+  "open/00.t": {
+    "status": "finding",
+    "finding": "other-users + mode-bits"
+  },
+  "open/01.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "open/02.t": {
+    "status": "finding",
+    "finding": "mode-bits"
+  },
+  "open/03.t": {
+    "status": "finding",
+    "finding": "mode-bits"
+  },
+  "open/04.t": {
+    "status": "supported"
+  },
+  "open/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "open/06.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "open/07.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "open/08.t": {
+    "status": "supported"
+  },
+  "open/09.t": {
+    "status": "supported"
+  },
+  "open/10.t": {
+    "status": "supported"
+  },
+  "open/11.t": {
+    "status": "supported"
+  },
+  "open/12.t": {
+    "status": "supported"
+  },
+  "open/13.t": {
+    "status": "supported"
+  },
+  "open/14.t": {
+    "status": "supported"
+  },
+  "open/15.t": {
+    "status": "supported"
+  },
+  "open/16.t": {
+    "status": "supported"
+  },
+  "open/17.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "open/18.t": {
+    "status": "supported"
+  },
+  "open/19.t": {
+    "status": "supported"
+  },
+  "open/20.t": {
+    "status": "supported"
+  },
+  "open/21.t": {
+    "status": "supported"
+  },
+  "open/22.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "open/23.t": {
+    "status": "supported"
+  },
+  "open/24.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "open/25.t": {
+    "status": "supported"
+  },
+  "open/26.t": {
+    "status": "finding",
+    "finding": "mode-bits"
+  },
+  "rename/00.t": {
+    "status": "finding",
+    "finding": "special-files + hard-links"
+  },
+  "rename/01.t": {
+    "status": "supported"
+  },
+  "rename/02.t": {
+    "status": "supported"
+  },
+  "rename/03.t": {
+    "status": "supported"
+  },
+  "rename/04.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rename/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rename/06.t": {
+    "status": "supported"
+  },
+  "rename/07.t": {
+    "status": "supported"
+  },
+  "rename/08.t": {
+    "status": "supported"
+  },
+  "rename/09.t": {
+    "status": "finding",
+    "finding": "other-users + special-files"
+  },
+  "rename/10.t": {
+    "status": "finding",
+    "finding": "other-users + special-files"
+  },
+  "rename/11.t": {
+    "status": "supported"
+  },
+  "rename/12.t": {
+    "status": "finding",
+    "finding": "special-files + hard-links"
+  },
+  "rename/13.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "rename/14.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "rename/15.t": {
+    "status": "supported"
+  },
+  "rename/16.t": {
+    "status": "supported"
+  },
+  "rename/17.t": {
+    "status": "supported"
+  },
+  "rename/18.t": {
+    "status": "supported"
+  },
+  "rename/19.t": {
+    "status": "supported"
+  },
+  "rename/20.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "rename/21.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rename/22.t": {
+    "status": "supported"
+  },
+  "rename/23.t": {
+    "status": "finding",
+    "finding": "special-files + hard-links"
+  },
+  "rename/24.t": {
+    "status": "finding",
+    "finding": "directory-nlink"
+  },
+  "rmdir/00.t": {
+    "status": "supported"
+  },
+  "rmdir/01.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "rmdir/02.t": {
+    "status": "supported"
+  },
+  "rmdir/03.t": {
+    "status": "supported"
+  },
+  "rmdir/04.t": {
+    "status": "supported"
+  },
+  "rmdir/05.t": {
+    "status": "supported"
+  },
+  "rmdir/06.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "rmdir/07.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rmdir/08.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rmdir/09.t": {
+    "status": "supported"
+  },
+  "rmdir/10.t": {
+    "status": "supported"
+  },
+  "rmdir/11.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "rmdir/12.t": {
+    "status": "supported"
+  },
+  "rmdir/13.t": {
+    "status": "supported"
+  },
+  "rmdir/14.t": {
+    "status": "supported"
+  },
+  "rmdir/15.t": {
+    "status": "supported"
+  },
+  "symlink/00.t": {
+    "status": "supported"
+  },
+  "symlink/01.t": {
+    "status": "supported"
+  },
+  "symlink/02.t": {
+    "status": "supported"
+  },
+  "symlink/03.t": {
+    "status": "supported"
+  },
+  "symlink/04.t": {
+    "status": "supported"
+  },
+  "symlink/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "symlink/06.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "symlink/07.t": {
+    "status": "supported"
+  },
+  "symlink/08.t": {
+    "status": "finding",
+    "finding": "special-files"
+  },
+  "symlink/09.t": {
+    "status": "supported"
+  },
+  "symlink/10.t": {
+    "status": "supported"
+  },
+  "symlink/11.t": {
+    "status": "supported"
+  },
+  "symlink/12.t": {
+    "status": "supported"
+  },
+  "truncate/00.t": {
+    "status": "supported"
+  },
+  "truncate/01.t": {
+    "status": "supported"
+  },
+  "truncate/02.t": {
+    "status": "supported"
+  },
+  "truncate/03.t": {
+    "status": "supported"
+  },
+  "truncate/04.t": {
+    "status": "supported"
+  },
+  "truncate/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "truncate/06.t": {
+    "status": "supported"
+  },
+  "truncate/07.t": {
+    "status": "supported"
+  },
+  "truncate/08.t": {
+    "status": "supported"
+  },
+  "truncate/09.t": {
+    "status": "supported"
+  },
+  "truncate/10.t": {
+    "status": "supported"
+  },
+  "truncate/11.t": {
+    "status": "supported"
+  },
+  "truncate/12.t": {
+    "status": "supported"
+  },
+  "truncate/13.t": {
+    "status": "supported"
+  },
+  "truncate/14.t": {
+    "status": "supported"
+  },
+  "unlink/00.t": {
+    "status": "finding",
+    "finding": "special-files + hard-links"
+  },
+  "unlink/01.t": {
+    "status": "supported"
+  },
+  "unlink/02.t": {
+    "status": "supported"
+  },
+  "unlink/03.t": {
+    "status": "supported"
+  },
+  "unlink/04.t": {
+    "status": "supported"
+  },
+  "unlink/05.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "unlink/06.t": {
+    "status": "finding",
+    "finding": "other-users"
+  },
+  "unlink/07.t": {
+    "status": "supported"
+  },
+  "unlink/08.t": {
+    "status": "supported"
+  },
+  "unlink/09.t": {
+    "status": "supported"
+  },
+  "unlink/10.t": {
+    "status": "supported"
+  },
+  "unlink/11.t": {
+    "status": "finding",
+    "finding": "other-users + special-files"
+  },
+  "unlink/12.t": {
+    "status": "supported"
+  },
+  "unlink/13.t": {
+    "status": "supported"
+  },
+  "unlink/14.t": {
+    "status": "finding",
+    "finding": "open-unlinked"
+  },
+  "utimensat/00.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/01.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/02.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/03.t": {
+    "status": "supported"
+  },
+  "utimensat/04.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/05.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/06.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/07.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/08.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  },
+  "utimensat/09.t": {
+    "status": "unsupported",
+    "reason": "timestamps that a workspace does not store"
+  }
+}

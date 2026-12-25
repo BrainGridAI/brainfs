@@ -1304,10 +1304,14 @@ impl WorkspaceStagingDaemon {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Renames a staging entry. With `noreplace` the rename fails with `EEXIST` when the
+    /// destination exists, checked atomically by `renameat2(RENAME_NOREPLACE)` (Linux only;
+    /// elsewhere it is `EINVAL`).
     pub fn rename_staging_with_unhydrated(
         &self,
         from_rel: &str,
         to_rel: &str,
+        noreplace: bool,
     ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -1365,13 +1369,35 @@ impl WorkspaceStagingDaemon {
             if Self::path_guards_at_or_under(&io, from_clean) > own_guards {
                 continue;
             }
-            let rc = unsafe {
-                libc::renameat(
-                    from_parent_fd.as_raw_fd(),
-                    from_leaf.as_ptr(),
-                    to_parent_fd.as_raw_fd(),
-                    to_leaf.as_ptr(),
-                )
+            let rc = if noreplace {
+                #[cfg(target_os = "linux")]
+                {
+                    // The raw syscall: musl builds have no `renameat2` symbol.
+                    // SAFETY: both fds are open directories and both leaves are NUL-terminated.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            from_parent_fd.as_raw_fd(),
+                            from_leaf.as_ptr(),
+                            to_parent_fd.as_raw_fd(),
+                            to_leaf.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        ) as libc::c_int
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+            } else {
+                unsafe {
+                    libc::renameat(
+                        from_parent_fd.as_raw_fd(),
+                        from_leaf.as_ptr(),
+                        to_parent_fd.as_raw_fd(),
+                        to_leaf.as_ptr(),
+                    )
+                }
             };
             if rc < 0 {
                 return Err(std::io::Error::last_os_error());
