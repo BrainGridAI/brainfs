@@ -3067,10 +3067,16 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        let saved_paths: Vec<String> = mutations
+        let saved_files: Vec<crate::SavedFile> = mutations
             .iter()
             .filter(|m| m.op != "delete")
-            .map(|m| m.path.clone())
+            .map(|m| crate::SavedFile {
+                path: m.path.clone(),
+                sha256: m.sha256.clone(),
+                byte_size: m.byte_size.unwrap_or(0),
+                mode: m.mode.unwrap_or(0o644),
+                symlink_target: m.symlink_target.clone(),
+            })
             .collect();
         let head_before_commit = self.head_commit_id();
         let turn_id = format!("mnt-{}", Uuid::new_v4());
@@ -3090,8 +3096,7 @@ impl WorkspaceStagingDaemon {
             base.remove(&del);
         }
         self.save_persisted_sync_baseline(&base);
-        self.core
-            .note_saved_paths(saved_paths.iter().map(String::as_str), outcome.commit_id);
+        self.core.note_saved_files(&saved_files, outcome.commit_id);
         let foreign_commit_intervened = outcome.head_commit_id > outcome.commit_id;
         if !foreign_commit_intervened && outcome.commit_id == head_before_commit + 1 {
             self.set_head_commit_id(outcome.commit_id);

@@ -96,6 +96,16 @@ pub struct MountVfsCore {
     next_fh: AtomicU64,
 }
 
+/// A file that a save of the mount wrote, as its mutation sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    pub path: String,
+    pub sha256: Option<String>,
+    pub byte_size: u64,
+    pub mode: i32,
+    pub symlink_target: Option<String>,
+}
+
 impl MountVfsCore {
     pub fn new(
         workspace_id: impl Into<String>,
@@ -240,14 +250,51 @@ impl MountVfsCore {
 
     /// A save of this mount committed `paths` as `commit_id`: their nodes take that commit id.
     /// The event of that commit does not apply here, because the save moved the head past it.
-    pub fn note_saved_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>, commit_id: i64) {
+    /// BFS-51 R9: after a save, each saved file reports the commit that holds it. A file that
+    /// the mount created has no node yet; the save adds one from the saved content, as a seeded
+    /// remote file has, so `user.brainfs.commit_id` answers for it too.
+    pub fn note_saved_files(&self, saved: &[SavedFile], commit_id: i64) {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
         let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        for p in paths {
-            if let Some(node) = guard.files.get_mut(&normalize_mount_rel(p))
-                && node.commit_id < commit_id
-            {
-                node.commit_id = commit_id;
+        for f in saved {
+            let rel = normalize_mount_rel(&f.path);
+            if let Some(node) = guard.files.get_mut(&rel) {
+                if node.commit_id < commit_id {
+                    node.commit_id = commit_id;
+                }
+                continue;
             }
+            let Some(sha256) = f.sha256.clone() else {
+                continue;
+            };
+            ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
+            let tier = if f.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
+                "inline"
+            } else {
+                "object"
+            };
+            guard.files.insert(
+                rel.clone(),
+                MountFileNode {
+                    path: rel,
+                    sha256: sha256.clone(),
+                    byte_size: f.byte_size,
+                    mode: f.mode,
+                    symlink_target: f.symlink_target.clone(),
+                    commit_id,
+                    mtime_ns: now_ns,
+                    dirty: false,
+                    tier: tier.to_string(),
+                    claim: String::new(),
+                    is_projection: false,
+                    is_executable_tool: false,
+                    expected_sha256: Some(sha256),
+                    custom_xattrs: BTreeMap::new(),
+                },
+            );
         }
     }
 
@@ -768,6 +815,34 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// BFS-51 R9 (RR1 FND6): a save of a file that the mount created gives it a node with the
+    /// save's commit, so its commit_id attribute answers; a save of a known file moves it forward.
+    #[test]
+    fn a_saved_new_file_reports_its_commit_id() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        core.seed_remote_file("/a.txt", &sha256_hex(b"seed"), 4, 0o644, 3, 1000);
+        let saved = |path: &str, bytes: &[u8]| SavedFile {
+            path: path.to_string(),
+            sha256: Some(sha256_hex(bytes)),
+            byte_size: bytes.len() as u64,
+            mode: 0o644,
+            symlink_target: None,
+        };
+        core.note_saved_files(&[saved("new/b.txt", b"fresh"), saved("a.txt", b"next")], 9);
+        let read = |p: &str| match core.getxattr(p, "user.brainfs.commit_id", 64) {
+            Ok(XattrReply::Data(v)) => String::from_utf8(v).unwrap(),
+            other => panic!("{p}: {other:?}"),
+        };
+        assert_eq!(read("/new/b.txt"), "9");
+        assert_eq!(read("/a.txt"), "9");
+        let node = core.stat_node("/new/b.txt").unwrap();
+        assert_eq!((node.byte_size, node.dirty), (5, false));
+        // An older commit never moves a node back.
+        core.note_saved_files(&[saved("a.txt", b"next")], 4);
+        assert_eq!(read("/a.txt"), "9");
+    }
 
     struct CountingTestFetcher {
         blobs: RwLock<BTreeMap<String, Vec<u8>>>,
