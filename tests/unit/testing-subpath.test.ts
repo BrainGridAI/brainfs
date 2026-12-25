@@ -491,6 +491,27 @@ describe("BFS-51 runModel", () => {
     expect(again.ok).toBe(false);
     expect(again.failure?.ops).toEqual(failure.ops);
   });
+
+  it("BFS-51 AC21 replay: a failure of a run with its own maxOps replays with that maxOps", async () => {
+    const report = await runModel({
+      open: droppingStore,
+      seed: FV_NEXT.seed,
+      runs: FV_NEXT.testingRuns,
+      maxOps: PRELUDE_LENGTH + 4,
+      workspacePrefix: "kernos-drop-max",
+    });
+    const failure = report.failure;
+    expect(failure?.replay).toContain(`maxOps: ${PRELUDE_LENGTH + 4},`);
+    const path = /path: "([0-9:]+)"/.exec(failure?.replay ?? "")?.[1];
+    const again = await runModel({
+      open: droppingStore,
+      seed: FV_NEXT.seed,
+      maxOps: PRELUDE_LENGTH + 4,
+      path,
+      workspacePrefix: "kernos-drop-max-replay",
+    });
+    expect(again.failure?.ops).toEqual(failure?.ops);
+  });
 });
 
 /**

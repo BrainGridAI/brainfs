@@ -416,8 +416,8 @@ exports work without it.
 
 | Export | What it does |
 |---|---|
-| `runModel({ open, runs?, seed?, maxOps?, path? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. `maxOps` (default 40) is the most operations in one run, the 4 that start every run included. |
-| `recordHistory(fs)` | Wraps a handle. Each `readFile`, `writeFile`, `deleteFile`, `renameFile`, `writeSymlink`, `checkpoint` and `commit` on it and on its turns becomes one event, with its start (`seq`) and end (`done`) on one counter. A `readFiles` call becomes one read event per path, all with the start and end of the call. |
+| `runModel({ open, runs?, seed?, maxOps?, path?, workspacePrefix? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. `maxOps` (default 40) is the most operations in one run, the 4 that start every run included. `path` comes from the `replay` call of a failure report and runs that failure again. `workspacePrefix` (default `brainfs-model`) starts each workspace id. |
+| `recordHistory(fs)` | Wraps a handle. Each `readFile`, `writeFile`, `deleteFile`, `renameFile`, `writeSymlink`, `checkpoint` and `commit` on it and on its turns becomes one event, with its start (`seq`) and end (`done`) on one counter. A `readFiles` call becomes one read event per path, all with the start and end of the call. A rename with `copySource: true` has `copy: true`. |
 | `checkHistory(events)` | Reports a lost write: a read that started after a write was acknowledged and returns an older version. A read that overlaps the acknowledgement may see either version. An acknowledged write that no read sees is listed as `unread`. |
 | `faultyDbAdapter(inner, plan)` | Wraps a `dbAdapter`: `commit:before` fails the commit before it is sent, `commit:reply` runs it and loses the reply, `commit:socket` closes the socket after the statement is written (needs a `pg.Pool`). |
 | `faultyObjectStore(inner, plan)` | Wraps an `objectStore`: `object:put` fails a put, `object:put-slow` makes a put take 2 s, `object:delete` fails a delete in `gcBlobs`. |
@@ -425,7 +425,8 @@ exports work without it.
 
 A plan is `{ at: "<point>", times? }` for a fixed point, `{ at: null }` for no fault, or
 `{ seed }` for a seeded fault at any point. The plan is read on each call, so a test can change it
-between steps.
+between steps. The wrapper adds each fault it injects to `plan.injected`, by point, for example
+`{ "commit:reply": 1 }`.
 
 ```ts
 import { BrainFs } from "@braingrid/brainfs";

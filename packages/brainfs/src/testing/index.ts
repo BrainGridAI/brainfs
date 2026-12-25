@@ -116,7 +116,8 @@ export async function runModel(opts: RunModelOptions): Promise<ModelReport> {
       expected: mismatch?.expected ?? String(failure),
       actual: mismatch?.actual ?? details.harnessErrors[0] ?? null,
       version: packageVersion(),
-      replay: `runModel({ open, seed: ${seed}, path: ${JSON.stringify(details.counterexamplePath ?? "")} })`,
+      // A path names steps of the arbitrary that maxOps sets: the replay keeps a custom maxOps.
+      replay: `runModel({ open, seed: ${seed}, ${maxOps === MAX_OPS ? "" : `maxOps: ${maxOps}, `}path: ${JSON.stringify(details.counterexamplePath ?? "")} })`,
     };
   }
   return report;
