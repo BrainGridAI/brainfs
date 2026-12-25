@@ -127,7 +127,11 @@ describe.skipIf(!enabled)("BFS-51 POSIX on the Linux FUSE3 mount", { timeout: 3_
     const counts = Object.fromEntries(
       Object.entries(buckets).map(([k, v]) => [k, v.length]),
     ) as Record<Bucket, number>;
-    const report = `[POSIX] supported ${counts.supported}, failed ${counts.failed}, unsupported ${counts.unsupported}, newly passing ${counts.newlyPassing}, unlisted ${counts.unlisted}, stale ${counts.stale}; findings ${findings.length}`;
+    const report = `[POSIX] supported ${counts.supported}, failed ${counts.failed}, unsupported ${counts.unsupported}, newly passing ${counts.newlyPassing}, unlisted ${counts.unlisted}, stale ${counts.stale}; of the unsupported, ${findings.length} known differences`;
+    // Each file is in exactly one bucket (R3).
+    const placed = Object.values(buckets).flat();
+    expect(new Set(placed).size, "a file in two buckets").toBe(placed.length);
+    expect(placed.length).toBe(new Set([...verdicts.keys(), ...Object.keys(expected)]).size);
     process.stdout.write(`${report}\n`);
     const detail = (b: Bucket) =>
       buckets[b].map((f) => `${f} (${verdicts.get(f)?.why ?? "no file"})`).join("; ");

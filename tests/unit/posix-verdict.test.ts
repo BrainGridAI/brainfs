@@ -35,7 +35,11 @@ describe("BFS-51 AC5 regressions of the POSIX verdict", () => {
     const at = (out: string, exit: number) =>
       classify(new Map([["open/02.t", verdictOf(out, exit)]]), expected);
 
-    expect(at("1..3\nok 1\nnot ok 2\nok 3\n", 1).findings).toEqual(["open/02.t"]);
+    const known = at("1..3\nok 1\nnot ok 2\nok 3\n", 1);
+    expect(known.findings).toEqual(["open/02.t"]);
+    // A known difference is counted: it is in the unsupported bucket, and in no other.
+    expect(known.buckets.unsupported).toEqual(["open/02.t"]);
+    expect(Object.values(known.buckets).flat()).toEqual(["open/02.t"]);
     // A missing plan, a timeout, a short run, another failing assertion: each one is failed.
     expect(at("ok 1\nnot ok 2\nok 3\n", 1).buckets.failed).toEqual(["open/02.t"]);
     expect(at("1..3\nok 1\nnot ok 2\nok 3\n", 124).buckets.failed).toEqual(["open/02.t"]);

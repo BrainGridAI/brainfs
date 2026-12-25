@@ -131,9 +131,10 @@ function matchesFinding(v: Verdict, entry: { plan: number; notOk: number[] }): b
 export type Bucket = "supported" | "failed" | "unsupported" | "newlyPassing" | "unlisted" | "stale";
 
 /**
- * R3: the bucket of each file, and of each entry with no file. A file of a core group that fails
- * exactly as its `finding` entry pins it (the plan count and the set of failing assertions) is a
- * known difference: it is listed beside the six counts, and the FINDING tests pin its cause. Any
+ * R3: the bucket of each file, and of each entry with no file. Each file lands in exactly one of
+ * the six buckets. A file of a core group that fails exactly as its `finding` entry pins it (the
+ * plan count and the set of failing assertions) is unsupported, with a FINDING test as its reason
+ * in place of a reason of K6; `findings` lists these files, a part of the unsupported count. Any
  * other failure of such a file (a missing or short plan, a timeout, another assertion) is failed.
  */
 export function classify(
@@ -169,8 +170,10 @@ export function classify(
       const pinned = Array.isArray(entry.notOk) && typeof entry.plan === "number";
       if (!pinned) badReasons.push(file);
       if (v.verdict === "pass") buckets.newlyPassing.push(file);
-      else if (pinned && matchesFinding(v, entry)) findings.push(file);
-      else buckets.failed.push(file);
+      else if (pinned && matchesFinding(v, entry)) {
+        buckets.unsupported.push(file);
+        findings.push(file);
+      } else buckets.failed.push(file);
     }
   }
   for (const file of Object.keys(expected)) {

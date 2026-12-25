@@ -18,7 +18,7 @@ own application, use [`@braingrid/brainfs/testing`](#check-your-application).
 | P8 | **A rename checks both ends.** A rename is refused when its source changed after the turn saw it, and when its target must be absent and another turn created it. | [`tests/integration/turn-orders.test.ts`](../tests/integration/turn-orders.test.ts) `BFS-44 AC8`, [`tests/integration/turn-orders.test.ts`](../tests/integration/turn-orders.test.ts) `BFS-44 AC25` |
 | P9 | **Claims.** A claim is refused while another session holds a claim whose pattern matches a path that the new pattern matches. The Postgres store and the in-memory store give the same result. | [`tests/integration/sql-twins.test.ts`](../tests/integration/sql-twins.test.ts) `BFS-51 AC12` |
 | P11 | **Workspace isolation with row-level security.** With `--with-rls`, every tenant table has its policies, and no `app_*` function that the application role may call reads or changes the rows of another workspace. | [`tests/integration/rls-catalog.test.ts`](../tests/integration/rls-catalog.test.ts) `BFS-51 AC16` |
-| P13 | **Mount coherence.** On a Linux mount, a late catch-up reply never rolls back a newer commit, and saves and catch-ups in any order keep the last local version of each file in the workspace or in a conflict backup. | [`tests/integration/mount-schedules.test.ts`](../tests/integration/mount-schedules.test.ts) `BFS-51 AC18`, [`tests/integration/mount-schedules.test.ts`](../tests/integration/mount-schedules.test.ts) `BFS-51 AC17` |
+| P13 | **Mount coherence.** On a Linux mount, a late catch-up reply never rolls back a newer commit, and saves and catch-ups in any order keep the last local version of each file in the workspace or in a conflict backup, until a remote commit made after that version was saved replaces it. | [`tests/integration/mount-schedules.test.ts`](../tests/integration/mount-schedules.test.ts) `BFS-51 AC18`, [`tests/integration/mount-schedules.test.ts`](../tests/integration/mount-schedules.test.ts) `BFS-51 AC17` |
 | P14 | **The POSIX table.** On a Linux FUSE3 mount, the pjdfstest files that the table below lists as supported pass, and `fsx` runs clean. | [`tests/integration/posix.test.ts`](../tests/integration/posix.test.ts) `BFS-51 AC5` |
 
 ## What brainfs does not guarantee
@@ -29,9 +29,10 @@ own application, use [`@braingrid/brainfs/testing`](#check-your-application).
   sees no conflict.
 - **What a checkpoint leaves.** When the final commit of a turn is refused, the checkpoints of
   that turn stay: they are commits.
-- **Local `fsync` is not a commit.** On a mount, `fsync` makes a file safe on the local disk;
-  `close` does not. The file is in the workspace only after the background save or
-  `brainfs flush`.
+- **Local `fsync` is not a commit.** On a Linux FUSE3 mount, `fsync` makes a file safe on the
+  local disk; `close` does not. On a macOS NFSv3 mount, neither does: a file written there and
+  not yet saved can be lost when the machine fails. On every mount, the file is in the workspace
+  only after the background save or `brainfs flush`.
 - **The unsupported POSIX cases** in the table below.
 
 ## The POSIX table
@@ -39,7 +40,8 @@ own application, use [`@braingrid/brainfs/testing`](#check-your-application).
 The table counts the pjdfstest files that run on a Linux FUSE3 mount
 (`tests/integration/posix/expected.json`). A supported file passes. An unsupported file fails for
 one of the reasons below. A known difference is a case that brainfs could support and does not
-support yet.
+support yet. The test counts both columns as unsupported (90 files) and prints the known
+differences as a part of that count.
 
 | Group | Supported | Unsupported | Known difference |
 |---|---|---|---|
