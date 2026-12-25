@@ -445,8 +445,8 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
       name: "fs_files",
     },
   ];
-  for (const row of AC15) {
-    it(`BFS-51 AC15.${row.name}: the check fails on ${row.label}`, async () => {
+  for (const [i, row] of AC15.entries()) {
+    it(`BFS-51 AC15.${i + 1}: the check fails on ${row.label}`, async () => {
       const failures = await withClient(database().url, async (c) => {
         await c.query("BEGIN");
         try {
@@ -517,7 +517,7 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
     expect(problems, problems.join("\n")).toEqual([]);
   }, 300_000);
 
-  it("BFS-51 AC31.admin: each admin entry is refused to brainfs_app with permission denied", async () => {
+  it("BFS-51 AC31.1: each admin entry is refused to brainfs_app with permission denied", async () => {
     const admin = PROBES.filter((p) => p.kind === "admin");
     const problems: string[] = [];
     for (const e of admin) {
@@ -530,7 +530,7 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
     expect(problems, problems.join("\n")).toEqual([]);
   });
 
-  it("BFS-51 AC31.global: the definition of each global function names no tenant table", async () => {
+  it("BFS-51 AC31.2: the definition of each global function names no tenant table", async () => {
     const global = PROBES.filter((p) => p.kind === "global");
     const problems = await withClient(database().url, async (c) => {
       const tenant = (

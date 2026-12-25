@@ -241,8 +241,8 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
     { a: "a/?", b: "a/bc", result: "ok" },
     { a: "*.md", b: "b.txt", result: "ok" },
   ];
-  for (const row of AC12) {
-    it(`BFS-51 AC12.${row.a} ${row.b}: session A claims ${row.a}, session B claims ${row.b}: ${row.result}`, async () => {
+  for (const [i, row] of AC12.entries()) {
+    it(`BFS-51 AC12.${i + 1}: session A claims ${row.a}, session B claims ${row.b}: ${row.result}`, async () => {
       for (const kind of ["memory", "dbAdapter"] as const) {
         const fs = await open(kind);
         expect(await outcome(() => fs.claimPaths("session-a", [row.a], 60)), kind).toBe("ok");

@@ -78,8 +78,8 @@ describe.skipIf(!enabled)("BFS-51 R4 Linux FUSE3 rename flags, fsync and flush",
     { name: "bit 8", flag: 1 << 8, result: "EINVAL", a: "one", b: "two" },
   ];
 
-  for (const row of AC7_ROWS) {
-    it(`BFS-51 AC7.${row.name} renameat2 a b with ${row.name} returns ${row.result}`, async () => {
+  for (const [i, row] of AC7_ROWS.entries()) {
+    it(`BFS-51 AC7.${i + 1}: renameat2 a b with ${row.name} returns ${row.result}`, async () => {
       await withMount(h, "ac7", { seed: { a: "one", b: "two" } }, async (m) => {
         expect(await helper(m, "rename", `${m.dir}/a`, `${m.dir}/b`, String(row.flag))).toBe(
           row.result,
@@ -126,8 +126,8 @@ describe.skipIf(!enabled)("BFS-51 R4 Linux FUSE3 rename flags, fsync and flush",
     });
   }, 120_000);
 
-  for (const call of ["fsync", "fdatasync", "close"] as const) {
-    it(`BFS-51 AC9.${call} a full staging disk reaches ${call} once`, async () => {
+  for (const [i, call] of (["fsync", "fdatasync", "close"] as const).entries()) {
+    it(`BFS-51 AC9.${i + 1}: a full staging disk reaches ${call} once`, async () => {
       await withMount(h, "ac9", { mountFlags: null }, async (m) => {
         // The staging directory and the daemon files go to the 1 MiB tmpfs.
         m.env.TMPDIR = "/stage";
