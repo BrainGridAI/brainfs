@@ -291,6 +291,22 @@ describe("BFS-51 AC20 history regressions on the source, round 2", () => {
     expect(checkHistory(history()).lost).toEqual([]);
   });
 
+  it("BFS-51 AC20 rename destination: a read of older bytes at the destination is a lost write", () => {
+    const v1 = sha("one");
+    const old = sha("old b");
+    const events = (read: string) => [
+      ev("write", "t0", [1, 2], { path: "b", sha256: old }),
+      ev("commit", "t0", [3, 4], { outcome: "ok", commitId: 1 }),
+      ev("write", "t1", [5, 6], { path: "a", sha256: v1 }),
+      ev("commit", "t1", [7, 8], { outcome: "ok", commitId: 2 }),
+      ev("rename", "t2", [9, 10], { path: "a", to: "b" }),
+      ev("commit", "t2", [11, 12], { outcome: "ok", commitId: 3 }),
+      ev("read", "", [13, 14], { path: "b", sha256: read }),
+    ];
+    expect(checkHistory(events(old)).ok).toBe(false);
+    expect(checkHistory(events(v1)).ok).toBe(true);
+  });
+
   it("BFS-51 AC20 copy source: a read of a copy's source in its turn is still checked", () => {
     const v1 = sha("one");
     const r = checkHistory([

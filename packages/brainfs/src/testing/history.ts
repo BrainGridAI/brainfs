@@ -426,8 +426,20 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
           if (!m.path) continue;
           if (m.kind === "delete") add(m.path, null);
           else if (m.kind === "rename") {
+            // RR3 FND109: the destination holds the bytes its source had at the rename: the
+            // turn's own last change of the source, else the newest committed version.
+            const src = normalPath(m.path);
+            const own = last.get(src);
+            const vs = versions.get(src) ?? [];
+            const committed = vs
+              .filter((v) => v.ackDone < m.seq)
+              .sort(newer)
+              .at(-1);
+            // A commit of the source that overlaps the rename may or may not be what it moved.
+            const overlaps = vs.some((v) => v.ackDone >= m.seq);
+            const moved = own ? own.sha256 : overlaps ? undefined : committed?.sha256;
             if (!m.copy) add(m.path, null);
-            if (m.to) add(m.to, undefined);
+            if (m.to) add(m.to, moved === null ? undefined : moved);
           } else if (m.kind === "symlink") add(m.path, undefined);
           else add(m.path, m.sha256);
         }

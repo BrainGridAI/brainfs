@@ -149,16 +149,18 @@ async function storeOutcome(kind: StoreKind, c: Case): Promise<string> {
 
 describe("BFS-51 R5 the SQL and Rust twins", () => {
   beforeAll(async () => {
-    if (!existsSync(ORACLE)) {
-      execFileSync(
-        "cargo",
-        ["build", "--locked", "-p", "brainfs-core", "--example", "twin_oracle"],
-        {
-          cwd: REPO_ROOT,
-          stdio: "pipe",
-        },
-      );
-    }
+    // RR3 FND107: always build, so a binary left from older Rust code never answers; cargo
+    // returns at once when nothing changed.
+    execFileSync("cargo", ["build", "--locked", "-p", "brainfs-core", "--example", "twin_oracle"], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+      // The PATH of scripts/rust-gate.mjs, so that cargo is found as in the check run.
+      env: {
+        ...process.env,
+        PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+      },
+    });
+    if (!existsSync(ORACLE)) throw new Error(`cargo built no ${ORACLE}`);
     testDb = await startTestPostgresContainer();
     pool = new pg.Pool({ connectionString: testDb.url, max: 8 });
     await BrainFs.open({
