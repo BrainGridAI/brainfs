@@ -163,7 +163,7 @@ export class PausableTcpProxy {
    * the same connection wait behind it, as they would behind a slow reply.
    */
   holdNextResponse(pathPrefix: string): Promise<void> {
-    this.cancelNextResponse();
+    this.next = null;
     this.nextSeq += 1;
     const key = `next#${this.nextSeq}:${pathPrefix}`;
     return new Promise<void>((resolveHeld) => {
@@ -171,9 +171,12 @@ export class PausableTcpProxy {
     });
   }
 
-  /** Stop waiting for the reply of `holdNextResponse` when none is held yet. */
+  /**
+   * Stop the hold of `holdNextResponse`. A request that it matched already, whose reply has not
+   * come yet, is let go too: its reply, and every reply behind it, then passes when it comes.
+   */
   cancelNextResponse(): void {
-    this.next = null;
+    this.releaseNextResponse();
   }
 
   /** Whether a reply of `holdNextResponse` is held now. */
