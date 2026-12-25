@@ -172,7 +172,9 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
   });
 
   const PAIRS: Pair[] = ["glob", "overlap", "symlink"];
-  expect(PAIRS).toHaveLength(FV_NEXT.twinPairs);
+  it("BFS-51 AC11.pairs: the twin pairs are the pairs of K2", () => {
+    expect(PAIRS).toHaveLength(FV_NEXT.twinPairs);
+  });
 
   for (const pair of PAIRS) {
     it(`BFS-51 AC11.${pair}: ${FV_NEXT.twinCases} generated cases get one answer from Rust and SQL (seed ${FV_NEXT.seed})`, async () => {
@@ -185,7 +187,10 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
       const rust = rustAnswers(all);
       const differences: string[] = [];
       let refused = 0;
+      // RR2 FND91: each loop counts the cases it compared, apart from the generated count.
+      let compared = 0;
       for (const [i, c] of all.entries()) {
+        compared += 1;
         const r = rust[i];
         let sql: boolean | string;
         try {
@@ -213,16 +218,20 @@ describe("BFS-51 R5 the SQL and Rust twins", () => {
         }
       }
       process.stdout.write(`[TWIN] ${pair}: ${all.length} cases, ${refused} refused by Rust\n`);
+      expect(compared).toBe(FV_NEXT.twinCases);
       expect(differences, differences.join("\n")).toEqual([]);
 
       const stores: string[] = [];
+      let stored = 0;
       for (const c of all) {
+        stored += 1;
         const [mem, db] = [await storeOutcome("memory", c), await storeOutcome("dbAdapter", c)];
         if (mem !== db)
           stores.push(
             `${JSON.stringify(c.a)}, ${JSON.stringify(c.b)}: memory ${mem}, dbAdapter ${db}`,
           );
       }
+      expect(stored).toBe(FV_NEXT.twinCases);
       expect(stores, stores.join("\n")).toEqual([]);
     }, 600_000);
   }

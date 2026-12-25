@@ -73,33 +73,116 @@ function closeParen(source: string, open: number): number {
   return source.length;
 }
 
-/**
- * The titles of the `it` and `test` calls that run, as written (a template keeps its `${...}`
- * parts). A call in a comment, a `.skip` or `.todo` call, and a call inside `describe.skip` or
- * `describe.todo` prove nothing; a conditional skip (`skipIf`, `runIf`) still runs.
- */
-function testTitles(source: string): string[] {
-  const code = stripComments(source);
-  const skipped: [number, number][] = [];
-  for (const m of code.matchAll(/\bdescribe\.(?:skip|todo)\s*\(/g)) {
-    const open = (m.index ?? 0) + m[0].length - 1;
-    skipped.push([open, closeParen(code, open)]);
+/** The [start, end) range of each string literal of comment-free code, quotes included. */
+function stringRanges(code: string): [number, number][] {
+  const ranges: [number, number][] = [];
+  let i = 0;
+  while (i < code.length) {
+    const c = code[i] as string;
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < code.length && code[j] !== c) {
+        j += code[j] === "\\" ? 2 : 1;
+      }
+      ranges.push([i, j + 1]);
+      i = j + 1;
+    } else {
+      i += 1;
+    }
   }
-  const titles: string[] = [];
+  return ranges;
+}
+
+/** The index past the last of the `(...)` groups after `from`, as in `.skip.each(x)(y, f)`. */
+function closeGroups(code: string, from: number): number {
+  let pos = from;
+  for (;;) {
+    let next = pos;
+    while (/\s/.test(code[next] ?? "")) next += 1;
+    const each = /^\.each\b/.exec(code.slice(next));
+    if (each) next += each[0].length;
+    while (/\s/.test(code[next] ?? "")) next += 1;
+    if (code[next] !== "(") return pos;
+    pos = closeParen(code, next);
+  }
+}
+
+/**
+ * The `it` and `test` calls that run: the title as written (a template keeps its `${...}`
+ * parts) and the range of the call. A call in a comment or a string, a `.skip` or `.todo`
+ * call, and a call inside `describe.skip` or `describe.todo` (also with `.each`) prove nothing;
+ * a conditional skip (`skipIf`, `runIf`) still runs.
+ */
+function testCalls(source: string): { title: string; body: [number, number] }[] {
+  const code = stripComments(source);
+  const strings = stringRanges(code);
+  const inString = (at: number) => strings.some(([a, b]) => at > a && at < b);
+  const skipped: [number, number][] = [];
+  for (const m of code.matchAll(/\bdescribe\.(?:skip|todo)\b/g)) {
+    const at = m.index ?? 0;
+    if (inString(at)) continue;
+    skipped.push([at, closeGroups(code, at + m[0].length)]);
+  }
+  const calls: { title: string; body: [number, number] }[] = [];
   const call =
     /\b(?:it|test)(?:\.(?:each\([^)]*\)|only|runIf\([^)]*\)|skipIf\([^)]*\)))?\(\s*(["'`])/g;
   for (const m of code.matchAll(call)) {
     const at = m.index ?? 0;
-    if (skipped.some(([a, b]) => at > a && at < b)) continue;
+    if (inString(at) || skipped.some(([a, b]) => at > a && at < b)) continue;
     const quote = m[1] as string;
     const start = at + m[0].length;
     let end = start;
     while (end < code.length && code[end] !== quote) {
       end += code[end] === "\\" ? 2 : 1;
     }
-    titles.push(code.slice(start, end));
+    const open = at + m[0].lastIndexOf("(");
+    calls.push({ title: code.slice(start, end), body: [open, closeParen(code, open)] });
   }
-  return titles;
+  return calls;
+}
+
+function testTitles(source: string): string[] {
+  return testCalls(source).map((c) => c.title);
+}
+
+/** The text of every running test call, comments blanked: where an executed count may sit. */
+function runningTestCode(source: string): string {
+  const code = stripComments(source);
+  return testCalls(source)
+    .map(({ body: [a, b] }) => code.slice(a, b))
+    .join("\n");
+}
+
+/** Rust source with its comments blanked: a commented line configures nothing. */
+function stripRustComments(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i] as string;
+    const next = source[i + 1];
+    if (c === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+    } else if (c === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end < 0 ? source.length : end + 2;
+      out += source.slice(i, stop).replace(/[^\n]/g, " ");
+      i = stop;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < source.length && source[j] !== '"') j += source[j] === "\\" ? 2 : 1;
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "'" && (next === "\\" || source[i + 2] === "'")) {
+      // A char literal such as '"' or '\''; a lifetime such as 'a has no closing quote.
+      const end = source.indexOf("'", i + (next === "\\" ? 3 : 2));
+      out += source.slice(i, end + 1);
+      i = end + 1;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 /** A title proves `id` when it starts with it as a whole id and is not a FINDING test. */
@@ -157,8 +240,28 @@ describe("BFS-51 R12 the guarantees page", () => {
       'describe.skip("off", () => { it("BFS-1 AC5: in a skipped describe", () => {}); });',
       'const url = "https://example.test/x"; it("BFS-1 AC6: runs", () => {});',
       'describe.skipIf(!on)("gated", () => { it("BFS-1 AC7: gated", () => {}); });',
+      'describe.skip.each([1])("each off", () => { it("BFS-1 AC8: skipped each", () => {}); });',
+      `const sample = 'it("BFS-1 AC9: in a string", () => {})';`,
+      "const tpl = `test('BFS-1 AC10: in a template', () => {})`;",
     ].join("\n");
     expect(testTitles(src)).toEqual(["BFS-1 AC6: runs", "BFS-1 AC7: gated"]);
+  });
+
+  it("BFS-51 AC25 reader: an executed count in a skipped test or outside a test counts nothing", () => {
+    const src = [
+      'it.skip("count", () => expect(ran).toBe(FV_NEXT.fsxSeeds.length));',
+      "expect(top).toBe(FV_NEXT.schedules);",
+      'it("runs", () => { expect(all).toHaveLength(FV_NEXT.twinCases); });',
+    ].join("\n");
+    const code = runningTestCode(src);
+    expect(code).not.toContain("expect(ran).toBe(FV_NEXT.fsxSeeds.length)");
+    expect(code).not.toContain("expect(top).toBe(FV_NEXT.schedules)");
+    expect(code).toContain("expect(all).toHaveLength(FV_NEXT.twinCases)");
+    const rust = "const PROPERTY_CASES: u32 = 256;\n  cases: 1, // cases: PROPERTY_CASES\n";
+    expect(stripRustComments(rust)).not.toContain("cases: PROPERTY_CASES");
+    expect(stripRustComments('let s = "http://x"; cases: PROPERTY_CASES')).toContain(
+      "cases: PROPERTY_CASES",
+    );
   });
 });
 
@@ -188,7 +291,8 @@ const COUNTED: Record<string, { names: (keyof typeof FV_NEXT)[]; executed: strin
   "tests/integration/sql-twins.test.ts": {
     names: ["twinCases", "twinPairs", "seed"],
     executed: [
-      "expect(all).toHaveLength(FV_NEXT.twinCases)",
+      "expect(compared).toBe(FV_NEXT.twinCases)",
+      "expect(stored).toBe(FV_NEXT.twinCases)",
       "expect(PAIRS).toHaveLength(FV_NEXT.twinPairs)",
     ],
   },
@@ -236,12 +340,14 @@ describe("BFS-51 R13 the run counts are pinned and executed", () => {
       }
       const literal = src.split("\n").find((l) => COUNT_LITERAL.test(l));
       expect(literal, `${rel} writes a run count as a number`).toBeUndefined();
+      // RR2 FND89: the assertion counts only in a test that runs.
+      const running = runningTestCode(src);
       for (const assertion of executed) {
-        expect(code, `${rel} asserts its executed runs: ${assertion}`).toContain(assertion);
+        expect(running, `${rel} asserts its executed runs: ${assertion}`).toContain(assertion);
       }
     }
     for (const rel of PROPERTY_FILES) {
-      const src = read(rel);
+      const src = stripRustComments(read(rel));
       const consts = [...src.matchAll(/const PROPERTY_CASES: u32 = (\d+);/g)];
       expect(consts.length, `${rel} holds one PROPERTY_CASES`).toBe(1);
       expect(Number(consts[0]?.[1]), `${rel} PROPERTY_CASES`).toBe(FV_NEXT.propertyCases);
