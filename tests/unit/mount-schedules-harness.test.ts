@@ -98,8 +98,11 @@ const sha = (t: string) => createHash("sha256").update(t).digest("hex");
  * A mount that does not catch up until the end: a remote commit reaches the workspace only, so
  * the mount shows the older bytes. A write or a rename on the mount saves at once.
  */
-function staleMount(opts: { eioReads?: string } = {}) {
+function staleMount(
+  opts: { eioReads?: string; xattrFails?: string; mvFails?: boolean; losesWrite?: string } = {},
+) {
   let eio = opts.eioReads;
+  let xattrFails = opts.xattrFails;
   const mount = new Map<string, string>([
     ["a.txt", "seed a\n"],
     ["b.txt", "seed b\n"],
@@ -123,6 +126,11 @@ function staleMount(opts: { eioReads?: string } = {}) {
       sh: async (script: string, _env: unknown, args: string[]) => {
         const rel = args[1] ?? "";
         if (script.includes("getfattr")) {
+          if (xattrFails === rel && mount.has(rel)) {
+            // One getfattr of an existing file fails, as a mount that lost its attributes does.
+            xattrFails = undefined;
+            return { code: 4, stdout: "", stderr: `getfattr: ${rel}: Input/output error` };
+          }
           return mount.has(rel)
             ? { code: 0, stdout: `${head} false`, stderr: "" }
             : { code: 3, stdout: "", stderr: "" };
@@ -132,6 +140,7 @@ function staleMount(opts: { eioReads?: string } = {}) {
           const [from, to] = [args[1] ?? "", args[2] ?? ""];
           const bytes = mount.get(from);
           if (bytes === undefined) return { code: 1, stdout: "", stderr: "No such file" };
+          if (opts.mvFails) return { code: 1, stdout: "", stderr: "mv: Input/output error" };
           mount.set(to, bytes);
           mount.delete(from);
           commit(
@@ -158,6 +167,8 @@ function staleMount(opts: { eioReads?: string } = {}) {
       },
     },
     write: async (rel: string, text: string) => {
+      // A lost write: the mount and the workspace keep the older bytes, with no backup.
+      if (opts.losesWrite === rel) return;
       mount.set(rel, text);
       commit([[rel, text]], "mount");
     },
@@ -235,5 +246,44 @@ describe("BFS-51 R9 the schedule harness keeps its expectations", () => {
     // a.txt exists: a run that skips its rename as missing and passes has lost an event.
     expect(outcome).not.toMatch(/skipped, a\.txt does not exist/);
     expect(workspace.get("a.txt")).toBe("seed a\n");
+  });
+
+  it("BFS-51 AC17 harness: a failed xattr read of an existing path fails the run, it is no missing path", async () => {
+    const { runSchedule } = await loadHarness();
+    const { m } = staleMount({ xattrFails: "a.txt" });
+    const events = [{ kind: "write", path: "b.txt", delayMs: 0 }];
+    const outcome = await runSchedule(m, 0, events).then(
+      () => "passed",
+      (e: unknown) => `failed: ${String(e)}`,
+    );
+    // a.txt exists: a run that drops its observation as missing has stopped checking it.
+    expect(outcome).toMatch(/^failed: .*a\.txt/);
+  });
+
+  it("BFS-51 AC17 harness: a failed mv after a good source read fails the run, it is no absent source", async () => {
+    const { runSchedule } = await loadHarness();
+    const { m } = staleMount({ mvFails: true });
+    const events = [{ kind: "rename", from: "a.txt", to: "b.txt", delayMs: 0 }];
+    const outcome = await runSchedule(m, 0, events).then(
+      (r) => `passed: ${r.log.join("; ")}`,
+      (e: unknown) => `failed: ${String(e)}`,
+    );
+    expect(outcome).not.toMatch(/skipped, a\.txt does not exist/);
+    expect(outcome).toMatch(/^failed: .*mv failed/);
+  });
+
+  it("BFS-51 AC17 harness: a lost local version is not replaced by the bytes the mount shows", async () => {
+    const { runSchedule } = await loadHarness();
+    const { m } = staleMount({ losesWrite: "a.txt" });
+    const events = [
+      { kind: "write", path: "a.txt", delayMs: 0 },
+      { kind: "rename", from: "a.txt", to: "b.txt", delayMs: 0 },
+    ];
+    const outcome = await runSchedule(m, 0, events).then(
+      () => "passed",
+      (e: unknown) => `failed: ${String(e)}`,
+    );
+    // The mount lost the local version and keeps no backup: the rename must not adopt "seed a".
+    expect(outcome).toMatch(/^failed: .*not the local version/);
   });
 });

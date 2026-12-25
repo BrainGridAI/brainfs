@@ -214,15 +214,17 @@ describe("BFS-51 AC20 history regressions on the source, round 2", () => {
   it("BFS-51 AC20 reverse replies: the store's commit order decides the newest version", () => {
     const v1 = sha("one");
     const v2 = sha("two");
-    const r = checkHistory([
+    const events = (read: string) => [
       ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
       ev("write", "t2", [3, 4], { path: "a", sha256: v2 }),
-      // t2's reply ends first, but t1 committed later (commit 3): the store holds t1's bytes.
-      ev("commit", "t2", [5, 7], { outcome: "ok", commitId: 2 }),
-      ev("commit", "t1", [6, 8], { outcome: "ok", commitId: 3 }),
-      ev("read", "", [9, 10], { path: "a", sha256: v1 }),
-    ]);
-    expect(r.lost).toEqual([]);
+      // t1's reply ends first, but t1 committed later (commit 3): the store holds t1's bytes.
+      // The order of the replies names t2 as the newest; the order of the commits names t1.
+      ev("commit", "t1", [5, 7], { outcome: "ok", commitId: 3 }),
+      ev("commit", "t2", [6, 8], { outcome: "ok", commitId: 2 }),
+      ev("read", "", [9, 10], { path: "a", sha256: read }),
+    ];
+    expect(checkHistory(events(v1)).lost).toEqual([]);
+    expect(checkHistory(events(v2)).lost).toHaveLength(1);
   });
 
   it("BFS-51 AC20 pending older reply: a completed newer commit decides the read", () => {
