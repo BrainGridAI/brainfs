@@ -15,6 +15,14 @@ CREATE TABLE IF NOT EXISTS fs_path_tombstones (
 CREATE INDEX IF NOT EXISTS idx_fs_path_tombstones_newest
   ON fs_path_tombstones (workspace_id, path, commit_id DESC);
 
+-- A prune before this migration removed change rows and left no tombstone. The new column is
+-- NULL on each workspace that existed before it: its first prune after it keeps the old
+-- pruned_through_commit_id there, and until then pruned_through_commit_id is that value. A
+-- workspace made after it starts at 0. A commit whose base is older than that commit cannot
+-- see a pruned delete of a path, so it refuses a write of a path that has no file.
+ALTER TABLE fs_workspaces ADD COLUMN IF NOT EXISTS tombstones_from_commit_id bigint;
+ALTER TABLE fs_workspaces ALTER COLUMN tombstones_from_commit_id SET DEFAULT 0;
+
 -- The RLS consistency guard names the new tenant table.
 DO $bfs_guard$
 DECLARE
@@ -97,7 +105,8 @@ BEGIN
 
   IF v_cutoff IS NOT NULL THEN
     UPDATE fs_workspaces
-    SET pruned_through_commit_id = GREATEST(pruned_through_commit_id, v_cutoff)
+    SET tombstones_from_commit_id = COALESCE(tombstones_from_commit_id, pruned_through_commit_id),
+        pruned_through_commit_id = GREATEST(pruned_through_commit_id, v_cutoff)
     WHERE workspace_id = p_workspace_id;
 
     -- BFS-53: each pruned change leaves a tombstone of its path (and of a rename source) and
@@ -737,6 +746,13 @@ BEGIN
                AND pt.path = v_path
                AND pt.commit_id > p_base_commit_id
                AND NOT (pt.session_id = p_session_id AND pt.turn_id = p_turn_id)
+           )
+           -- A prune before the tombstones left none: a path with no file may hide a delete.
+           OR (
+             v_cur_json IS NULL
+             AND p_base_commit_id < COALESCE(
+               v_ws.tombstones_from_commit_id, v_ws.pruned_through_commit_id
+             )
            )
         THEN
           v_early_err := jsonb_build_object(
