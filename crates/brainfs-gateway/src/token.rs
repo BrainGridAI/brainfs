@@ -478,6 +478,16 @@ mod property_tests {
         }
     }
 
+    /// RR6 FND121: the value that config() returns is K2's, whatever its source text holds;
+    /// tests/unit/rust-properties.test.ts requires this test to pass.
+    #[test]
+    fn the_property_config_is_k2() {
+        let c = config();
+        assert_eq!(c.cases, PROPERTY_CASES);
+        assert_eq!(c.rng_seed, RngSeed::Fixed(20261224));
+        assert!(c.failure_persistence.is_none());
+    }
+
     fn mint(
         workspace_id: &str,
         read_roots: Option<Vec<String>>,

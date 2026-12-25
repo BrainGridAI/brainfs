@@ -18,6 +18,8 @@ import {
   type ProbeEntry,
   probeProblems,
   type Rows,
+  rowAccess,
+  sqlForScan,
   VEC,
 } from "./rls-probes.js";
 
@@ -222,13 +224,6 @@ const CATALOG_ONLY: Record<string, string> = {
   _brainfs_assert_rls_consistent: "reads relrowsecurity of the tenant tables in pg_class",
 };
 
-/** A read or a write of the rows of `table` in SQL text. */
-const rowAccess = (table: string) =>
-  new RegExp(
-    `\\b(?:FROM|JOIN|INTO|UPDATE|TABLE|USING)\\s+(?:ONLY\\s+)?(?:[a-z_]+\\.)?${table}\\b`,
-    "i",
-  );
-
 /**
  * R8: why the function touches a tenant table, through its definition or any function of the
  * schema that it calls, whatever the callee's name.
@@ -251,9 +246,11 @@ async function touchesTenant(
   ).rows.map((r) => r.d as string);
   const catalogOnly = CATALOG_ONLY[name] !== undefined;
   for (const d of defs) {
+    // RR6 FND120: comments out and identifier quotes off, so neither hides a table name.
+    const text = sqlForScan(d);
     const table = catalogOnly
-      ? tenant.find((t) => rowAccess(t).test(d))
-      : tenant.find((t) => new RegExp(`\\b${t}\\b`).test(d));
+      ? tenant.find((t) => rowAccess(t).test(text))
+      : tenant.find((t) => new RegExp(`\\b${t}\\b`).test(text));
     if (table) {
       return `${name} ${catalogOnly ? "reads or writes" : "names"} the tenant table ${table}`;
     }

@@ -50,4 +50,16 @@ describe("BFS-51 R8 the verdict of a scoped RLS probe", () => {
       "app_probe: returned rows of kernos-b (b-only.txt)",
     ]);
   });
+
+  it("BFS-51 AC15 FND120: a comment or quotes between FROM and a tenant table hide no read", async () => {
+    const { rowAccess, sqlForScan } = await verdict();
+    const reads = (sql: string) => rowAccess("fs_files").test(sqlForScan(sql));
+    expect(reads("SELECT EXISTS (SELECT 1 FROM/**/fs_files)")).toBe(true);
+    expect(reads('SELECT EXISTS (SELECT 1 FROM "fs_files")')).toBe(true);
+    expect(reads("SELECT EXISTS (SELECT 1 FROM --x\nfs_files)")).toBe(true);
+    expect(reads("SELECT 1 FROM /* a /* nested */ comment */ public.fs_files")).toBe(true);
+    // A catalog read of the name, as in _brainfs_assert_rls_consistent, is no row access.
+    expect(reads("SELECT relrowsecurity FROM pg_class WHERE relname = 'fs_files'")).toBe(false);
+    expect(reads("SELECT 1 -- FROM fs_files")).toBe(false);
+  });
 });

@@ -19,6 +19,10 @@ const PROPERTIES = [
   "token::property_tests::any_string_is_refused_unless_minted",
   "token::property_tests::a_token_with_one_byte_changed_fails",
   "token::property_tests::a_minted_token_verifies_to_its_claims",
+  // RR6 FND121: the value that each config() returns is K2's (cases, seed, no persistence file).
+  "vfs::property_tests::the_property_config_is_k2",
+  "claims::property_tests::the_property_config_is_k2",
+  "token::property_tests::the_property_config_is_k2",
 ];
 
 const FILES = [

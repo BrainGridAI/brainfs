@@ -120,6 +120,58 @@ export function probeProblems(e: ProbeEntry, out: ProbeOutcome, markers: string[
   return problems;
 }
 
+// RR6 FND120: SQL text as the catalog check reads it. Each line comment and each block comment
+// becomes a space, and each quoted identifier loses its quotes, so a comment or quotes between
+// FROM and fs_files no longer hide the table. A string literal keeps its text.
+export function sqlForScan(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i] as string;
+    const next = sql[i + 1];
+    if (c === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+    } else if (c === "/" && next === "*") {
+      // Postgres block comments nest.
+      let depth = 0;
+      do {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } while (i < sql.length && depth > 0);
+      out += " ";
+    } else if (c === "'") {
+      let j = i + 1;
+      while (j < sql.length && !(sql[j] === "'" && sql[j + 1] !== "'")) j += sql[j] === "'" ? 2 : 1;
+      out += sql.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < sql.length && !(sql[j] === '"' && sql[j + 1] !== '"')) j += sql[j] === '"' ? 2 : 1;
+      out += sql.slice(i + 1, j).replaceAll('""', '"');
+      i = j + 1;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** A read or a write of the rows of `table`, in SQL text that sqlForScan has read. */
+export const rowAccess = (table: string) =>
+  new RegExp(
+    `\\b(?:FROM|JOIN|INTO|UPDATE|TABLE|USING)\\s+(?:ONLY\\s+)?(?:[a-z_]+\\.)?${table}\\b`,
+    "i",
+  );
+
 /** A 1536-dimension embedding, as text. */
 export const VEC = `[${Array(1536).fill("0.01").join(",")}]`;
 const MAX_BYTES = 1 << 30;
