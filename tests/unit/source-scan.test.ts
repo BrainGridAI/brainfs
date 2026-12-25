@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { runningTestCode, testTitles } from "../support/source-scan.js";
 
 // BFS-51 R13: the scans of the guard tests on known-bad input. They live in their own file, so
-// that a fix of a scan replays against the code of an older commit.
+// that a fix of a scan replays against the code of an older commit. The module loads inside each
+// test, so this file loads at a commit that has no such module.
+const scan = () => import("../support/source-scan.js");
 describe("BFS-51 R13 the guard source scans", () => {
-  it("BFS-51 AC25 FND112: an assertion inside a string is no executed count", () => {
+  it("BFS-51 AC25 FND112: an assertion inside a string is no executed count", async () => {
+    const { runningTestCode } = await scan();
     const quoted = runningTestCode(
       'it("x", () => { const s = "expect(n).toBe(FV_NEXT.schedules)"; });',
     );
@@ -17,7 +19,8 @@ describe("BFS-51 R13 the guard source scans", () => {
     expect(real).toContain("expect(k).toBe(FV_NEXT.schedules)");
   });
 
-  it("BFS-51 AC24 FND105: a method named test or it is no test call", () => {
+  it("BFS-51 AC24 FND105: a method named test or it is no test call", async () => {
+    const { testTitles } = await scan();
     expect(testTitles('re.test("BFS-1 AC1: a regex call"); obj.it("BFS-1 AC2: a method")')).toEqual(
       [],
     );
