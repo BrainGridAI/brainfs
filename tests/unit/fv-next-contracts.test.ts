@@ -125,7 +125,7 @@ function testCalls(source: string): { title: string; body: [number, number] }[] 
   }
   const calls: { title: string; body: [number, number] }[] = [];
   const call =
-    /\b(?:it|test)(?:\.(?:each\([^)]*\)|only|runIf\([^)]*\)|skipIf\([^)]*\)))?\(\s*(["'`])/g;
+    /(?<![.\w$])(?:it|test)(?:\.(?:each\([^)]*\)|only|runIf\([^)]*\)|skipIf\([^)]*\)))?\(\s*(["'`])/g;
   for (const m of code.matchAll(call)) {
     const at = m.index ?? 0;
     if (inString(at) || skipped.some(([a, b]) => at > a && at < b)) continue;
@@ -148,8 +148,13 @@ function testTitles(source: string): string[] {
 /** The text of every running test call, comments blanked: where an executed count may sit. */
 function runningTestCode(source: string): string {
   const code = stripComments(source);
+  // RR3 FND112: the text of a string is no assertion: each string keeps its quotes only.
+  let blanked = code;
+  for (const [a, b] of stringRanges(code)) {
+    blanked = blanked.slice(0, a + 1) + " ".repeat(Math.max(0, b - a - 2)) + blanked.slice(b - 1);
+  }
   return testCalls(source)
-    .map(({ body: [a, b] }) => code.slice(a, b))
+    .map(({ body: [a, b] }) => blanked.slice(a, b))
     .join("\n");
 }
 
@@ -257,6 +262,14 @@ describe("BFS-51 R12 the guarantees page", () => {
     expect(code).not.toContain("expect(ran).toBe(FV_NEXT.fsxSeeds.length)");
     expect(code).not.toContain("expect(top).toBe(FV_NEXT.schedules)");
     expect(code).toContain("expect(all).toHaveLength(FV_NEXT.twinCases)");
+    // RR3 FND112, FND105: an assertion in a string, and a method named test, count nothing.
+    const quoted = runningTestCode(
+      'it("x", () => { const s = "expect(n).toBe(FV_NEXT.schedules)"; });',
+    );
+    expect(quoted).not.toContain("expect(n).toBe(FV_NEXT.schedules)");
+    expect(testTitles('re.test("BFS-1 AC1: a regex call"); obj.it("BFS-1 AC2: a method")')).toEqual(
+      [],
+    );
     const rust = "const PROPERTY_CASES: u32 = 256;\n  cases: 1, // cases: PROPERTY_CASES\n";
     expect(stripRustComments(rust)).not.toContain("cases: PROPERTY_CASES");
     expect(stripRustComments('let s = "http://x"; cases: PROPERTY_CASES')).toContain(
