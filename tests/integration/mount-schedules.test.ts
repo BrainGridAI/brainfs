@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FV_NEXT } from "../support/fv-next-counts.js";
 import {
@@ -68,10 +69,15 @@ function generateSchedule(seed: number, maxEvents: number): ScheduleEvent[] {
   let lastLocal: PathName = pick(PATHS);
   for (let i = 0; i < n; i++) {
     const delayMs = Math.floor(r() * 900);
+    // A hold needs a later slot for its release: no hold in the last slot, and a hold that is
+    // still out at the last slot is released there.
+    const lastSlot = i === maxEvents - 1;
     const kinds = holding
       ? ["write", "rename", "remote", "release", "drop"]
-      : ["write", "write", "rename", "remote", "hold", "drop"];
-    const kind = pick(kinds);
+      : lastSlot
+        ? ["write", "write", "rename", "remote", "drop"]
+        : ["write", "write", "rename", "remote", "hold", "drop"];
+    const kind = holding && lastSlot ? "release" : pick(kinds);
     if (kind === "write") {
       lastLocal = pick(PATHS);
       events.push({ kind, path: lastLocal, delayMs });
@@ -115,10 +121,14 @@ async function xattrs(
     m.env,
     [m.dir, rel],
   );
-  if (res.code !== 0) {
+  if (res.code === 3) {
     return null;
   }
+  // A path that exists and gives no attribute is a failure of the mount, never a missing path.
   const [c, d] = res.stdout.trim().split(" ");
+  if (res.code !== 0 || !/^\d+$/.test(c ?? "") || (d !== "true" && d !== "false")) {
+    throw new Error(`${rel}: no commit_id or dirty attribute (exit ${res.code}) ${res.stderr}`);
+  }
   return { commitId: Number(c), dirty: d === "true" };
 }
 
@@ -168,17 +178,30 @@ async function remoteCommit(
   throw new Error(`remote commit of ${rel} failed 8 times: ${String(lastError)}`);
 }
 
-/** The commits that the mount made: every commit of the paths that the test did not make. */
-async function mountCommits(m: MountedWorkspace): Promise<number> {
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/**
+ * The commits that the mount made: every commit of the paths that the test did not make. Each
+ * version (a path and its bytes) that the mount wrote is in `perVersion`, with the number of
+ * mount commits that wrote it.
+ */
+async function mountCommits(
+  m: MountedWorkspace,
+): Promise<{ count: number; perVersion: Map<string, number> }> {
   const ids = new Set<number>();
+  const perVersion = new Map<string, number>();
   for (const p of PATHS) {
     for (const rev of await m.hostFs.fileHistory(p, 500)) {
       if (rev.message !== "seed" && rev.message !== "remote") {
         ids.add(rev.commitId);
+        if (rev.sha256 !== null && rev.path === p) {
+          const key = `${p} ${rev.sha256}`;
+          perVersion.set(key, (perVersion.get(key) ?? 0) + 1);
+        }
       }
     }
   }
-  return ids.size;
+  return { count: ids.size, perVersion };
 }
 
 interface Expectation {
@@ -193,6 +216,13 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
   /** The last commit id seen on a path while it had no pending local edit. */
   const lastClean = new Map<PathName, number>();
   let localVersions = 0;
+  /** Each closed local version, as `<path> <sha256>`, and how many times the test closed it. */
+  const closed = new Map<string, number>();
+  const close = (p: PathName, text: string) => {
+    const key = `${p} ${sha256(text)}`;
+    closed.set(key, (closed.get(key) ?? 0) + 1);
+    localVersions += 1;
+  };
   let version = 0;
   /** The armed hold: it stays armed across later events, as a slow reply would. */
   let hold: { label: string; reply: string; armedAt: number; held: boolean } | null = null;
@@ -241,14 +271,36 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
       const text = `sched-${n} local v${version} of ${e.path}\n`;
       await m.write(e.path, text);
       expected.set(e.path, { text, local: true });
-      localVersions += 1;
+      close(e.path, text);
     } else if (e.kind === "rename") {
       const source = await m.read(e.from);
-      const res = await m.h.sh('mv "$1/$2" "$1/$3"', m.env, [m.dir, e.from, e.to]);
-      if (source === null || res.code !== 0) {
+      if (source === null) {
         log.push(`${label}: skipped, ${e.from} does not exist`);
         await observe(label);
         continue;
+      }
+      // A closed local version is on the mount until the mount saves it or a remote version
+      // replaces it: the mount must still show it to the rename, or keep it in a backup after a
+      // conflict.
+      const was = expected.get(e.from);
+      if (
+        was?.local === true &&
+        source !== was.text &&
+        !(await backups(m, e.from)).includes(was.text)
+      ) {
+        throw new Error(
+          `${e.from}: the mount shows ${JSON.stringify(source)} before ${label}, not the local version ${JSON.stringify(was.text)}`,
+        );
+      }
+      const res = await m.h.sh('mv "$1/$2" "$1/$3"', m.env, [m.dir, e.from, e.to]);
+      if (res.code !== 0) {
+        throw new Error(`${label}: mv failed (exit ${res.code}) ${res.stderr}`);
+      }
+      const moved = await m.read(e.to);
+      if (moved !== source) {
+        throw new Error(
+          `${label}: ${e.to} holds ${JSON.stringify(moved)}, not the source ${JSON.stringify(source)}`,
+        );
       }
       // POSIX rename replaces the destination: it holds the source's bytes as a closed local
       // version, and the source holds no expectation after it.
@@ -256,7 +308,7 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
       expected.set(e.to, { text: source, local: true });
       lastClean.delete(e.from);
       lastClean.delete(e.to);
-      localVersions += 1;
+      close(e.to, source);
     } else if (e.kind === "remote") {
       version += 1;
       const text = `sched-${n} remote v${version} of ${e.path}\n`;
@@ -283,6 +335,9 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
 
   // The end: no dirty file, then every path settles, then the commit count holds for 5 s.
   await waitUntil(async () => (await m.status()).dirtyFiles === 0, 30_000);
+  // The stability window starts at the first idle status: a commit after it fails the run.
+  const idleAt = Date.now();
+  const head = await m.head();
   await observe("the end");
   for (const p of PATHS) {
     const exp = expected.get(p);
@@ -313,15 +368,25 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
       }
     }
   }
-  const made = await mountCommits(m);
+  const { count: made, perVersion } = await mountCommits(m);
   if (made > localVersions) {
     throw new Error(`the mount made ${made} commits for ${localVersions} closed local versions`);
   }
-  const head = await m.head();
-  await sleep(STABLE_MS);
+  // Each version is saved at most as many times as the test closed it.
+  for (const [key, commits] of perVersion) {
+    const times = closed.get(key) ?? 0;
+    if (commits > times) {
+      throw new Error(
+        `the mount committed ${key} ${commits} times; the test closed it ${times} times`,
+      );
+    }
+  }
+  await sleep(Math.max(0, idleAt + STABLE_MS - Date.now()));
   const later = await m.head();
   if (later !== head) {
-    throw new Error(`the commit count changed from ${head} to ${later} in ${STABLE_MS} ms`);
+    throw new Error(
+      `the head moved from ${head} to ${later} after the mount was idle (${STABLE_MS} ms window)`,
+    );
   }
   return { log, made, localVersions, held };
 }
@@ -360,6 +425,7 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
         }
       }
       expect(holding, `schedule ${n}: a hold not released`).toBe(false);
+      expect(events.length, `schedule ${n}: events`).toBeLessThanOrEqual(FV_NEXT.scheduleMaxEvents);
     }
   });
 
@@ -421,6 +487,12 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
           () => true,
           () => false,
         );
+        // AC18 is the order save, then the late catch-up reply: the save must land first.
+        expect(m.proxy.nextResponseHeld, "the catch-up reply is still held").toBe(true);
+        expect(
+          savedWhileHeld,
+          `version 2 saved while the catch-up reply was held\n${await m.daemonLog()}`,
+        ).toBe(true);
         m.proxy.releaseNextResponse();
 
         const deadline = Date.now() + 4000;
