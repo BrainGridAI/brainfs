@@ -141,6 +141,11 @@ async function turnCommits(workspaceId: string, turnId: string): Promise<number[
 
 /** A fast-check path to replay, as a failing AC1 run prints it. */
 const REPLAY_PATH = process.env.FV_REPLAY_PATH ?? "";
+/**
+ * RR2 FND85: the tag of the write bytes of the failing run, as the replay line prints it, so a
+ * replay writes the same bytes and gets the same object digests.
+ */
+const REPLAY_TAG = process.env.FV_REPLAY_TAG ?? "";
 
 /** The operations of a fault run: no prelude, small and large writes, faults on commit and gc. */
 function faultOps(): fc.Arbitrary<Op[]> {
@@ -265,6 +270,7 @@ describe("BFS-51 faults at the commit points", { timeout: 1_800_000 }, () => {
     plan.injected = {};
     const stats = new Map<string, number>();
     const started = Date.now();
+    const tagOf = new WeakMap<Op[], string>();
     const details = await checkProperty(
       fc,
       async (ops: Op[]) => {
@@ -275,7 +281,8 @@ describe("BFS-51 faults at the commit points", { timeout: 1_800_000 }, () => {
         disarm();
         // Blobs are shared by every workspace of the host: content of its own, at the same size,
         // lets a blob this run frees be collected in this run.
-        const tag = `#${workspaceNo}`;
+        const tag = REPLAY_PATH && REPLAY_TAG ? REPLAY_TAG : `#${workspaceNo}`;
+        tagOf.set(ops, tag);
         const own = ops.map((o) =>
           o.kind === "write"
             ? { ...o, content: o.content.slice(0, o.content.length - tag.length) + tag }
@@ -302,7 +309,9 @@ describe("BFS-51 faults at the commit points", { timeout: 1_800_000 }, () => {
       },
       faultOps(),
     );
-    const replay = `replay: FV_REPLAY_PATH=${JSON.stringify(details.counterexamplePath ?? "")} RUN_INTEGRATION=1 pnpm vitest run --project integration tests/integration/fault-runs.test.ts -t "BFS-51 AC1:"`;
+    const failedOps = details.counterexample?.[0];
+    const failedTag = failedOps ? (tagOf.get(failedOps) ?? "") : "";
+    const replay = `replay: FV_REPLAY_PATH=${JSON.stringify(details.counterexamplePath ?? "")} FV_REPLAY_TAG=${JSON.stringify(failedTag)} RUN_INTEGRATION=1 pnpm vitest run --project integration tests/integration/fault-runs.test.ts -t "BFS-51 AC1:"`;
     expect(details.failed, details.failed ? `${describeFailure(details)}\n${replay}` : "").toBe(
       false,
     );
