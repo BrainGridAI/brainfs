@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { BrainFs } from "../../packages/brainfs/src/index.js";
+import { faultyDbAdapter } from "../../packages/brainfs/src/testing/faults.js";
 import {
   checkHistory,
   type HistoryEvent,
@@ -380,5 +381,76 @@ describe("BFS-51 AC21 model regressions on the source, round 2", () => {
     );
     expect(err).toBeInstanceOf(ModelMismatch);
     expect((err as ModelMismatch).actual).toBe("parent 99");
+  });
+});
+
+describe("BFS-51 AC2 socket fault regressions on the source, round 2", () => {
+  const COMMIT = "SELECT app_commit_fs_turn($1)";
+  const call = (db: ReturnType<typeof faultyDbAdapter>) => {
+    if (!db.query) throw new Error("the wrapped adapter has no query");
+    return db.query(COMMIT, []);
+  };
+
+  it("BFS-51 AC2 socket count: a failed connect counts no socket fault", async () => {
+    const pool = {
+      query: async () => ({ rows: [] }),
+      connect: async () => {
+        throw new Error("connection unavailable");
+      },
+    };
+    const plan: { at: "commit:socket"; times: number; injected?: Record<string, number> } = {
+      at: "commit:socket",
+      times: 1,
+    };
+    await expect(call(faultyDbAdapter(pool, plan))).rejects.toThrow("connection unavailable");
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
+    expect(plan.times).toBe(1);
+  });
+
+  it("BFS-51 AC2 socket buffer: a statement still in the buffer is not closed and counts no fault", async () => {
+    const log: string[] = [];
+    const stream = {
+      writableLength: 1,
+      pause: () => log.push("pause"),
+      resume: () => log.push("resume"),
+      destroy: () => log.push("destroy"),
+    };
+    const client = {
+      query: async () => ({ rows: [{ ok: 2 }] }),
+      release: () => log.push("release"),
+      on: () => undefined,
+      connection: { stream },
+    };
+    const pool = { query: async () => ({ rows: [] }), connect: async () => client };
+    const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
+      at: "commit:socket",
+    };
+    await expect(call(faultyDbAdapter(pool, plan))).resolves.toEqual({ rows: [{ ok: 2 }] });
+    expect(log).not.toContain("destroy");
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
+  });
+});
+
+describe("BFS-51 AC21 content states on the source, round 2", () => {
+  it("BFS-51 AC21 content states: a content mismatch names the model's and the store's bytes", async () => {
+    const { store, fs } = fake();
+    const real = store.readFiles.bind(store);
+    let reads = 0;
+    store.readFiles = async (paths: string[]) => {
+      reads += 1;
+      // The prelude's check reads first; the second check meets the wrong bytes.
+      return reads > 1 ? paths.map(() => Buffer.from("oops")) : real(paths);
+    };
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "x", content: "xx", expect: "none" },
+    ];
+    const err = await runAgainstModel(fs, ops, { maxBytes: QUOTA_BYTES }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ModelMismatch);
+    expect((err as ModelMismatch).actual).toBe("oops");
+    expect((err as ModelMismatch).expected).toMatch(/^[pqr]+$/);
   });
 });
