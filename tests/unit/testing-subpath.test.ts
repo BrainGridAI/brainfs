@@ -2,7 +2,12 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { BrainFs, type BrainFsTurn } from "@braingrid/brainfs";
-import { checkHistory, type HistoryEvent, runModel } from "@braingrid/brainfs/testing";
+import {
+  checkHistory,
+  type HistoryEvent,
+  recordHistory,
+  runModel,
+} from "@braingrid/brainfs/testing";
 import { describe, expect, it } from "vitest";
 import { QUOTA_BYTES, sha256Hex } from "../../packages/brainfs/dist/testing/model.js";
 import { FV_NEXT } from "../support/fv-next-counts.js";
@@ -109,6 +114,74 @@ describe("BFS-51 checkHistory", () => {
       const again = checkHistory(JSON.parse(JSON.stringify(row.events)) as HistoryEvent[]);
       expect(again.ok).toBe(report.ok);
     });
+  });
+});
+
+// BFS-51 RR1: the checker keeps each acknowledged version and the recorder records what the
+// SDK did (FND13 to FND19).
+describe("BFS-51 AC20 regressions of the history check", () => {
+  it("BFS-51 AC20 retry: a failed commit, then an idempotent retry, still acknowledges the write", () => {
+    const r = checkHistory([
+      ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
+      ev("commit", "t1", [3, 4], { outcome: "storage_error" }),
+      ev("commit", "t1", [5, 6], { outcome: "idempotent", commitId: 1 }),
+      ev("read", "", [7, 8], { path: "a", sha256: null }),
+    ]);
+    expect(r.ok).toBe(false);
+    expect(r.lost[0]?.write.sha256).toBe(v1);
+  });
+
+  it("BFS-51 AC20 checkpoint: a read after the turn's own checkpoint is checked", () => {
+    const r = checkHistory([
+      ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
+      ev("checkpoint", "t1", [3, 4], { outcome: "ok", commitId: 1 }),
+      ev("read", "t1", [5, 6], { path: "a", sha256: v2 }),
+    ]);
+    expect(r.ok).toBe(false);
+    const seen = checkHistory([
+      ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
+      ev("checkpoint", "t1", [3, 4], { outcome: "ok", commitId: 1 }),
+      ev("read", "t1", [5, 6], { path: "a", sha256: v1 }),
+    ]);
+    expect(seen.ok).toBe(true);
+    expect(seen.unread).toEqual([]);
+  });
+
+  it("BFS-51 AC20 order: overlapping commits are ordered by commit id, not by reply", () => {
+    const events = (read: string) => [
+      ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
+      ev("commit", "t1", [3, 10], { outcome: "ok", commitId: 1 }),
+      ev("write", "t2", [4, 5], { path: "a", sha256: v2 }),
+      ev("commit", "t2", [6, 7], { outcome: "ok", commitId: 2 }),
+      ev("read", "", [11, 12], { path: "a", sha256: read }),
+    ];
+    expect(checkHistory(events(v2)).ok).toBe(true);
+    expect(checkHistory(events(v1)).ok).toBe(false);
+  });
+
+  it("BFS-51 AC20 paths: a write of a and a read of /a are one path", () => {
+    const r = checkHistory([...firstVersion, ev("read", "", [5, 6], { path: "/a", sha256: v2 })]);
+    expect(r.ok).toBe(false);
+  });
+
+  it("BFS-51 AC20 recorder: a copy, a symlink and readFiles of one missing path", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "t1" });
+    await t1.writeFile("a", "content");
+    await t1.commit("a");
+    const t2 = fs.beginTurn({ sessionId: "s", turnId: "t2" });
+    await t2.renameFile("a", "b", { copySource: true });
+    await t2.writeSymlink("link", "a");
+    await t2.commit("copy and link");
+    expect((await fs.readFile("a")).toString()).toBe("content");
+    expect((await fs.readFile("link")).toString()).toBe("content");
+    await expect(fs.readFiles(["missing"])).rejects.toMatchObject({ code: "not_found" });
+    const events = history();
+    expect(events.find((e) => e.kind === "rename")?.copy).toBe(true);
+    expect(events.at(-1)).toMatchObject({ kind: "read", path: "missing", sha256: null });
+    expect(events.at(-1)?.outcome).toBeUndefined();
+    const r = checkHistory(events);
+    expect(r.lost).toEqual([]);
   });
 });
 

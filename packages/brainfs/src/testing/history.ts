@@ -15,6 +15,8 @@ export interface HistoryEvent {
   path?: string;
   /** The destination of a rename. */
   to?: string;
+  /** A rename with `copySource: true`: the source stays. */
+  copy?: boolean;
   /** The digest written, or read; null for a read that found no file. */
   sha256?: string | null;
   /** `ok`, `idempotent`, `none` (a checkpoint with nothing to save) or an error code. */
@@ -88,8 +90,15 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
       bufs = await run();
     } catch (err) {
       const done = tick();
+      const code = codeOf(err);
       for (const path of paths) {
-        events.push({ kind: "read", session, turn, path, seq, done, outcome: codeOf(err) });
+        // One path that is missing is a read that found no file, as with readFile. For more
+        // paths the error does not say which one is missing.
+        if (code === "not_found" && paths.length === 1) {
+          events.push({ kind: "read", session, turn, path, seq, done, sha256: null });
+        } else {
+          events.push({ kind: "read", session, turn, path, seq, done, outcome: code });
+        }
       }
       throw err;
     }
@@ -151,10 +160,13 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
             return (path: string, ...rest: unknown[]) =>
               track({ kind: "delete", ...at, path }, () => value.call(target, path, ...rest));
           case "renameFile":
-            return (from: string, to: string, ...rest: unknown[]) =>
-              track({ kind: "rename", ...at, path: from, to }, () =>
-                value.call(target, from, to, ...rest),
+            return (from: string, to: string, ...rest: unknown[]) => {
+              const copy = (rest[0] as { copySource?: unknown } | undefined)?.copySource === true;
+              return track(
+                { kind: "rename", ...at, path: from, to, ...(copy ? { copy: true } : {}) },
+                () => value.call(target, from, to, ...rest),
               );
+            };
           case "writeSymlink":
             return (path: string, linkTarget: string, ...rest: unknown[]) =>
               track({ kind: "symlink", ...at, path, sha256: sha256Of(linkTarget) }, () =>
@@ -214,24 +226,59 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
 }
 
 interface Version {
-  /** null: the path has no file. undefined: unknown bytes (a rename destination). */
+  /**
+   * null: the path has no file. undefined: unknown bytes (a rename destination, or a symlink,
+   * whose read follows the link).
+   */
   sha256: string | null | undefined;
   /** The event that wrote it, for the report. */
   write: HistoryEvent;
   /** The commit or checkpoint that acknowledged it. */
   ackSeq: number;
   ackDone: number;
+  /** The commit id of the acknowledgement, which orders the versions as the store did. */
+  commitId: number | undefined;
 }
 
-/** True when the read's own turn changed the path before the read, after its last commit. */
+/** The path as the store keys it: no leading slash, no empty or `.` segment, `..` applied. */
+function normalPath(path: string): string {
+  const out: string[] = [];
+  for (const seg of path.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return out.join("/");
+}
+
+const acknowledges = (e: HistoryEvent) =>
+  (e.kind === "commit" || e.kind === "checkpoint") &&
+  (e.outcome === "ok" || e.outcome === "idempotent" || e.outcome === "none");
+
+/** Later of two versions: by commit id when both have one, else by the end of the reply. */
+function newer(a: Version, b: Version): number {
+  if (a.commitId !== undefined && b.commitId !== undefined && a.commitId !== b.commitId) {
+    return a.commitId - b.commitId;
+  }
+  return a.ackDone - b.ackDone;
+}
+
+/**
+ * True when the read's own turn changed the path before the read, after its last acknowledged
+ * commit or checkpoint (which empties the turn's overlay).
+ */
 function changedInTurn(ordered: HistoryEvent[], r: HistoryEvent): boolean {
   let changed = false;
+  const path = normalPath(r.path ?? "");
   for (const e of ordered) {
     if (e.seq >= r.seq) break;
     if (e.session !== r.session || e.turn !== r.turn) continue;
-    if (e.kind === "commit") changed = false;
-    else if (e.kind !== "read" && e.kind !== "checkpoint" && e.outcome === undefined) {
-      if (e.path === r.path || e.to === r.path) changed = true;
+    if (acknowledges(e)) changed = false;
+    else if (e.kind !== "read" && e.kind !== "checkpoint" && e.kind !== "commit") {
+      if (e.outcome !== undefined) continue;
+      if (normalPath(e.path ?? "") === path || (e.to !== undefined && normalPath(e.to) === path)) {
+        changed = true;
+      }
     }
   }
   return changed;
@@ -261,20 +308,24 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
       const list = pending.get(key(e)) ?? [];
       if (acknowledged) {
         for (const m of list) {
-          const add = (path: string, sha256: string | null | undefined) => {
+          const add = (raw: string, sha256: string | null | undefined) => {
+            const path = normalPath(raw);
             const vs = versions.get(path) ?? [];
-            vs.push({ sha256, write: m, ackSeq: e.seq, ackDone: e.done });
+            vs.push({ sha256, write: m, ackSeq: e.seq, ackDone: e.done, commitId: e.commitId });
             versions.set(path, vs);
           };
           if (!m.path) continue;
           if (m.kind === "delete") add(m.path, null);
           else if (m.kind === "rename") {
-            add(m.path, null);
+            if (!m.copy) add(m.path, null);
             if (m.to) add(m.to, undefined);
-          } else add(m.path, m.sha256);
+          } else if (m.kind === "symlink") add(m.path, undefined);
+          else add(m.path, m.sha256);
         }
       }
-      if (acknowledged || e.kind === "commit") pending.delete(key(e));
+      // A failed commit keeps the turn's changes: a retry of the same turn may still
+      // acknowledge them.
+      if (acknowledged) pending.delete(key(e));
     }
   }
 
@@ -284,9 +335,9 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
     if (r.kind !== "read" || !r.path || r.outcome !== undefined) continue;
     // A turn's read of a path it changed itself sees its own overlay.
     if (r.turn !== "" && changedInTurn(ordered, r)) continue;
-    const vs = versions.get(r.path) ?? [];
+    const vs = versions.get(normalPath(r.path)) ?? [];
     const before = vs.filter((v) => v.ackDone < r.seq);
-    const newest = before.sort((a, b) => a.ackDone - b.ackDone).at(-1);
+    const newest = before.sort(newer).at(-1);
     // Versions whose commit started before the read ended may be seen too.
     const allowed = vs.filter((v) => v === newest || (v.ackSeq < r.done && !before.includes(v)));
     if (allowed.some((v) => v.sha256 === undefined)) continue;
