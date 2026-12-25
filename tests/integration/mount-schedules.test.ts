@@ -145,6 +145,18 @@ async function xattrs(m: MountedWorkspace, rel: string): Promise<Xattrs | null> 
   return { dirty: false, commitId: Number(c) };
 }
 
+/** The bytes of `rel` on the mount, or null for ENOENT only: any other read error fails. */
+async function readOrMissing(m: MountedWorkspace, rel: string): Promise<string | null> {
+  const res = await m.h.sh('cat "$1/$2"', m.env, [m.dir, rel]);
+  if (res.code === 0) {
+    return res.stdout;
+  }
+  if (res.stderr.includes("No such file")) {
+    return null;
+  }
+  throw new Error(`read ${rel} failed (exit ${res.code}) ${res.stderr}`);
+}
+
 /** The contents of every conflict backup of `rel`, on the mount and in the runtime directory. */
 async function backups(m: MountedWorkspace, rel: string): Promise<string[]> {
   const res = await m.h.sh(
@@ -240,7 +252,13 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
   };
   let version = 0;
   /** The armed hold: it stays armed across later events, as a slow reply would. */
-  let hold: { label: string; reply: string; armedAt: number; held: boolean } | null = null;
+  let hold: {
+    label: string;
+    reply: string;
+    armedAt: number;
+    held: boolean;
+    heldAt: number;
+  } | null = null;
   let held = 0;
 
   /** R9: a hold that sees no reply in 5 s from its event is cancelled and recorded. */
@@ -254,7 +272,11 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
     if (!h.held && left > 0) {
       await waitUntil(() => h.held, left).catch(() => undefined);
     }
-    if (h.held) {
+    if (h.held && h.heldAt - h.armedAt > HOLD_LIMIT_MS) {
+      // A reply that came after the limit is no hold of the schedule: it goes on, uncounted.
+      m.proxy.releaseNextResponse();
+      log.push(`${h.label}: released, the ${h.reply} reply came ${h.heldAt - h.armedAt} ms late`);
+    } else if (h.held) {
       held += 1;
       m.proxy.releaseNextResponse();
     } else {
@@ -288,7 +310,7 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
       expected.set(e.path, { text, local: true });
       close(e.path, text);
     } else if (e.kind === "rename") {
-      const source = await m.read(e.from);
+      const source = await readOrMissing(m, e.from);
       if (source === null) {
         log.push(`${label}: skipped, ${e.from} does not exist`);
         await observe(label);
@@ -341,9 +363,10 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
         expected.set(e.path, { text, local: false });
       }
     } else if (e.kind === "hold") {
-      const armed = { label, reply: e.reply, armedAt: Date.now(), held: false };
+      const armed = { label, reply: e.reply, armedAt: Date.now(), held: false, heldAt: 0 };
       hold = armed;
       void m.proxy.holdNextResponse(e.reply === "catch-up" ? CATCH_UP : SAVE).then(() => {
+        armed.heldAt = Date.now();
         armed.held = true;
       });
     } else if (e.kind === "release") {
@@ -520,6 +543,14 @@ describe.skipIf(!enabled)("BFS-51 R9 seeded mount schedules", () => {
           savedWhileHeld,
           `version 2 saved while the catch-up reply was held\n${await m.daemonLog()}`,
         ).toBe(true);
+        // The saved commit id is on the mount before the stale tree comes: it is the floor.
+        await waitUntil(async () => {
+          const x = await xattrs(m, "a.txt");
+          return x !== null && !x.dirty && x.commitId > (start?.commitId ?? 0);
+        }, 5000);
+        const saved = await xattrs(m, "a.txt");
+        expect(saved?.dirty).toBe(false);
+        floor = saved?.commitId ?? floor;
         m.proxy.releaseNextResponse();
 
         const deadline = Date.now() + 4000;
