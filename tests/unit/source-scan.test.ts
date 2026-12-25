@@ -53,4 +53,41 @@ describe("BFS-51 R13 the guard source scans", () => {
       "a proptest! block without #![proptest_config(config())]",
     ]);
   });
+
+  it("BFS-51 AC13 FND119: a pin in a string or outside fn config() configures nothing", async () => {
+    const { propertyConfigProblems } = await scan();
+    const good = [
+      "const PROPERTY_CASES: u32 = 256;",
+      "fn config() -> ProptestConfig {",
+      "  ProptestConfig {",
+      "    cases: PROPERTY_CASES,",
+      "    rng_seed: RngSeed::Fixed(20261224),",
+      "    failure_persistence: None,",
+      "    ..ProptestConfig::default()",
+      "  }",
+      "}",
+      "proptest! {",
+      "    #![proptest_config(config())]",
+      "    fn p(x in 0u8..) {}",
+      "}",
+    ].join("\n");
+    expect(propertyConfigProblems(good, 256, 20261224)).toEqual([]);
+    const pin =
+      "cases: PROPERTY_CASES, rng_seed: RngSeed::Fixed(20261224), failure_persistence: None,";
+    const weak = good
+      .replace("    cases: PROPERTY_CASES,", "    cases: 8,")
+      .replace("RngSeed::Fixed(20261224)", "RngSeed::Random")
+      .replace(
+        "proptest! {",
+        `const _PIN: &str = "${pin}";\nconst _RAW: &str = r#"${pin}"#;\nproptest! {`,
+      );
+    expect(propertyConfigProblems(weak, 256, 20261224)).toEqual(["cases", "seed"]);
+    const outside = good
+      .replace("    rng_seed: RngSeed::Fixed(20261224),\n", "")
+      .replace(
+        "proptest! {",
+        "fn other() { let _ = ProptestConfig { rng_seed: RngSeed::Fixed(20261224), ..x }; }\nproptest! {",
+      );
+    expect(propertyConfigProblems(outside, 256, 20261224)).toEqual(["seed"]);
+  });
 });

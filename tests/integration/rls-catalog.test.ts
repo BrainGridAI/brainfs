@@ -603,6 +603,30 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
     expect(problems, problems.join("\n")).toEqual([]);
   }, 300_000);
 
+  // RR4 FND116: app_authorize_workspace_blob stages a digest with no proof of possession. That
+  // grants a brainfs_app login nothing it lacks: the login names kernos-b and reads its bytes
+  // (docs/architecture.md, Threat model), and the host stages only a digest it hashed from the
+  // bytes it stored. This test pins that threat model, so a change to it shows here.
+  it("BFS-51 AC16 FND116: a brainfs_app login that names kernos-b reads its bytes with no staging", async () => {
+    const read = await withClient(database().url, async (c) => {
+      await c.query("BEGIN");
+      try {
+        await c.query("SET LOCAL ROLE brainfs_app");
+        return plain(
+          (
+            await c.query("SELECT * FROM app_read_blob_slice($1::text, $2::text, 0, 1000)", [
+              rows.b.ws,
+              rows.b.sha,
+            ])
+          ).rows,
+        );
+      } finally {
+        await c.query("ROLLBACK");
+      }
+    });
+    expect(JSON.stringify(read)).toContain(rows.b.content.toString("utf8"));
+  });
+
   it("BFS-51 AC31.1: each admin entry is refused to brainfs_app with permission denied", async () => {
     const admin = PROBES.filter((p) => p.kind === "admin");
     const problems: string[] = [];

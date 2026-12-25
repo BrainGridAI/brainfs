@@ -178,17 +178,49 @@ export function stripRustComments(source: string): string {
 }
 
 /**
+ * Comment-free Rust with the text of each string literal blanked, quotes and offsets kept: a
+ * plain "..." string and a raw r"...", r#"..."# string.
+ */
+export function blankRustStrings(code: string): string {
+  return code
+    .replace(
+      /\br(#*)"([\s\S]*?)"\1/g,
+      (_m, h: string, s: string) => `r${h}"${s.replace(/[^\n]/g, " ")}"${h}`,
+    )
+    .replace(/"(?:[^"\\]|\\[\s\S])*"/g, (m) => `"${" ".repeat(m.length - 2)}"`);
+}
+
+/** The text from `fn <name>(` to the brace that closes its body, or undefined. */
+function rustFnBody(code: string, name: string): string | undefined {
+  const start = code.search(new RegExp(`\\bfn\\s+${name}\\s*\\(`));
+  if (start < 0) return undefined;
+  const open = code.indexOf("{", start);
+  if (open < 0) return undefined;
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === "{") depth++;
+    else if (code[i] === "}" && --depth === 0) return code.slice(start, i + 1);
+  }
+  return undefined;
+}
+
+/**
  * RR4 FND118: what keeps the proptest properties of one Rust file off K2: a config that is not
  * the live code (comments are stripped first), or a `proptest!` block that does not apply it.
  */
 export function propertyConfigProblems(source: string, cases: number, seed: number): string[] {
-  const code = stripRustComments(source);
+  const code = blankRustStrings(stripRustComments(source));
   const problems: string[] = [];
   if (!code.includes(`const PROPERTY_CASES: u32 = ${cases};`)) problems.push("PROPERTY_CASES");
-  if (!/\bcases:\s*PROPERTY_CASES\s*,/.test(code)) problems.push("cases");
-  if (!new RegExp(`\\brng_seed:\\s*RngSeed::Fixed\\(${seed}\\)\\s*,`).test(code))
+  // RR5 FND119: the settings count only inside the body of `fn config()`, and the text of a
+  // string is blanked, so a pin elsewhere in the file configures nothing.
+  const config = rustFnBody(code, "config");
+  if (config === undefined) problems.push("no fn config()");
+  const body = config ?? "";
+  if (!/\bcases:\s*PROPERTY_CASES\s*,/.test(body)) problems.push("cases");
+  if (!new RegExp(`\\brng_seed:\\s*RngSeed::Fixed\\(${seed}\\)\\s*,`).test(body))
     problems.push("seed");
-  if (!/\bfailure_persistence:\s*None\s*,/.test(code)) problems.push("failure_persistence");
+  if (!/\bfailure_persistence:\s*None\s*,/.test(body)) problems.push("failure_persistence");
   const blocks = [...code.matchAll(/\bproptest!\s*\{\s*([^\n]*)/g)];
   if (blocks.length === 0) problems.push("no proptest! block");
   for (const b of blocks) {
