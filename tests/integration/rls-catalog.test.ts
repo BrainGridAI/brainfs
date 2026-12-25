@@ -13,15 +13,15 @@ import {
 } from "./helpers/postgres-container.js";
 import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
 import {
-  calledNames,
   jsonRefusal,
   leakMarkers,
   PROBES,
   type ProbeEntry,
   probeProblems,
   type Rows,
-  rowAccess,
+  schemaCallees,
   sqlForScan,
+  tenantNamed,
   VEC,
 } from "./rls-probes.js";
 
@@ -188,7 +188,8 @@ async function catalogCheck(
   const schemaFns = new Set(
     (
       await c.query(
-        "SELECT DISTINCT p.proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
+        // RR8 FND124: lowercased, as calledNames gives a callee's name.
+        "SELECT DISTINCT lower(p.proname) AS proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
       )
     ).rows.map((r) => r.proname as string),
   );
@@ -242,7 +243,8 @@ async function touchesTenant(
   const defs = (
     await c.query(
       `SELECT pg_get_functiondef(p.oid) AS d FROM pg_proc p
-        WHERE p.proname = $1 AND p.prokind = 'f' AND p.pronamespace = current_schema()::regnamespace`,
+        WHERE lower(p.proname) = lower($1) AND p.prokind = 'f'
+          AND p.pronamespace = current_schema()::regnamespace`,
       [name],
     )
   ).rows.map((r) => r.d as string);
@@ -250,14 +252,12 @@ async function touchesTenant(
   for (const d of defs) {
     // RR6 FND120: comments out and identifier quotes off, so neither hides a table name.
     const text = sqlForScan(d);
-    const table = catalogOnly
-      ? tenant.find((t) => rowAccess(t).test(text))
-      : tenant.find((t) => new RegExp(`\\b${t}\\b`).test(text));
+    const table = tenantNamed(text, tenant, catalogOnly);
     if (table) {
       return `${name} ${catalogOnly ? "reads or writes" : "names"} the tenant table ${table}`;
     }
     // RR7 FND123: from the scanned text too, so a comment or quotes before `(` hide no call.
-    const called = new Set(calledNames(text).filter((n) => schemaFns.has(n)));
+    const called = new Set(schemaCallees(text, schemaFns));
     for (const callee of called) {
       if (callee === name) continue;
       const why = await touchesTenant(c, callee, tenant, schemaFns, visited);
@@ -643,7 +643,8 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
       const schemaFns = new Set(
         (
           await c.query(
-            "SELECT DISTINCT p.proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
+            // RR8 FND124: lowercased, as calledNames gives a callee's name.
+            "SELECT DISTINCT lower(p.proname) AS proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
           )
         ).rows.map((r) => r.proname as string),
       );

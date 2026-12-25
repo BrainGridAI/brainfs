@@ -194,6 +194,29 @@ export function calledNames(text: string): string[] {
   );
 }
 
+/**
+ * RR8 FND124: the tenant table that SQL text (read by sqlForScan) names, or for a catalog-only
+ * function reads or writes. Postgres folds an unquoted name to lower case, so FS_FILES is
+ * fs_files: the match ignores case.
+ */
+export function tenantNamed(
+  text: string,
+  tenant: string[],
+  catalogOnly: boolean,
+): string | undefined {
+  return catalogOnly
+    ? tenant.find((t) => rowAccess(t).test(text))
+    : tenant.find((t) => new RegExp(`\\b${t}\\b`, "i").test(text));
+}
+
+/**
+ * RR8 FND124: the functions of the schema that SQL text calls. `schemaFns` holds lowercased
+ * names, as calledNames gives them, so a quoted mixed-case helper is followed too.
+ */
+export function schemaCallees(text: string, schemaFns: Set<string>): string[] {
+  return calledNames(text).filter((n) => schemaFns.has(n));
+}
+
 /** A 1536-dimension embedding, as text. */
 export const VEC = `[${Array(1536).fill("0.01").join(",")}]`;
 const MAX_BYTES = 1 << 30;

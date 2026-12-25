@@ -106,4 +106,17 @@ describe("BFS-51 R8 the verdict of a scoped RLS probe", () => {
       "kernos_read_all",
     );
   });
+
+  it("BFS-51 AC15 FND124: a tenant table or a helper in another case is still found", async () => {
+    const { schemaCallees, sqlForScan, tenantNamed } = await verdict();
+    const tenant = ["fs_files", "fs_commits"];
+    expect(tenantNamed(sqlForScan("SELECT EXISTS (SELECT 1 FROM FS_FILES)"), tenant, false)).toBe(
+      "fs_files",
+    );
+    expect(tenantNamed(sqlForScan("SELECT 1 FROM Fs_Commits"), tenant, true)).toBe("fs_commits");
+    expect(tenantNamed(sqlForScan("SELECT relname FROM pg_class"), tenant, false)).toBeUndefined();
+    const fns = new Set(["kernos_leak", "app_glob_matches"]);
+    expect(schemaCallees(sqlForScan('SELECT "Kernos_Leak"() > 0'), fns)).toEqual(["kernos_leak"]);
+    expect(schemaCallees(sqlForScan("SELECT KERNOS_LEAK() > 0"), fns)).toEqual(["kernos_leak"]);
+  });
 });
