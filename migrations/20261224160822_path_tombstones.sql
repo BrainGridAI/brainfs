@@ -775,6 +775,53 @@ BEGIN
           RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
         END IF;
 
+        -- BFS-51 FND12: a rename that carries the turn's own bytes and removes its source
+        -- replaces the source as a blind write does, so the source takes the stale-base check.
+        IF NOT v_src_expected_present
+           AND NOT COALESCE((v_mut->>'copySource')::boolean, false)
+           AND (v_mut->>'sha256') IS NOT NULL
+           AND p_base_commit_id IS NOT NULL
+           AND v_ws.head_commit_id > p_base_commit_id
+           AND (
+             (
+               (v_src_json->>'commit_id')::bigint > p_base_commit_id
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM fs_commits own_c
+                 WHERE own_c.commit_id = (v_src_json->>'commit_id')::bigint
+                   AND own_c.session_id = p_session_id
+                   AND own_c.turn_id = p_turn_id
+               )
+             )
+             OR EXISTS (
+               SELECT 1
+               FROM fs_commit_changes cc
+               JOIN fs_commits c ON c.commit_id = cc.commit_id
+               WHERE cc.workspace_id = p_workspace_id
+                 AND cc.commit_id > p_base_commit_id
+                 AND (cc.path = v_from_path OR cc.previous_path = v_from_path)
+                 AND NOT (c.session_id = p_session_id AND c.turn_id = p_turn_id)
+             )
+             OR EXISTS (
+               SELECT 1
+               FROM fs_path_tombstones pt
+               WHERE pt.workspace_id = p_workspace_id
+                 AND pt.path = v_from_path
+                 AND pt.commit_id > p_base_commit_id
+                 AND NOT (pt.session_id = p_session_id AND pt.turn_id = p_turn_id)
+             )
+           )
+        THEN
+          v_early_err := jsonb_build_object(
+            'ok', false,
+            'code', 'cas_conflict',
+            'path', v_from_path,
+            'expectedSha256', NULL,
+            'actualSha256', v_src_json->>'sha256'
+          );
+          RAISE EXCEPTION 'BRAINFS_EARLY_RETURN';
+        END IF;
+
         v_symlink_target := COALESCE(v_mut->>'symlinkTarget', v_src_json->>'symlink_target');
         IF v_symlink_target IS NOT NULL AND NOT app_is_valid_rel_symlink(v_path, v_symlink_target) THEN
           v_early_err := jsonb_build_object(

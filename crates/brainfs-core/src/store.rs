@@ -4115,6 +4115,35 @@ struct MemoryState {
 type TombstoneKey = (String, String, String, String);
 
 impl MemoryState {
+    /// The stale-base check of a path that a turn writes with no expectation: the path changed
+    /// after the turn's base `base_cid` by another turn, in its live row, in a kept change or in
+    /// a tombstone of a pruned change. `app_commit_fs_turn_impl` makes the same check.
+    fn changed_after_base(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        base_cid: i64,
+        session: &str,
+        turn: &str,
+    ) -> bool {
+        let other = |commit_id: i64| {
+            self.commits
+                .iter()
+                .find(|c| c.commit_id == commit_id)
+                .is_none_or(|c| !(c.session_id == session && c.turn_id == turn))
+        };
+        let live = self
+            .files
+            .get(&(workspace_id.to_string(), path.to_string()))
+            .is_some_and(|f| f.commit_id > base_cid && other(f.commit_id));
+        live || self.changes.iter().any(|ch| {
+            ch.workspace_id == workspace_id
+                && ch.commit_id > base_cid
+                && (ch.path == path || ch.previous_path.as_deref() == Some(path))
+                && other(ch.commit_id)
+        }) || self.tombstone_after(workspace_id, path, base_cid, session, turn)
+    }
+
     /// BFS-53: a change of `path` after `after` by a turn other than `(session, turn)` that
     /// history pruning removed, as the tombstones record it.
     fn tombstone_after(
@@ -4640,39 +4669,13 @@ impl BrainFsStore for MemoryStore {
                 && ws.head_commit_id > base_cid
             {
                 let cur_file = st.files.get(&(input.workspace_id.clone(), m.path.clone()));
-                let live_modified_externally = cur_file.is_some_and(|f| {
-                    f.commit_id > base_cid
-                        && st
-                            .commits
-                            .iter()
-                            .find(|c| c.commit_id == f.commit_id)
-                            .is_none_or(|c| {
-                                !(c.session_id == input.session_id && c.turn_id == input.turn_id)
-                            })
-                });
-                let touched_externally = live_modified_externally
-                    || st.changes.iter().any(|ch| {
-                        ch.workspace_id == input.workspace_id
-                            && ch.commit_id > base_cid
-                            && (ch.path == m.path
-                                || ch.previous_path.as_deref() == Some(m.path.as_str()))
-                            && st
-                                .commits
-                                .iter()
-                                .find(|c| c.commit_id == ch.commit_id)
-                                .is_none_or(|c| {
-                                    !(c.session_id == input.session_id
-                                        && c.turn_id == input.turn_id)
-                                })
-                    });
-                let touched_externally = touched_externally
-                    || st.tombstone_after(
-                        &input.workspace_id,
-                        &m.path,
-                        base_cid,
-                        &input.session_id,
-                        &input.turn_id,
-                    );
+                let touched_externally = st.changed_after_base(
+                    &input.workspace_id,
+                    &m.path,
+                    base_cid,
+                    &input.session_id,
+                    &input.turn_id,
+                );
                 if touched_externally {
                     let actual = cur_file.map(|f| f.sha256.clone());
                     return Err(BrainFsError::CasConflict {
@@ -4696,6 +4699,29 @@ impl BrainFsStore for MemoryStore {
                     return Err(BrainFsError::CasConflict {
                         path: from_path,
                         expected: m.source_expected_sha256.clone(),
+                        actual: Some(src.sha256.clone()),
+                    });
+                }
+                // BFS-51 FND12: a rename that carries the turn's own bytes and removes its source
+                // replaces the source as a blind write does, so the source takes the stale-base
+                // check too. Without it, a commit of the source by another turn after the base
+                // disappears with the rename.
+                if !m.check_source_expected
+                    && !m.copy_source
+                    && m.sha256.is_some()
+                    && let Some(base_cid) = input.base_commit_id
+                    && ws.head_commit_id > base_cid
+                    && st.changed_after_base(
+                        &input.workspace_id,
+                        &from_path,
+                        base_cid,
+                        &input.session_id,
+                        &input.turn_id,
+                    )
+                {
+                    return Err(BrainFsError::CasConflict {
+                        path: from_path,
+                        expected: None,
                         actual: Some(src.sha256.clone()),
                     });
                 }

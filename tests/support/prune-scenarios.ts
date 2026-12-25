@@ -81,4 +81,42 @@ export const PRUNE_SCENARIOS: PruneScenario[] = [
       return codeOf(() => old.commit("late"));
     },
   },
+  {
+    // BFS-51 FND12: the rename removes the source, so another turn's commit of the source after
+    // the base must refuse it, as a blind write of the source would.
+    label: "a blind write and rename of a path that another turn committed after the base",
+    expected: "cas_conflict",
+    async run(fs, prune) {
+      const seed = fs.beginTurn({ sessionId: "s0", turnId: "seed-src" });
+      await seed.writeFile("src", "one");
+      await seed.commit("seed");
+      const old = fs.beginTurn({ sessionId: "s1", turnId: "old" });
+      await old.writeFile("src", "mine");
+      await old.renameFile("src", "dst");
+      const other = fs.beginTurn({ sessionId: "s0", turnId: "other-src" });
+      await other.writeFile("src", "other");
+      await other.commit("other");
+      if (prune) await fs.gcBlobs({ retainCommits: 0 });
+      return codeOf(() => old.commit("late"));
+    },
+  },
+  {
+    // DR7 keeps the newest touch of the two newest owners of a path: three owners after the
+    // base still refuse a blind write.
+    label: "three other turns touched the path after the old turn's base",
+    expected: "cas_conflict",
+    async run(fs, prune) {
+      const old = fs.beginTurn({ sessionId: "s1", turnId: "old" });
+      await old.deleteFile("z");
+      for (const [i, step] of (["write", "write", "delete"] as const).entries()) {
+        const t = fs.beginTurn({ sessionId: `s${i + 2}`, turnId: `owner-${i}` });
+        if (step === "write") await t.writeFile("a", `owner ${i}`);
+        else await t.deleteFile("a");
+        await t.commit(`owner ${i}`);
+      }
+      if (prune) await fs.gcBlobs({ retainCommits: 0 });
+      await old.writeFile("a", "late");
+      return codeOf(() => old.commit("late"));
+    },
+  },
 ];
