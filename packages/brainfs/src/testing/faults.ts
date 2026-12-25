@@ -85,7 +85,16 @@ interface SocketClient {
   query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
   release(err?: boolean | Error): void;
   on?(event: "error", listener: (err: Error) => void): unknown;
-  connection?: { stream?: { destroy(): void } };
+  connection?: {
+    stream?: { destroy(): void; pause(): unknown; writableLength?: number };
+  };
+}
+
+/** Takes back a fault that `trigger` counted but that did not happen. */
+function uncount(plan: FaultPlan, point: FaultPoint): void {
+  const n = plan.injected?.[point];
+  if (plan.injected && n !== undefined) plan.injected[point] = n - 1;
+  if ("at" in plan && plan.at === point && plan.times !== undefined) plan.times += 1;
 }
 
 const COMMIT_STATEMENT = /\bapp_commit_fs_turn\s*\(/;
@@ -124,18 +133,49 @@ export function faultyDbAdapter(
       if (fires("commit:before")) throw new InjectedFault("commit:before");
       if (canSocket && fires("commit:socket")) {
         const client = (await inner.connect?.()) as SocketClient;
+        const stream = client.connection?.stream;
+        if (typeof stream?.destroy !== "function" || typeof stream.pause !== "function") {
+          client.release();
+          uncount(plan, "commit:socket");
+          throw new BrainFsSdkError(
+            "invalid_argument",
+            "the fault commit:socket needs a client with a socket (connection.stream), as pg has",
+          );
+        }
         // The closed socket emits an error on the client; it is the injected fault, not a crash.
         client.on?.("error", () => undefined);
-        const running = client.query(sql, params);
-        // The statement is on the socket once `query` returned; close it before the reply.
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        client.connection?.stream?.destroy();
-        try {
-          await running;
-        } catch {
-          // The closed socket fails the call; the outcome is unknown to the caller.
-        } finally {
-          client.release(true);
+        // Stop reading first, so that the reply cannot arrive before the socket closes.
+        stream.pause();
+        const box: {
+          settled: boolean;
+          outcome: { value: { rows: Record<string, unknown>[] } } | { error: unknown };
+        } = { settled: false, outcome: { error: new Error("brainfs testing: no reply") } };
+        // The handlers are on the promise before any await, so an early rejection is handled.
+        const running = client.query(sql, params).then(
+          (value) => {
+            box.settled = true;
+            box.outcome = { value };
+          },
+          (error: unknown) => {
+            box.settled = true;
+            box.outcome = { error };
+          },
+        );
+        // pg writes the statement inside query(); wait until the socket has sent it.
+        for (let i = 0; i < 200 && (stream.writableLength ?? 0) > 0; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+        const replyFirst = box.settled;
+        stream.destroy();
+        await running;
+        client.release(true);
+        if (replyFirst) {
+          // The reply came before the socket closed: no socket fault happened.
+          uncount(plan, "commit:socket");
+          const done = box.outcome;
+          if ("error" in done) throw done.error;
+          return done.value;
         }
         throw new InjectedFault("commit:socket");
       }

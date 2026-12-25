@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { BrainFs, type BrainFsTurn } from "@braingrid/brainfs";
 import {
   checkHistory,
+  faultyDbAdapter,
   type HistoryEvent,
   recordHistory,
   runModel,
@@ -182,6 +183,95 @@ describe("BFS-51 AC20 regressions of the history check", () => {
     expect(events.at(-1)?.outcome).toBeUndefined();
     const r = checkHistory(events);
     expect(r.lost).toEqual([]);
+  });
+});
+
+// BFS-51 RR1 FND20, FND21: commit:socket closes the socket before the reply, and an early
+// error of the query is handled.
+describe("BFS-51 AC2 regressions of commit:socket", () => {
+  const COMMIT = "SELECT app_commit_fs_turn($1)";
+  function fakePool(query: () => Promise<{ rows: Record<string, unknown>[] }>, stream = true) {
+    const log: string[] = [];
+    const client = {
+      query: () => {
+        log.push("query");
+        return query().then((r) => {
+          log.push("reply");
+          return r;
+        });
+      },
+      release: () => log.push("release"),
+      on: () => undefined,
+      connection: stream
+        ? {
+            stream: {
+              writableLength: 0,
+              pause: () => log.push("pause"),
+              destroy: () => log.push("destroy"),
+            },
+          }
+        : {},
+    };
+    return { log, pool: { query: async () => ({ rows: [] }), connect: async () => client } };
+  }
+
+  it("BFS-51 AC2 socket: a reply that comes first is returned and no fault is counted", async () => {
+    const { log, pool } = fakePool(async () => ({ rows: [{ ok: 1 }] }));
+    const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
+      at: "commit:socket",
+    };
+    const db = faultyDbAdapter(pool, plan);
+    await expect(db.query(COMMIT, [])).resolves.toEqual({ rows: [{ ok: 1 }] });
+    expect(log.indexOf("pause")).toBeLessThan(log.indexOf("query"));
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
+  });
+
+  it("BFS-51 AC2 socket: the socket closes before a slow reply, and the fault is counted", async () => {
+    let answer: (v: { rows: Record<string, unknown>[] }) => void = () => undefined;
+    const { log, pool } = fakePool(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+          setTimeout(() => answer({ rows: [] }), 50);
+        }),
+    );
+    const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
+      at: "commit:socket",
+    };
+    await expect(faultyDbAdapter(pool, plan).query(COMMIT, [])).rejects.toMatchObject({
+      point: "commit:socket",
+    });
+    expect(log.indexOf("destroy")).toBeLessThan(log.indexOf("reply"));
+    expect(plan.injected?.["commit:socket"]).toBe(1);
+  });
+
+  it("BFS-51 AC2 socket: an early query error is handled, not unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const listener = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", listener);
+    try {
+      const { pool } = fakePool(async () => {
+        throw new Error("early");
+      });
+      await expect(
+        faultyDbAdapter(pool, { at: "commit:socket" }).query(COMMIT, []),
+      ).rejects.toThrow("early");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+  });
+
+  it("BFS-51 AC2 socket: a client with no socket is refused and counts no fault", async () => {
+    const { pool } = fakePool(async () => ({ rows: [] }), false);
+    const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
+      at: "commit:socket",
+    };
+    await expect(faultyDbAdapter(pool, plan).query(COMMIT, [])).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
   });
 });
 
