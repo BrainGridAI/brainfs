@@ -172,6 +172,28 @@ export const rowAccess = (table: string) =>
     "i",
   );
 
+/**
+ * RR7 FND122: the strings that only B's rows hold, as leak markers of a probe whose arguments
+ * are `named` (their JSON). A marker that the call names is dropped, since an answer may echo
+ * it, except B's digest: an answer that holds it is a row about B's blob, unless it is a
+ * refusal, which probeProblems reads first.
+ */
+export function leakMarkers(b: Rows, named: string): string[] {
+  return [
+    b.sha,
+    ...[b.ws, b.path, b.content.toString("utf8"), b.claimId, b.sessionId, b.scope].filter(
+      (m) => !named.includes(m),
+    ),
+  ];
+}
+
+/** RR7 FND123: the lowercased names that SQL text (read by sqlForScan) calls as functions. */
+export function calledNames(text: string): string[] {
+  return [...text.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) =>
+    (m[1] as string).toLowerCase(),
+  );
+}
+
 /** A 1536-dimension embedding, as text. */
 export const VEC = `[${Array(1536).fill("0.01").join(",")}]`;
 const MAX_BYTES = 1 << 30;

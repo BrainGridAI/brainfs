@@ -62,4 +62,48 @@ describe("BFS-51 R8 the verdict of a scoped RLS probe", () => {
     expect(reads("SELECT relrowsecurity FROM pg_class WHERE relname = 'fs_files'")).toBe(false);
     expect(reads("SELECT 1 -- FROM fs_files")).toBe(false);
   });
+
+  it("BFS-51 AC16 FND122: B's digest stays a leak marker when the probe names it", async () => {
+    const { leakMarkers, probeProblems } = await verdict();
+    const b = {
+      ws: "kernos-b",
+      path: "b-only.txt",
+      sha: "bbbb",
+      content: Buffer.from("kernos-b secret bbb"),
+      size: 19,
+      commitId: 7,
+      claimId: "claim-b",
+      sessionId: "session-b",
+      turnId: "turn-b",
+      scope: "scope-b",
+    };
+    const markers = leakMarkers(b, JSON.stringify([{ params: ["kernos-a", "bbbb"] }]));
+    expect(markers).toContain("bbbb");
+    const inspect = {
+      rows: [{ sha256: "bbbb", byte_size: 19, inline_bytes: 19, storage_key: null, ws_refs: 1 }],
+      holdsBefore: [],
+      holdsAfter: [],
+    };
+    expect(probeProblems(entry({ refusal: BLOB_REFUSAL }), inspect, markers)).toEqual([
+      "app_probe: returned rows of kernos-b (bbbb)",
+    ]);
+    // A refusal that lists the digest is no leak.
+    const refused = {
+      rows: [{ r: '{"ok":false,"code":"blob_not_found","sha256s":["bbbb"]}' }],
+      holdsBefore: [],
+      holdsAfter: [],
+    };
+    expect(probeProblems(entry({ refusal: BLOB_REFUSAL }), refused, markers)).toEqual([]);
+  });
+
+  it("BFS-51 AC15 FND123: a comment or quotes before ( hide no function call", async () => {
+    const { calledNames, sqlForScan } = await verdict();
+    expect(calledNames(sqlForScan("SELECT kernos_read_all/**/() > 0"))).toContain(
+      "kernos_read_all",
+    );
+    expect(calledNames(sqlForScan('SELECT "kernos_read_all"() > 0'))).toContain("kernos_read_all");
+    expect(calledNames(sqlForScan("SELECT kernos_read_all --x\n() > 0"))).toContain(
+      "kernos_read_all",
+    );
+  });
 });

@@ -13,7 +13,9 @@ import {
 } from "./helpers/postgres-container.js";
 import { releaseRlsSuiteLock, takeRlsSuiteLock } from "./helpers/rls-suite-lock.js";
 import {
+  calledNames,
   jsonRefusal,
+  leakMarkers,
   PROBES,
   type ProbeEntry,
   probeProblems,
@@ -254,11 +256,8 @@ async function touchesTenant(
     if (table) {
       return `${name} ${catalogOnly ? "reads or writes" : "names"} the tenant table ${table}`;
     }
-    const called = new Set(
-      [...d.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/gi)]
-        .map((m) => (m[1] as string).toLowerCase())
-        .filter((n) => schemaFns.has(n)),
-    );
+    // RR7 FND123: from the scanned text too, so a comment or quotes before `(` hide no call.
+    const called = new Set(calledNames(text).filter((n) => schemaFns.has(n)));
     for (const callee of called) {
       if (callee === name) continue;
       const why = await touchesTenant(c, callee, tenant, schemaFns, visited);
@@ -297,11 +296,7 @@ async function snapshotB(c: pg.ClientBase): Promise<string> {
 
 /** The strings that only B's rows hold, less those the call itself names. */
 function markersOfB(params: unknown[]): string[] {
-  const b = rows.b;
-  const named = JSON.stringify(plain([{ params }] as Record<string, unknown>[]));
-  return [b.ws, b.path, b.sha, b.content.toString("utf8"), b.claimId, b.sessionId, b.scope].filter(
-    (m) => !named.includes(m),
-  );
+  return leakMarkers(rows.b, JSON.stringify(plain([{ params }] as Record<string, unknown>[])));
 }
 
 /**
