@@ -34,13 +34,15 @@ import {
 // writes a draft of that file from the run (each failing file then needs a reason or a FINDING).
 
 const EXPECTED_FILE = join(POSIX_DIR, "expected.json");
+/** The FUSE3 container runs only in an integration run, as the other mount tests do. */
+const enabled = process.env.RUN_INTEGRATION === "1" && process.platform !== "win32";
 
 let testDb: TestDatabase | null = null;
 let databaseUrl = "";
 let harness = new LinuxFuseHarness();
 const verdicts = new Map<string, Verdict>();
 
-describe("BFS-51 POSIX on the Linux FUSE3 mount", { timeout: 3_600_000 }, () => {
+describe.skipIf(!enabled)("BFS-51 POSIX on the Linux FUSE3 mount", { timeout: 3_600_000 }, () => {
   beforeAll(async () => {
     const image = await ensurePosixImage();
     harness = new LinuxFuseHarness({ image });
