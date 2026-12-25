@@ -117,14 +117,30 @@ async function openFaulty(workspaceId: string): Promise<BrainFs> {
   });
 }
 
-/** The final commits of one turn in the commit list of the workspace. */
+/**
+ * The final commits of one turn in the commit list of the workspace: the commits that
+ * `app_commits_since` (the store's `commitsSince`) lists, less the turn's checkpoints. A commit
+ * that the list omits is not applied, whatever `fs_commits` holds (RR1 FND28).
+ */
 async function turnCommits(workspaceId: string, turnId: string): Promise<number[]> {
-  const res = await pool.query<{ commit_id: string }>(
-    "SELECT commit_id FROM fs_commits WHERE workspace_id = $1 AND turn_id = $2 AND NOT is_checkpoint ORDER BY commit_id",
-    [workspaceId, turnId],
+  const listed = await pool.query<{ commit_id: string; turn_id: string }>(
+    "SELECT DISTINCT commit_id, turn_id FROM app_commits_since($1, 0, 100000)",
+    [workspaceId],
   );
-  return res.rows.map((r) => Number(r.commit_id));
+  const checkpoints = await pool.query<{ commit_id: string }>(
+    "SELECT commit_id FROM fs_commits WHERE workspace_id = $1 AND is_checkpoint",
+    [workspaceId],
+  );
+  const skip = new Set(checkpoints.rows.map((r) => Number(r.commit_id)));
+  return listed.rows
+    .filter((r) => r.turn_id === turnId)
+    .map((r) => Number(r.commit_id))
+    .filter((id) => !skip.has(id))
+    .sort((a, b) => a - b);
 }
+
+/** A fast-check path to replay, as a failing AC1 run prints it. */
+const REPLAY_PATH = process.env.FV_REPLAY_PATH ?? "";
 
 /** The operations of a fault run: no prelude, small and large writes, faults on commit and gc. */
 function faultOps(): fc.Arbitrary<Op[]> {
@@ -277,19 +293,25 @@ describe("BFS-51 faults at the commit points", { timeout: 1_800_000 }, () => {
           },
         });
       },
-      { seed: FV_NEXT.seed, numRuns: FV_NEXT.faultRuns, endOnFailure: false },
+      {
+        seed: FV_NEXT.seed,
+        numRuns: FV_NEXT.faultRuns,
+        endOnFailure: false,
+        // RR1 FND27: FV_REPLAY_PATH replays one shrunk run of the seed.
+        ...(REPLAY_PATH ? { path: REPLAY_PATH } : {}),
+      },
       faultOps(),
     );
-    const replay = `replay: FV_SEED=${details.seed} fast-check path ${JSON.stringify(details.counterexamplePath ?? "")}`;
+    const replay = `replay: FV_REPLAY_PATH=${JSON.stringify(details.counterexamplePath ?? "")} RUN_INTEGRATION=1 pnpm vitest run --project integration tests/integration/fault-runs.test.ts -t "BFS-51 AC1:"`;
     expect(details.failed, details.failed ? `${describeFailure(details)}\n${replay}` : "").toBe(
       false,
     );
-    expect(details.numRuns).toBe(FV_NEXT.faultRuns);
+    if (!REPLAY_PATH) expect(details.numRuns).toBe(FV_NEXT.faultRuns);
     const injected = { ...plan.injected };
     console.info(
       `[FV] fault runs: ${details.numRuns} runs, ${Date.now() - started} ms, injected ${JSON.stringify(injected)}, gc ${JSON.stringify(gcSeen)}, ${[...stats].map(([k, v]) => `${k}=${v}`).join(", ")}`,
     );
-    for (const point of FAULT_POINTS) {
+    for (const point of REPLAY_PATH ? [] : FAULT_POINTS) {
       expect(injected[point] ?? 0, `injected ${point}`).toBeGreaterThanOrEqual(3);
     }
   });
