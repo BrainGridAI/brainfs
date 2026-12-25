@@ -145,7 +145,10 @@ mod property_tests {
     #[test]
     fn a_parent_segment_is_refused_anywhere() {
         for raw in ["/a/../b", "/*/../b", "a/..", "..", "/a/**/../b", "/../x"] {
-            assert!(normalize_claim_pattern(raw).is_err(), "{raw:?} was accepted");
+            assert!(
+                normalize_claim_pattern(raw).is_err(),
+                "{raw:?} was accepted"
+            );
         }
         for raw in ["/a/.b", "/a/.../b", "/a..b/**"] {
             assert!(normalize_claim_pattern(raw).is_ok(), "{raw:?} was refused");
