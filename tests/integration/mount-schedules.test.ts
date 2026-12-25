@@ -106,16 +106,22 @@ function generateSchedule(seed: number, maxEvents: number): ScheduleEvent[] {
   return events;
 }
 
-/** The commit id and the dirty flag of `rel` on the mount, or null when it does not exist. */
-async function xattrs(
-  m: MountedWorkspace,
-  rel: string,
-): Promise<{ commitId: number; dirty: boolean } | null> {
+/**
+ * The commit id and the dirty flag of `rel` on the mount, or null when it does not exist. A
+ * dirty file that no save has written yet has no commit id.
+ */
+type Xattrs = { dirty: false; commitId: number } | { dirty: true; commitId: number | null };
+
+async function xattrs(m: MountedWorkspace, rel: string): Promise<Xattrs | null> {
   const res = await m.h.sh(
     [
-      'test -e "$1/$2" || exit 3',
-      'c=$(getfattr --only-values -n user.brainfs.commit_id "$1/$2" 2>/dev/null) || exit 4',
-      'd=$(getfattr --only-values -n user.brainfs.dirty "$1/$2" 2>/dev/null) || exit 4',
+      // Only ENOENT is a missing path: any other stat error of the mount is a failure.
+      'if ! test -e "$1/$2"; then e=$(stat -- "$1/$2" 2>&1); case "$e" in *"No such file"*) exit 3;; esac; echo "stat: $e" >&2; exit 4; fi',
+      'd=$(getfattr --only-values -n user.brainfs.dirty "$1/$2") || exit 4',
+      'if ! c=$(getfattr --only-values -n user.brainfs.commit_id "$1/$2" 2>/dev/null); then',
+      '  [ "$d" = true ] || { getfattr -n user.brainfs.commit_id "$1/$2"; exit 4; }',
+      "  c=none",
+      "fi",
       'printf "%s %s" "$c" "$d"',
     ].join("\n"),
     m.env,
@@ -126,10 +132,17 @@ async function xattrs(
   }
   // A path that exists and gives no attribute is a failure of the mount, never a missing path.
   const [c, d] = res.stdout.trim().split(" ");
-  if (res.code !== 0 || !/^\d+$/.test(c ?? "") || (d !== "true" && d !== "false")) {
+  const known = /^\d+$/.test(c ?? "");
+  if (res.code !== 0 || (!known && !(c === "none" && d === "true"))) {
     throw new Error(`${rel}: no commit_id or dirty attribute (exit ${res.code}) ${res.stderr}`);
   }
-  return { commitId: Number(c), dirty: d === "true" };
+  if (d === "true") {
+    return { dirty: true, commitId: known ? Number(c) : null };
+  }
+  if (d !== "false") {
+    throw new Error(`${rel}: the dirty attribute is ${JSON.stringify(d)}`);
+  }
+  return { dirty: false, commitId: Number(c) };
 }
 
 /** The contents of every conflict backup of `rel`, on the mount and in the runtime directory. */
@@ -216,6 +229,8 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
   /** The last commit id seen on a path while it had no pending local edit. */
   const lastClean = new Map<PathName, number>();
   let localVersions = 0;
+  /** Each local version that a rename found only in a conflict backup: it must stay there. */
+  const mustKeep: Array<{ p: PathName; text: string }> = [];
   /** Each closed local version, as `<path> <sha256>`, and how many times the test closed it. */
   const closed = new Map<string, number>();
   const close = (p: PathName, text: string) => {
@@ -283,14 +298,21 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
       // replaces it: the mount must still show it to the rename, or keep it in a backup after a
       // conflict.
       const was = expected.get(e.from);
-      if (
-        was?.local === true &&
-        source !== was.text &&
-        !(await backups(m, e.from)).includes(was.text)
-      ) {
-        throw new Error(
-          `${e.from}: the mount shows ${JSON.stringify(source)} before ${label}, not the local version ${JSON.stringify(was.text)}`,
-        );
+      if (was?.local === true && source !== was.text) {
+        if (!(await backups(m, e.from)).includes(was.text)) {
+          throw new Error(
+            `${e.from}: the mount shows ${JSON.stringify(source)} before ${label}, not the local version ${JSON.stringify(was.text)}`,
+          );
+        }
+        // The rename moves what the mount shows; the local version must stay in its backup.
+        mustKeep.push({ p: e.from, text: was.text });
+      }
+      if (was?.local === false && source !== was.text) {
+        // The mount has not caught up with the remote version: a rename now would make the
+        // model expect bytes that no rule explains, so the schedule skips it.
+        log.push(`${label}: skipped, ${e.from} has not caught up with its remote version`);
+        await observe(label);
+        continue;
       }
       const res = await m.h.sh('mv "$1/$2" "$1/$3"', m.env, [m.dir, e.from, e.to]);
       if (res.code !== 0) {
@@ -366,6 +388,11 @@ async function runSchedule(m: MountedWorkspace, n: number, events: ScheduleEvent
           `${p}: mount ${JSON.stringify(onMount)} and workspace ${JSON.stringify(inWorkspace)} differ`,
         );
       }
+    }
+  }
+  for (const { p, text } of mustKeep) {
+    if (!(await backups(m, p)).includes(text)) {
+      throw new Error(`${p}: the backup of ${JSON.stringify(text)} is gone at the end`);
     }
   }
   const { count: made, perVersion } = await mountCommits(m);
