@@ -3067,17 +3067,7 @@ impl WorkspaceStagingDaemon {
             }
         }
 
-        let saved_files: Vec<crate::SavedFile> = mutations
-            .iter()
-            .filter(|m| m.op != "delete")
-            .map(|m| crate::SavedFile {
-                path: m.path.clone(),
-                sha256: m.sha256.clone(),
-                byte_size: m.byte_size.unwrap_or(0),
-                mode: m.mode.unwrap_or(0o644),
-                symlink_target: m.symlink_target.clone(),
-            })
-            .collect();
+        let saved_files = saved_files_of(&mutations);
         let head_before_commit = self.head_commit_id();
         let turn_id = format!("mnt-{}", Uuid::new_v4());
         let outcome = self
@@ -4998,9 +4988,86 @@ fn extract_cas_conflict_path(err: &str) -> Option<String> {
     err_obj.get("path")?.as_str().map(ToString::to_string)
 }
 
+/// What a save tells the mount core: each written path with its content, and each path it
+/// removed (a delete, or the source of a rename that the same save does not write again).
+fn saved_files_of(mutations: &[RemoteMutation]) -> Vec<crate::SavedFile> {
+    let written: BTreeSet<&str> = mutations
+        .iter()
+        .filter(|m| m.op != "delete")
+        .map(|m| m.path.as_str())
+        .collect();
+    let removed = |path: &str| crate::SavedFile {
+        path: path.to_string(),
+        sha256: None,
+        byte_size: 0,
+        mode: 0,
+        symlink_target: None,
+        deleted: true,
+    };
+    let mut out = Vec::new();
+    for m in mutations {
+        if m.op == "delete" {
+            out.push(removed(&m.path));
+            continue;
+        }
+        if m.op == "rename"
+            && let Some(from) = m.from_path.as_deref()
+            && from != m.path
+            && !written.contains(from)
+        {
+            out.push(removed(from));
+        }
+        out.push(crate::SavedFile {
+            path: m.path.clone(),
+            sha256: m.sha256.clone(),
+            byte_size: m.byte_size.unwrap_or(0),
+            mode: m.mode.unwrap_or(0o644),
+            symlink_target: m.symlink_target.clone(),
+            deleted: false,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BFS-51 R9 (RR2 FND64): a save reports each delete and each rename source as removed,
+    /// except a source that the same save writes again.
+    #[test]
+    fn a_save_reports_deletes_and_rename_sources_as_removed() {
+        let m = |op: &str, path: &str, from: Option<&str>| RemoteMutation {
+            op: op.to_string(),
+            path: path.to_string(),
+            from_path: from.map(str::to_string),
+            sha256: (op != "delete").then(|| "ab".repeat(32)),
+            byte_size: Some(3),
+            mode: Some(0o644),
+            symlink_target: None,
+            check_expected: false,
+            expected_sha256: None,
+            check_source_expected: false,
+            source_expected_sha256: None,
+        };
+        let saved = saved_files_of(&[
+            m("delete", "d.txt", None),
+            m("rename", "b.txt", Some("a.txt")),
+            m("rename", "y.txt", Some("x.txt")),
+            m("write", "x.txt", None),
+        ]);
+        let view: Vec<(&str, bool)> = saved.iter().map(|f| (f.path.as_str(), f.deleted)).collect();
+        assert_eq!(
+            view,
+            vec![
+                ("d.txt", true),
+                ("a.txt", true),
+                ("b.txt", false),
+                ("y.txt", false),
+                ("x.txt", false)
+            ]
+        );
+    }
 
     #[test]
     fn confined_at_helpers_block_symlink_escape_and_shallow_dir_rename() {

@@ -96,7 +96,8 @@ pub struct MountVfsCore {
     next_fh: AtomicU64,
 }
 
-/// A file that a save of the mount wrote, as its mutation sent it.
+/// A file that a save of the mount wrote or removed, as its mutation sent it. `deleted` marks a
+/// delete, or the source path of a rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedFile {
     pub path: String,
@@ -104,6 +105,7 @@ pub struct SavedFile {
     pub byte_size: u64,
     pub mode: i32,
     pub symlink_target: Option<String>,
+    pub deleted: bool,
 }
 
 impl MountVfsCore {
@@ -261,9 +263,40 @@ impl MountVfsCore {
         let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
         for f in saved {
             let rel = normalize_mount_rel(&f.path);
+            if f.deleted {
+                // A node that a newer commit or a local edit owns stays.
+                if guard
+                    .files
+                    .get(&rel)
+                    .is_some_and(|n| !n.dirty && n.commit_id < commit_id)
+                {
+                    guard.files.remove(&rel);
+                }
+                continue;
+            }
+            let tier = if f.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
+                "inline"
+            } else {
+                "object"
+            };
             if let Some(node) = guard.files.get_mut(&rel) {
-                if node.commit_id < commit_id {
-                    node.commit_id = commit_id;
+                if node.commit_id >= commit_id {
+                    continue;
+                }
+                node.commit_id = commit_id;
+                if node.dirty {
+                    continue;
+                }
+                if let Some(sha256) = &f.sha256 {
+                    if &node.sha256 != sha256 {
+                        node.mtime_ns = now_ns.max(node.mtime_ns + 1_000_000);
+                        node.sha256 = sha256.clone();
+                    }
+                    node.byte_size = f.byte_size;
+                    node.mode = f.mode;
+                    node.symlink_target = f.symlink_target.clone();
+                    node.tier = tier.to_string();
+                    node.expected_sha256 = Some(sha256.clone());
                 }
                 continue;
             }
@@ -271,11 +304,6 @@ impl MountVfsCore {
                 continue;
             };
             ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
-            let tier = if f.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
-                "inline"
-            } else {
-                "object"
-            };
             guard.files.insert(
                 rel.clone(),
                 MountFileNode {
@@ -829,6 +857,7 @@ mod tests {
             byte_size: bytes.len() as u64,
             mode: 0o644,
             symlink_target: None,
+            deleted: false,
         };
         core.note_saved_files(&[saved("new/b.txt", b"fresh"), saved("a.txt", b"next")], 9);
         let read = |p: &str| match core.getxattr(p, "user.brainfs.commit_id", 64) {
@@ -842,6 +871,53 @@ mod tests {
         // An older commit never moves a node back.
         core.note_saved_files(&[saved("a.txt", b"next")], 4);
         assert_eq!(read("/a.txt"), "9");
+    }
+
+    /// BFS-51 R9 (RR2 FND63, FND64): a save of a known file gives its node the saved content
+    /// (size, tier, hash), and a saved delete or rename source removes the node.
+    #[test]
+    fn a_save_updates_the_node_content_and_removes_deleted_paths() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        core.seed_remote_file("/a.txt", &sha256_hex(b"x"), 1, 0o644, 3, 1000);
+        core.seed_remote_file("/gone.txt", &sha256_hex(b"g"), 1, 0o644, 3, 1000);
+        core.seed_remote_file("/old.txt", &sha256_hex(b"o"), 1, 0o644, 3, 1000);
+        let big = vec![7u8; 300_000];
+        let file = |path: &str, bytes: &[u8], deleted: bool| SavedFile {
+            path: path.to_string(),
+            sha256: (!deleted).then(|| sha256_hex(bytes)),
+            byte_size: bytes.len() as u64,
+            mode: 0o600,
+            symlink_target: None,
+            deleted,
+        };
+        core.note_saved_files(
+            &[
+                file("a.txt", &big, false),
+                file("gone.txt", b"", true),
+                file("old.txt", b"", true),
+                file("new.txt", b"o", false),
+            ],
+            9,
+        );
+        let a = core.stat_node("/a.txt").unwrap();
+        assert_eq!(a.sha256, sha256_hex(&big));
+        assert_eq!(
+            a.expected_sha256.as_deref(),
+            Some(sha256_hex(&big).as_str())
+        );
+        assert_eq!(
+            (a.byte_size, a.mode, a.tier.as_str()),
+            (300_000, 0o600, "object")
+        );
+        assert!(a.mtime_ns > 1000);
+        assert!(core.stat_node("/gone.txt").is_err());
+        assert!(core.stat_node("/old.txt").is_err());
+        assert_eq!(core.stat_node("/new.txt").unwrap().commit_id, 9);
+        // An older save neither removes nor rewrites a node that a newer commit holds.
+        core.note_saved_files(&[file("a.txt", b"x", false), file("new.txt", b"", true)], 4);
+        assert_eq!(core.stat_node("/a.txt").unwrap().byte_size, 300_000);
+        assert!(core.stat_node("/new.txt").is_ok());
     }
 
     struct CountingTestFetcher {
