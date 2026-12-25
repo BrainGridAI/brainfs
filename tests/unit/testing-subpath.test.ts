@@ -16,6 +16,7 @@ import {
   arbitraries,
   ModelMismatch,
   type Op,
+  PRELUDE_LENGTH,
   prelude,
   QUOTA_BYTES,
   runAgainstModel,
@@ -365,14 +366,15 @@ describe("BFS-51 AC21 regressions of the model runner", () => {
     ).rejects.toThrow("unrelated failure");
   });
 
-  it("BFS-51 AC21 maxOps: no run has more operations than maxOps, and maxOps 4 is refused", async () => {
+  it("BFS-51 AC21 maxOps: no run has more operations than maxOps, and a maxOps of the prelude length is refused", async () => {
     const runs = await fc.sample(arbitraries(fc, 6).opsArb, {
       seed: FV_NEXT.seed,
       numRuns: FV_NEXT.testingRuns,
     });
+    expect(runs).toHaveLength(FV_NEXT.testingRuns);
     expect(Math.max(...runs.map((r) => r.length))).toBeLessThanOrEqual(6);
     await expect(
-      runModel({ open: (id) => BrainFs.open({ workspaceId: id }), maxOps: 4 }),
+      runModel({ open: (id) => BrainFs.open({ workspaceId: id }), maxOps: PRELUDE_LENGTH }),
     ).rejects.toMatchObject({ code: "invalid_argument" });
   });
 
@@ -408,6 +410,9 @@ describe("BFS-51 AC21 regressions of the model runner", () => {
 /** An in-memory store whose turns drop their second writeFile and report it as done. */
 async function droppingStore(workspaceId: string): Promise<BrainFs> {
   const real = await BrainFs.open({ workspaceId, maxBytes: QUOTA_BYTES });
+  // The bug hits only after the first commit of the store, the commit of the fixed prelude: a
+  // failing run then needs generated operations, and shrinking has something to remove.
+  let commits = 0;
   const wrapTurn = (turn: BrainFsTurn) => {
     let writes = 0;
     return new Proxy(turn, {
@@ -415,8 +420,15 @@ async function droppingStore(workspaceId: string): Promise<BrainFs> {
         if (prop === "writeFile") {
           return async (...args: Parameters<BrainFsTurn["writeFile"]>) => {
             writes += 1;
-            if (writes === 2) return;
+            if (writes === 1 && commits > 0) return;
             return target.writeFile(...args);
+          };
+        }
+        if (prop === "commit") {
+          return async (...args: Parameters<BrainFsTurn["commit"]>) => {
+            const out = await target.commit(...args);
+            commits += 1;
+            return out;
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -440,7 +452,7 @@ describe("BFS-51 runModel", () => {
     const report = await runModel({
       open: droppingStore,
       seed: FV_NEXT.seed,
-      runs: 100,
+      runs: FV_NEXT.testingRuns,
       workspacePrefix: "kernos-drop",
     });
     expect(report.ok).toBe(false);
@@ -451,8 +463,14 @@ describe("BFS-51 runModel", () => {
     const failure = report.failure;
     expect(failure).toBeDefined();
     if (!failure) return;
-    // The shrunk run holds a turn with at least two writes, the one the wrapper drops.
-    expect(failure.ops.filter((op) => op.includes("write")).length).toBeGreaterThanOrEqual(2);
+    // The bug needs one write after the prelude commit and one read of it: the shrunk run is the
+    // prelude and those two operations, of one path, and nothing else.
+    expect(failure.ops).toHaveLength(PRELUDE_LENGTH + 2);
+    const [write, readBack] = failure.ops.slice(PRELUDE_LENGTH);
+    const pathOf = (op: string | undefined) => /\.(?:write|read)\(([^,)]+)/.exec(op ?? "")?.[1];
+    expect(write).toMatch(/\.write\(/);
+    expect(readBack).toMatch(/\.read\(/);
+    expect(pathOf(readBack)).toBe(pathOf(write));
     expect(failure.expected).toBeDefined();
     expect(failure.actual).toBeDefined();
     expect(failure.expected).not.toEqual(failure.actual);
@@ -461,7 +479,17 @@ describe("BFS-51 runModel", () => {
     };
     expect(failure.version).toBe(pkg.version);
     expect(failure.replay).toContain(`seed: ${FV_NEXT.seed}`);
-    expect(failure.replay).toMatch(/path: "[0-9:]+"/);
+    // The replay call runs the shrunk run again, and only it.
+    const path = /path: "([0-9:]+)"/.exec(failure.replay)?.[1];
+    expect(path).toBeDefined();
+    const again = await runModel({
+      open: droppingStore,
+      seed: FV_NEXT.seed,
+      path,
+      workspacePrefix: "kernos-drop-replay",
+    });
+    expect(again.ok).toBe(false);
+    expect(again.failure?.ops).toEqual(failure.ops);
   });
 });
 

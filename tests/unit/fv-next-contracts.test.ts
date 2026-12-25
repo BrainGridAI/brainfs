@@ -14,19 +14,90 @@ const K7 = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P11", "P13", 
 /** A link to a test file followed by a scenario id, in a cell of the guarantee table. */
 const PROOF = /\[`(tests\/[^`]+\.test\.ts)`\]\(\.\.\/\1\) `(BFS-\d+ AC[0-9]+(?:\.[0-9a-z]+)?)`/g;
 
-/** The `it` and `test` titles of a file, as written (a template keeps its `${...}` parts). */
+/**
+ * The source with each comment blanked out and the text of each string kept, so that a call in
+ * a comment is gone and the offsets stay. A `//` or `/*` inside a string is not a comment.
+ */
+function stripComments(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i] as string;
+    const next = source[i + 1];
+    if (c === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+    } else if (c === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end < 0 ? source.length : end + 2;
+      out += source.slice(i, stop).replace(/[^\n]/g, " ");
+      i = stop;
+    } else if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== c) {
+        j += source[j] === "\\" ? 2 : 1;
+      }
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** The index just past the `)` that closes the `(` at `open`, skipping strings. */
+function closeParen(source: string, open: number): number {
+  let depth = 0;
+  let i = open;
+  while (i < source.length) {
+    const c = source[i] as string;
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== c) {
+        j += source[j] === "\\" ? 2 : 1;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (c === "(") depth += 1;
+    if (c === ")") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return source.length;
+}
+
+/**
+ * The titles of the `it` and `test` calls that run, as written (a template keeps its `${...}`
+ * parts). A call in a comment, a `.skip` or `.todo` call, and a call inside `describe.skip` or
+ * `describe.todo` prove nothing; a conditional skip (`skipIf`, `runIf`) still runs.
+ */
 function testTitles(source: string): string[] {
+  const code = stripComments(source);
+  const skipped: [number, number][] = [];
+  for (const m of code.matchAll(/\bdescribe\.(?:skip|todo)\s*\(/g)) {
+    const open = (m.index ?? 0) + m[0].length - 1;
+    skipped.push([open, closeParen(code, open)]);
+  }
   const titles: string[] = [];
   const call =
-    /\b(?:it|test)(?:\.(?:each\([^)]*\)|skip|only|runIf\([^)]*\)|skipIf\([^)]*\)))?\(\s*(["'`])/g;
-  for (const m of source.matchAll(call)) {
+    /\b(?:it|test)(?:\.(?:each\([^)]*\)|only|runIf\([^)]*\)|skipIf\([^)]*\)))?\(\s*(["'`])/g;
+  for (const m of code.matchAll(call)) {
+    const at = m.index ?? 0;
+    if (skipped.some(([a, b]) => at > a && at < b)) continue;
     const quote = m[1] as string;
-    const start = (m.index ?? 0) + m[0].length;
+    const start = at + m[0].length;
     let end = start;
-    while (end < source.length && source[end] !== quote) {
-      end += source[end] === "\\" ? 2 : 1;
+    while (end < code.length && code[end] !== quote) {
+      end += code[end] === "\\" ? 2 : 1;
     }
-    titles.push(source.slice(start, end));
+    titles.push(code.slice(start, end));
   }
   return titles;
 }
@@ -76,15 +147,70 @@ describe("BFS-51 R12 the guarantees page", () => {
     ].join("\n");
     expect(testTitles(src)).toEqual(["BFS-1 AC1: one", `BFS-1 AC2.${n}: two`, "BFS-1 AC3: three"]);
   });
+
+  it("BFS-51 AC24 reader: a test in a comment, a skipped test and a skipped describe prove nothing", () => {
+    const src = [
+      '// it("BFS-1 AC1: removed", () => {});',
+      '/* it("BFS-1 AC2: in a block comment", () => {}); */',
+      'it.skip("BFS-1 AC3: skipped", () => {});',
+      'it.todo("BFS-1 AC4: todo");',
+      'describe.skip("off", () => { it("BFS-1 AC5: in a skipped describe", () => {}); });',
+      'const url = "https://example.test/x"; it("BFS-1 AC6: runs", () => {});',
+      'describe.skipIf(!on)("gated", () => { it("BFS-1 AC7: gated", () => {}); });',
+    ].join("\n");
+    expect(testTitles(src)).toEqual(["BFS-1 AC6: runs", "BFS-1 AC7: gated"]);
+  });
 });
 
-/** K2: the test files that run a counted runner, with the count names each one uses. */
-const COUNTED: Record<string, (keyof typeof FV_NEXT)[]> = {
-  "tests/integration/fault-runs.test.ts": ["faultRuns", "faultMaxOps", "seed"],
-  "tests/integration/sql-twins.test.ts": ["twinCases", "twinPairs", "seed"],
-  "tests/integration/posix.test.ts": ["fsxSeeds"],
-  "tests/integration/mount-schedules.test.ts": ["schedules", "scheduleMaxEvents", "seed"],
-  "tests/integration/testing-subpath.test.ts": ["testingRuns", "seed"],
+/** K2: the counts, as the plan gives them. FV_NEXT must hold exactly these. */
+const K2 = {
+  seed: 20261224,
+  faultRuns: 60,
+  faultMaxOps: 12,
+  twinCases: 100,
+  twinPairs: 3,
+  propertyCases: 256,
+  fsxSeeds: [20261224, 20261225, 20261226],
+  schedules: 20,
+  scheduleMaxEvents: 6,
+  testingRuns: 20,
+};
+
+/**
+ * K2: the test files that run a counted runner, the count names each one uses, and the
+ * assertion that checks the runs it made against its count.
+ */
+const COUNTED: Record<string, { names: (keyof typeof FV_NEXT)[]; executed: string[] }> = {
+  "tests/integration/fault-runs.test.ts": {
+    names: ["faultRuns", "faultMaxOps", "seed"],
+    executed: ["expect(details.numRuns).toBe(FV_NEXT.faultRuns)"],
+  },
+  "tests/integration/sql-twins.test.ts": {
+    names: ["twinCases", "twinPairs", "seed"],
+    executed: [
+      "expect(all).toHaveLength(FV_NEXT.twinCases)",
+      "expect(PAIRS).toHaveLength(FV_NEXT.twinPairs)",
+    ],
+  },
+  "tests/integration/posix.test.ts": {
+    names: ["fsxSeeds"],
+    executed: ["expect(ran).toBe(FV_NEXT.fsxSeeds.length)"],
+  },
+  "tests/integration/mount-schedules.test.ts": {
+    names: ["schedules", "scheduleMaxEvents", "seed"],
+    executed: ["expect(executed).toBe(FV_NEXT.schedules)"],
+  },
+  "tests/integration/testing-subpath.test.ts": {
+    names: ["testingRuns", "seed"],
+    executed: [
+      "expect(report.runs).toBe(FV_NEXT.testingRuns)",
+      "expect(report.workspaceIds).toHaveLength(FV_NEXT.testingRuns)",
+    ],
+  },
+  "tests/unit/testing-subpath.test.ts": {
+    names: ["testingRuns", "seed"],
+    executed: ["expect(runs).toHaveLength(FV_NEXT.testingRuns)"],
+  },
 };
 /** The Rust files of the proptest properties (AC14). */
 const PROPERTY_FILES = [
@@ -98,19 +224,21 @@ const COUNT_LITERAL =
 
 describe("BFS-51 R13 the run counts are pinned and executed", () => {
   it("BFS-51 AC25: each counted runner reads its count from fv-next-counts.ts and asserts the runs it made", () => {
-    for (const [rel, names] of Object.entries(COUNTED)) {
+    expect(FV_NEXT, "fv-next-counts.ts holds the counts of K2").toEqual(K2);
+    for (const [rel, { names, executed }] of Object.entries(COUNTED)) {
       const src = read(rel);
+      const code = stripComments(src);
       expect(src, `${rel} imports FV_NEXT`).toMatch(
         /import \{ FV_NEXT \} from "\.\.\/support\/fv-next-counts\.js";/,
       );
       for (const name of names) {
-        expect(src, `${rel} reads FV_NEXT.${name}`).toContain(`FV_NEXT.${name}`);
+        expect(code, `${rel} reads FV_NEXT.${name}`).toContain(`FV_NEXT.${name}`);
       }
       const literal = src.split("\n").find((l) => COUNT_LITERAL.test(l));
       expect(literal, `${rel} writes a run count as a number`).toBeUndefined();
-      expect(src, `${rel} asserts the executed runs against FV_NEXT`).toMatch(
-        /\.(?:toBe|toHaveLength)\(FV_NEXT\.(?:[a-zA-Z]+)(?:\.length)?\)/,
-      );
+      for (const assertion of executed) {
+        expect(code, `${rel} asserts its executed runs: ${assertion}`).toContain(assertion);
+      }
     }
     for (const rel of PROPERTY_FILES) {
       const src = read(rel);
