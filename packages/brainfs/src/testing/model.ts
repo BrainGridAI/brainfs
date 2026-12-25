@@ -150,7 +150,11 @@ export function prelude(nested: boolean): Op[] {
 }
 
 /** The generator of the BFS-44 model runs: `opArb` is one operation, `opsArb` a run. */
-export function arbitraries(fc: FC): {
+export function arbitraries(
+  fc: FC,
+  /** The most operations in one run, the prelude included. */
+  maxOps: number = MAX_OPS,
+): {
   opArb: FastCheck.Arbitrary<Op>;
   opsArb: FastCheck.Arbitrary<Op[]>;
 } {
@@ -222,7 +226,7 @@ export function arbitraries(fc: FC): {
   const opsArb = fc
     .tuple(
       fc.constantFrom(false, false, true),
-      fc.array(opArb, { minLength: 1, maxLength: MAX_OPS - PRELUDE_LENGTH }),
+      fc.array(opArb, { minLength: 1, maxLength: Math.max(1, maxOps - PRELUDE_LENGTH) }),
     )
     .map(([nested, ops]) => [...prelude(nested), ...ops]);
   return { opArb, opsArb };
@@ -1106,7 +1110,9 @@ export async function runAgainstModel(
       try {
         await fs.gcBlobs({ retainCommits: 0 });
       } catch (err) {
-        if (!op.fault) throw err;
+        // Only the armed fault is accepted: the error must come from the injected delete.
+        const message = err instanceof Error ? err.message : String(err);
+        if (!op.fault || !message.includes(`injected fault ${op.fault}`)) throw err;
       } finally {
         if (op.fault) opts.disarm?.();
       }
@@ -1133,7 +1139,9 @@ export async function runAgainstModel(
         let first: string | null = null;
         try {
           first = await codeOf(() => attempt(t.real));
-        } catch {
+        } catch (err) {
+          // A difference from the model is a failure, never an unknown outcome.
+          if (err instanceof ModelMismatch) throw err;
           first = null;
         } finally {
           opts.disarm?.();
@@ -1149,7 +1157,8 @@ export async function runAgainstModel(
           let replayed: string | null;
           try {
             replayed = await codeOf(() => attempt(t.real));
-          } catch {
+          } catch (err) {
+            if (err instanceof ModelMismatch) throw err;
             replayed = null;
           }
           if (replayed === "storage_error") replayed = null;
@@ -1195,16 +1204,26 @@ export async function runAgainstModel(
     if (listed.join("\n") !== wanted.join("\n")) {
       fail(
         `committed files: the model has [${wanted.join(", ")}], the store has [${listed.join(", ")}]`,
+        wanted.join("\n"),
+        listed.join("\n"),
       );
     }
     const stat = await fs.stat();
     if (stat.usedBytes !== server.usedBytes) {
-      fail(`usedBytes: the model has ${server.usedBytes}, the store has ${stat.usedBytes}`);
+      fail(
+        `usedBytes: the model has ${server.usedBytes}, the store has ${stat.usedBytes}`,
+        String(server.usedBytes),
+        String(stat.usedBytes),
+      );
     }
     // RR3 FND28: the stored head is the commit the model's head maps to.
     const head = realIdOf.get(server.head);
     if (stat.headCommitId !== head) {
-      fail(`headCommitId: the model's head maps to ${head}, the store has ${stat.headCommitId}`);
+      fail(
+        `headCommitId: the model's head maps to ${head}, the store has ${stat.headCommitId}`,
+        String(head),
+        String(stat.headCommitId),
+      );
     }
     // RR1 FND10: the bytes of every regular file, after every operation, in one read.
     const regular = [...server.files].filter(([, f]) => f.symlink === null);
@@ -1214,6 +1233,8 @@ export async function runAgainstModel(
       if (bytes !== f.content) {
         fail(
           `content of ${p}: the model has ${JSON.stringify(f.content)}, the store has ${JSON.stringify(bytes)}`,
+          f.content,
+          bytes === undefined ? "(no file)" : bytes,
         );
       }
     });

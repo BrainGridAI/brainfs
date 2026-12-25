@@ -1,10 +1,13 @@
 import { createRequire } from "node:module";
 import { type BrainFs, BrainFsSdkError, loadNativeModule, unwrapNativeError } from "../index.js";
 import {
+  arbitraries,
   checkProperty,
   type FC,
+  MAX_OPS,
   ModelMismatch,
   type Op,
+  PRELUDE_LENGTH,
   QUOTA_BYTES,
   runAgainstModel,
   showOp,
@@ -78,6 +81,13 @@ async function loadFastCheck(): Promise<FC> {
 export async function runModel(opts: RunModelOptions): Promise<ModelReport> {
   const fc = await loadFastCheck();
   const seed = opts.seed ?? 20261224;
+  const maxOps = opts.maxOps ?? MAX_OPS;
+  if (!Number.isInteger(maxOps) || maxOps <= PRELUDE_LENGTH) {
+    throw new BrainFsSdkError(
+      "invalid_argument",
+      `runModel maxOps must be an integer above ${PRELUDE_LENGTH}, the operations every run starts with`,
+    );
+  }
   const prefix = opts.workspacePrefix ?? "brainfs-model";
   const workspaceIds: string[] = [];
   const details = await checkProperty(
@@ -94,6 +104,7 @@ export async function runModel(opts: RunModelOptions): Promise<ModelReport> {
       numRuns: opts.runs ?? 100,
       ...(opts.path === undefined ? {} : { path: opts.path }),
     },
+    arbitraries(fc, maxOps).opsArb,
   );
   const report: ModelReport = { ok: !details.failed, runs: details.numRuns, seed, workspaceIds };
   if (details.failed) {
@@ -127,7 +138,10 @@ export async function fsck(opts: {
   databaseUrl: string;
   workspaceId: string;
 }): Promise<FsckReport> {
-  const keys = Object.keys(opts ?? {});
+  if (opts === null || typeof opts !== "object") {
+    throw new BrainFsSdkError("invalid_argument", "fsck needs { databaseUrl, workspaceId }");
+  }
+  const keys = Object.keys(opts);
   const extra = keys.filter((k) => k !== "databaseUrl" && k !== "workspaceId");
   if (extra.length > 0) {
     throw new BrainFsSdkError(

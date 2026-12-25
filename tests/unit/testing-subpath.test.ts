@@ -5,12 +5,22 @@ import { BrainFs, type BrainFsTurn } from "@braingrid/brainfs";
 import {
   checkHistory,
   faultyDbAdapter,
+  fsck,
   type HistoryEvent,
   recordHistory,
   runModel,
 } from "@braingrid/brainfs/testing";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { QUOTA_BYTES, sha256Hex } from "../../packages/brainfs/dist/testing/model.js";
+import {
+  arbitraries,
+  ModelMismatch,
+  type Op,
+  prelude,
+  QUOTA_BYTES,
+  runAgainstModel,
+  sha256Hex,
+} from "../../packages/brainfs/dist/testing/model.js";
 import { FV_NEXT } from "../support/fv-next-counts.js";
 
 // BFS-51 R10, R11: the testing subpath on the in-memory store. The Postgres runs, fsck and the
@@ -275,6 +285,123 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
   });
 });
 
+/** An in-memory store whose turns and handle pass through `edit`. */
+async function editedStore(
+  workspaceId: string,
+  edit: {
+    /** Edits the commit reply of the turns of this session only. */
+    session?: string;
+    commit?: (out: Record<string, unknown>) => Record<string, unknown>;
+    gc?: () => never;
+  },
+): Promise<BrainFs> {
+  const real = await BrainFs.open({ workspaceId, maxBytes: QUOTA_BYTES });
+  return new Proxy(real, {
+    get(target, prop) {
+      if (prop === "beginTurn") {
+        return (...args: Parameters<BrainFs["beginTurn"]>) => {
+          const turn = target.beginTurn(...args);
+          return new Proxy(turn, {
+            get(t, p) {
+              if (p === "commit" && edit.commit && args[0].sessionId === edit.session) {
+                const commitEdit = edit.commit;
+                return async (...a: Parameters<BrainFsTurn["commit"]>) =>
+                  commitEdit((await t.commit(...a)) as unknown as Record<string, unknown>);
+              }
+              const v = Reflect.get(t, p, t);
+              return typeof v === "function" ? v.bind(t) : v;
+            },
+          });
+        };
+      }
+      if (prop === "gcBlobs" && edit.gc) return edit.gc;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+// BFS-51 RR1 FND22 to FND25, FND29: the runner keeps model differences, accepts only the armed
+// fault, honors maxOps, reports both states, and checks the fsck arguments.
+describe("BFS-51 AC21 regressions of the model runner", () => {
+  const write: Op = { kind: "write", session: 0, path: "x", content: "xx", expect: "none" };
+
+  it("BFS-51 AC21 fault: a wrong commit reply while a fault is armed is a difference", async () => {
+    const fs = await editedStore("kernos-fnd22", {
+      session: "s0",
+      commit: (out) => ({ ...out, parentCommitId: 99 }),
+    });
+    const ops: Op[] = [
+      ...prelude(false),
+      write,
+      { kind: "commit", session: 0, fault: "object:put" },
+    ];
+    await expect(
+      runAgainstModel(fs, ops, {
+        maxBytes: QUOTA_BYTES,
+        arm: () => undefined,
+        disarm: () => undefined,
+        committed: async () => 2,
+      }),
+    ).rejects.toBeInstanceOf(ModelMismatch);
+  });
+
+  it("BFS-51 AC21 gc: an armed gc accepts only the injected delete", async () => {
+    const fs = await editedStore("kernos-fnd23", {
+      gc: () => {
+        throw new Error("unrelated failure");
+      },
+    });
+    const ops: Op[] = [...prelude(false), { kind: "gc", session: 0, fault: "object:delete" }];
+    await expect(
+      runAgainstModel(fs, ops, {
+        maxBytes: QUOTA_BYTES,
+        arm: () => undefined,
+        disarm: () => undefined,
+      }),
+    ).rejects.toThrow("unrelated failure");
+  });
+
+  it("BFS-51 AC21 maxOps: no run has more operations than maxOps, and maxOps 4 is refused", async () => {
+    const runs = await fc.sample(arbitraries(fc, 6).opsArb, {
+      seed: FV_NEXT.seed,
+      numRuns: FV_NEXT.testingRuns,
+    });
+    expect(Math.max(...runs.map((r) => r.length))).toBeLessThanOrEqual(6);
+    await expect(
+      runModel({ open: (id) => BrainFs.open({ workspaceId: id }), maxOps: 4 }),
+    ).rejects.toMatchObject({ code: "invalid_argument" });
+  });
+
+  it("BFS-51 AC21 state: a content difference reports the model's and the store's bytes", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos-fnd25", maxBytes: QUOTA_BYTES });
+    const lying = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "readFiles") {
+          return async (paths: string[]) => paths.map(() => Buffer.from("oops"));
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const err = await runAgainstModel(lying, prelude(false), { maxBytes: QUOTA_BYTES }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ModelMismatch);
+    expect((err as ModelMismatch).expected).toBe("p".repeat(8));
+    expect((err as ModelMismatch).actual).toBe("oops");
+  });
+
+  it("BFS-51 AC21 fsck: no options and null options are refused with invalid_argument", async () => {
+    await expect((fsck as (o?: unknown) => Promise<unknown>)()).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    await expect((fsck as (o?: unknown) => Promise<unknown>)(null)).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+  });
+});
+
 /** An in-memory store whose turns drop their second writeFile and report it as done. */
 async function droppingStore(workspaceId: string): Promise<BrainFs> {
   const real = await BrainFs.open({ workspaceId, maxBytes: QUOTA_BYTES });
@@ -380,7 +507,8 @@ describe("BFS-51 the package keeps zero runtime dependencies", () => {
       exports: Record<string, unknown>;
     };
     expect(pkg.dependencies ?? {}).toEqual({});
-    expect(pkg.peerDependencies?.["fast-check"]).toBeDefined();
+    // RR1 FND26: checkProperty needs the plugin API of fast-check 4.10.0.
+    expect(pkg.peerDependencies?.["fast-check"]).toBe(">=4.10.0");
     expect(pkg.peerDependenciesMeta?.["fast-check"]?.optional).toBe(true);
     expect(Object.keys(pkg.exports).sort()).toEqual([".", "./ai", "./gateway", "./testing"]);
   });

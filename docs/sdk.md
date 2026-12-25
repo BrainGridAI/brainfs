@@ -416,7 +416,7 @@ exports work without it.
 
 | Export | What it does |
 |---|---|
-| `runModel({ open, runs?, seed?, maxOps?, path? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. |
+| `runModel({ open, runs?, seed?, maxOps?, path? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. `maxOps` (default 40) is the most operations in one run, the 4 that start every run included. |
 | `recordHistory(fs)` | Wraps a handle. Each `readFile`, `writeFile`, `deleteFile`, `renameFile`, `writeSymlink`, `checkpoint` and `commit` on it and on its turns becomes one event, with its start (`seq`) and end (`done`) on one counter. A `readFiles` call becomes one read event per path, all with the start and end of the call. |
 | `checkHistory(events)` | Reports a lost write: a read that started after a write was acknowledged and returns an older version. A read that overlaps the acknowledgement may see either version. An acknowledged write that no read sees is listed as `unread`. |
 | `faultyDbAdapter(inner, plan)` | Wraps a `dbAdapter`: `commit:before` fails the commit before it is sent, `commit:reply` runs it and loses the reply, `commit:socket` closes the socket after the statement is written (needs a `pg.Pool`). |
