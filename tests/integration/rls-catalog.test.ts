@@ -105,7 +105,10 @@ function callSql(e: ProbeEntry): string {
 }
 
 /** R7: every failure of the catalog check, each naming its object. */
-async function catalogCheck(c: pg.ClientBase): Promise<{ failures: string[]; verdicts: string[] }> {
+async function catalogCheck(
+  c: pg.ClientBase,
+  probes: readonly ProbeEntry[] = PROBES,
+): Promise<{ failures: string[]; verdicts: string[] }> {
   const failures: string[] = [];
   const verdicts: string[] = [];
   const bypass =
@@ -163,7 +166,21 @@ async function catalogCheck(c: pg.ClientBase): Promise<{ failures: string[]; ver
         AND p.proname LIKE 'app\\_%' ORDER BY 2, 3`)
   ).rows;
   const key = (name: string, args: string) => `${name}(${args})`;
-  const entries = new Map(PROBES.map((e) => [key(e.name, e.args), e]));
+  // One entry per function: a second entry of one signature is a failure, not a lost key.
+  const entries = new Map<string, ProbeEntry>();
+  for (const e of probes) {
+    const k = key(e.name, e.args);
+    if (entries.has(k)) failures.push(`${k}: two entries in rls-probes.ts`);
+    else entries.set(k, e);
+  }
+  /** Every function of the schema, so a callee of any name is followed (R8). */
+  const schemaFns = new Set(
+    (
+      await c.query(
+        "SELECT DISTINCT p.proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
+      )
+    ).rows.map((r) => r.proname as string),
+  );
   const seen = new Set<string>();
   for (const f of fns) {
     const k = key(f.proname, f.args);
@@ -179,7 +196,7 @@ async function catalogCheck(c: pg.ClientBase): Promise<{ failures: string[]; ver
       );
     }
     if (e.kind === "global") {
-      const why = await touchesTenant(c, f.proname, tenantNames, new Set());
+      const why = await touchesTenant(c, f.proname, tenantNames, schemaFns, new Set());
       if (why) failures.push(`${k}: global, but ${why}`);
     }
   }
@@ -189,35 +206,58 @@ async function catalogCheck(c: pg.ClientBase): Promise<{ failures: string[]; ver
   return { failures, verdicts };
 }
 
-/** Functions that name tenant tables only to read their flags in pg_class, never their rows. */
+/**
+ * Functions that name tenant tables only to read their flags in pg_class, never their rows. The
+ * exemption covers the table names only: such a function may not read or write a tenant table
+ * (FROM, JOIN, INTO, UPDATE, TABLE, USING), and its callees are checked as any other.
+ */
 const CATALOG_ONLY: Record<string, string> = {
   _brainfs_assert_rls_consistent: "reads relrowsecurity of the tenant tables in pg_class",
 };
 
-/** R8: why the function touches a tenant table, through its definition or a function it calls. */
+/** A read or a write of the rows of `table` in SQL text. */
+const rowAccess = (table: string) =>
+  new RegExp(
+    `\\b(?:FROM|JOIN|INTO|UPDATE|TABLE|USING)\\s+(?:ONLY\\s+)?(?:[a-z_]+\\.)?${table}\\b`,
+    "i",
+  );
+
+/**
+ * R8: why the function touches a tenant table, through its definition or any function of the
+ * schema that it calls, whatever the callee's name.
+ */
 async function touchesTenant(
   c: pg.ClientBase,
   name: string,
   tenant: string[],
+  schemaFns: Set<string>,
   visited: Set<string>,
 ): Promise<string | null> {
-  if (visited.has(name) || CATALOG_ONLY[name]) return null;
+  if (visited.has(name)) return null;
   visited.add(name);
   const defs = (
     await c.query(
-      "SELECT pg_get_functiondef(p.oid) AS d FROM pg_proc p WHERE p.proname = $1 AND p.prokind = 'f'",
+      `SELECT pg_get_functiondef(p.oid) AS d FROM pg_proc p
+        WHERE p.proname = $1 AND p.prokind = 'f' AND p.pronamespace = current_schema()::regnamespace`,
       [name],
     )
   ).rows.map((r) => r.d as string);
+  const catalogOnly = CATALOG_ONLY[name] !== undefined;
   for (const d of defs) {
-    const table = tenant.find((t) => new RegExp(`\\b${t}\\b`).test(d));
-    if (table) return `${name} names the tenant table ${table}`;
+    const table = catalogOnly
+      ? tenant.find((t) => rowAccess(t).test(d))
+      : tenant.find((t) => new RegExp(`\\b${t}\\b`).test(d));
+    if (table) {
+      return `${name} ${catalogOnly ? "reads or writes" : "names"} the tenant table ${table}`;
+    }
     const called = new Set(
-      [...d.matchAll(/\b(app_[a-z0-9_]+|_brainfs_[a-z0-9_]+)\s*\(/g)].map((m) => m[1] as string),
+      [...d.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/gi)]
+        .map((m) => (m[1] as string).toLowerCase())
+        .filter((n) => schemaFns.has(n)),
     );
     for (const callee of called) {
       if (callee === name) continue;
-      const why = await touchesTenant(c, callee, tenant, visited);
+      const why = await touchesTenant(c, callee, tenant, schemaFns, visited);
       if (why) return `it calls ${callee}: ${why}`;
     }
   }
@@ -418,7 +458,8 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
     expect(failures, failures.join("\n")).toEqual([]);
   });
 
-  const AC15: Array<{ label: string; ddl: string; name: string }> = [
+  const glob = PROBES.find((p) => p.name === "app_glob_matches") as ProbeEntry;
+  const AC15: Array<{ label: string; ddl: string; name: string; probes?: ProbeEntry[] }> = [
     {
       label: "a table kernos_extra with a workspace_id column and no RLS",
       ddl: "CREATE TABLE kernos_extra (workspace_id text)",
@@ -444,6 +485,28 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
       ddl: "CREATE POLICY kernos_open ON fs_files AS PERMISSIVE USING (true)",
       name: "fs_files",
     },
+    {
+      label: "a global app_glob_matches that calls kernos_read_all, which reads fs_files",
+      ddl: [
+        "CREATE FUNCTION kernos_read_all() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM fs_files'",
+        "CREATE OR REPLACE FUNCTION app_glob_matches(p_pattern text, p_abs_path text) RETURNS boolean LANGUAGE sql AS 'SELECT kernos_read_all() > 0'",
+      ].join(";\n"),
+      name: "app_glob_matches",
+    },
+    {
+      label: "a catalog-only _brainfs_assert_rls_consistent that reads the rows of fs_files",
+      ddl: [
+        "CREATE OR REPLACE FUNCTION _brainfs_assert_rls_consistent() RETURNS boolean LANGUAGE sql AS 'SELECT EXISTS (SELECT 1 FROM fs_files)'",
+        "CREATE OR REPLACE FUNCTION app_glob_matches(p_pattern text, p_abs_path text) RETURNS boolean LANGUAGE sql AS 'SELECT _brainfs_assert_rls_consistent()'",
+      ].join(";\n"),
+      name: "app_glob_matches",
+    },
+    {
+      label: "two probe entries of app_glob_matches",
+      ddl: "SELECT 1",
+      name: "app_glob_matches",
+      probes: [...PROBES, glob],
+    },
   ];
   for (const [i, row] of AC15.entries()) {
     it(`BFS-51 AC15.${i + 1}: the check fails on ${row.label}`, async () => {
@@ -451,7 +514,7 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
         await c.query("BEGIN");
         try {
           await c.query(row.ddl);
-          return (await catalogCheck(c)).failures;
+          return (await catalogCheck(c, row.probes)).failures;
         } finally {
           await c.query("ROLLBACK");
         }
@@ -498,7 +561,7 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
         if (leaked.length > 0)
           problems.push(`${e.name}: returned rows of kernos-b (${leaked.join(", ")})`);
       }
-      const control = await callAsApp(e, e.call(rows.a.ws, rows.a));
+      const control = await callAsApp(e, (e.controlCall ?? e.call)(rows.a.ws, rows.a));
       if (e.controlRefusal) {
         if (!e.controlRefusal.test(control.error ?? "")) {
           problems.push(
@@ -538,9 +601,16 @@ describe("BFS-51 R7 and R8 the RLS catalog check and probes", () => {
           AND c.relkind IN ('r','p') AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid
           AND a.attname = 'workspace_id' AND NOT a.attisdropped)`)
       ).rows.map((r) => r.relname as string);
+      const schemaFns = new Set(
+        (
+          await c.query(
+            "SELECT DISTINCT p.proname FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace",
+          )
+        ).rows.map((r) => r.proname as string),
+      );
       const out: string[] = [];
       for (const e of global) {
-        const why = await touchesTenant(c, e.name, tenant, new Set());
+        const why = await touchesTenant(c, e.name, tenant, schemaFns, new Set());
         if (why) out.push(`${e.name}: ${why}`);
       }
       return out;

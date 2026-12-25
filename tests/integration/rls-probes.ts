@@ -48,6 +48,11 @@ export interface ProbeEntry {
    * may execute but that refuses it whatever the rows (the reason is on the entry).
    */
   controlRefusal?: RegExp;
+  /**
+   * scoped: the control call with A's rows, when it needs other arguments than `call` gives
+   * (for example an object-tier blob that A's inline fixture does not hold).
+   */
+  controlCall?: (ws: string, a: Rows) => unknown[];
 }
 
 /** A 1536-dimension embedding, as text. */
@@ -358,8 +363,9 @@ export const PROBES: ProbeEntry[] = [
     call: (ws, r) => [ws, r.sha, r.size, "probe-key"],
     refusal: BLOB_REFUSAL,
     success: noError,
-    // A's blob is inline: the rotation reaches its fs_blobs row and the tier check refuses it.
-    controlRefusal: /^23514 .*fs_blobs_tier_check/,
+    // A's fixture blob is inline, so the control rotates an object-tier digest of its own: the
+    // rotation writes its fs_blobs row with no error.
+    controlCall: (ws) => [ws, "c0".repeat(32), OBJECT_SIZE, "probe-key-object"],
   },
   {
     name: "app_search_fts",
