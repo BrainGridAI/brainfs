@@ -390,6 +390,8 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
     };
     const db = faultyDbAdapter(pool, plan);
     await expect(commit(db)).resolves.toEqual({ rows: [{ ok: 1 }] });
+    expect(log).toContain("pause");
+    expect(log).toContain("query");
     expect(log.indexOf("pause")).toBeLessThan(log.indexOf("query"));
     expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
   });
@@ -409,6 +411,8 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
     await expect(commit(faultyDbAdapter(pool, plan))).rejects.toMatchObject({
       point: "commit:socket",
     });
+    expect(log).toContain("destroy");
+    expect(log).toContain("reply");
     expect(log.indexOf("destroy")).toBeLessThan(log.indexOf("reply"));
     expect(plan.injected?.["commit:socket"]).toBe(1);
   });
@@ -502,6 +506,22 @@ describe("BFS-51 AC21 regressions of the model runner", () => {
     ).rejects.toBeInstanceOf(ModelMismatch);
   });
 
+  it("BFS-51 AC21 states: a wrong commit parent names the expected and the actual parent", async () => {
+    const fs = await editedStore("kernos-fnd76", {
+      session: "s0",
+      commit: (out) => ({ ...out, parentCommitId: 99 }),
+    });
+    const ops: Op[] = [...prelude(false), write, { kind: "commit", session: 0 }];
+    const err = await runAgainstModel(fs, ops, { maxBytes: QUOTA_BYTES }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ModelMismatch);
+    const mismatch = err as ModelMismatch;
+    expect(mismatch.expected).toMatch(/^parent \d+$/);
+    expect(mismatch.actual).toBe("parent 99");
+  });
+
   it("BFS-51 AC21 gc: an armed gc accepts only the injected delete", async () => {
     const fs = await editedStore("kernos-fnd23", {
       gc: () => {
@@ -559,8 +579,11 @@ describe("BFS-51 AC21 regressions of the model runner", () => {
   });
 });
 
-/** An in-memory store whose turns drop their second writeFile and report it as done. */
-async function droppingStore(workspaceId: string): Promise<BrainFs> {
+/**
+ * An in-memory store whose turns, after the first commit, drop one writeFile (the first, or with
+ * `which: 2` the second) and report it as done.
+ */
+async function droppingStore(workspaceId: string, which: 1 | 2 = 1): Promise<BrainFs> {
   const real = await BrainFs.open({ workspaceId, maxBytes: QUOTA_BYTES });
   // The bug hits only after the first commit of the store, the commit of the fixed prelude: a
   // failing run then needs generated operations, and shrinking has something to remove.
@@ -572,7 +595,7 @@ async function droppingStore(workspaceId: string): Promise<BrainFs> {
         if (prop === "writeFile") {
           return async (...args: Parameters<BrainFsTurn["writeFile"]>) => {
             writes += 1;
-            if (writes === 1 && commits > 0) return;
+            if (writes === which && commits > 0) return;
             return target.writeFile(...args);
           };
         }
@@ -655,6 +678,7 @@ describe("BFS-51 runModel", () => {
     const failure = report.failure;
     expect(failure?.replay).toContain(`maxOps: ${PRELUDE_LENGTH + 4},`);
     const path = /path: "([0-9:]+)"/.exec(failure?.replay ?? "")?.[1];
+    expect(path).toBeDefined();
     const again = await runModel({
       open: droppingStore,
       seed: FV_NEXT.seed,
@@ -663,6 +687,22 @@ describe("BFS-51 runModel", () => {
       workspacePrefix: "kernos-drop-max-replay",
     });
     expect(again.failure?.ops).toEqual(failure?.ops);
+  });
+
+  it("BFS-51 AC21 second write: a store that drops the second write of a turn fails the run", async () => {
+    const report = await runModel({
+      open: (id) => droppingStore(id, 2),
+      seed: FV_NEXT.seed,
+      // Two writes in one turn after the prelude are rarer than one: at this seed, run 32 is
+      // the first to find the loss, so this case runs ten times the K2 count.
+      runs: FV_NEXT.testingRuns * 10,
+      workspacePrefix: "kernos-drop-second",
+    });
+    expect(report.ok).toBe(false);
+    const ops = report.failure?.ops.slice(PRELUDE_LENGTH) ?? [];
+    // The loss needs two writes after the prelude commit; a read or the commit then shows it.
+    expect(ops.filter((op) => /\.write\(/.test(op)).length).toBeGreaterThanOrEqual(2);
+    expect(report.failure?.expected).not.toEqual(report.failure?.actual);
   });
 });
 

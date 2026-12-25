@@ -968,7 +968,8 @@ export async function runAgainstModel(
   const claims: Array<{ realId: string; modelId: number; session: string }> = [];
   let turnNo = 0;
   const trace: string[] = [];
-  const fail = (what: string, expected?: string, actual?: string): never => {
+  // RR2 FND76: every mismatch names both states, so a failure report can compare them.
+  const fail = (what: string, expected: string, actual: string): never => {
     throw new ModelMismatch(
       `${what}\n  operations: ${trace.join("; ")}`,
       trace.length,
@@ -990,23 +991,35 @@ export async function runAgainstModel(
     const seen = realIdOf.get(want.commitId);
     if (seen === undefined) {
       if (out.commitId <= newestReal || [...realIdOf.values()].includes(out.commitId)) {
-        fail(`${showOp(op)}: ${what} returned commit id ${out.commitId}, not a new one`);
+        fail(
+          `${showOp(op)}: ${what} returned commit id ${out.commitId}, not a new one`,
+          `a commit id above ${newestReal}`,
+          `commit id ${out.commitId}`,
+        );
       }
       realIdOf.set(want.commitId, out.commitId);
       newestReal = out.commitId;
     } else if (seen !== out.commitId) {
       fail(
         `${showOp(op)}: ${what} returned commit id ${out.commitId}, the model's id maps to ${seen}`,
+        `commit id ${seen}`,
+        `commit id ${out.commitId}`,
       );
     }
     if (out.headCommitId !== out.commitId) {
-      fail(`${showOp(op)}: ${what} returned head ${out.headCommitId} and commit ${out.commitId}`);
+      fail(
+        `${showOp(op)}: ${what} returned head ${out.headCommitId} and commit ${out.commitId}`,
+        `head ${out.commitId}`,
+        `head ${out.headCommitId}`,
+      );
     }
     // RR3 FND28: the parent maps too, the empty workspace's 0 included.
     const parent = realIdOf.get(want.parentCommitId);
     if (out.parentCommitId !== parent) {
       fail(
         `${showOp(op)}: ${what} returned parent ${out.parentCommitId}, the model's maps to ${parent}`,
+        `parent ${parent}`,
+        `parent ${out.parentCommitId}`,
       );
     }
   };
@@ -1108,7 +1121,11 @@ export async function runAgainstModel(
         // RR3 FND29: a new claim gets an id no earlier claim had.
         for (const c of made) {
           if (claims.some((held) => held.realId === c.claimId)) {
-            fail(`${showOp(op)}: claim id ${c.claimId} was already given to an earlier claim`);
+            fail(
+              `${showOp(op)}: claim id ${c.claimId} was already given to an earlier claim`,
+              "a new claim id",
+              `claim id ${c.claimId}`,
+            );
           }
         }
         if (want.claim && made[0]) {
@@ -1213,6 +1230,8 @@ export async function runAgainstModel(
               if (!("commitId" in want)) {
                 return fail(
                   `${showOp(op)}: a hidden commit landed, the model refuses it with ${want.code}`,
+                  want.code,
+                  `commit ${landed}`,
                 );
               }
               realIdOf.set(want.commitId, landed);
@@ -1272,7 +1291,13 @@ export async function runAgainstModel(
   }
 
   const broken = opts.audit ? await opts.audit() : [];
-  if (broken.length > 0) fail(`fsck found broken invariants:\n  ${broken.join("\n  ")}`);
+  if (broken.length > 0) {
+    fail(
+      `fsck found broken invariants:\n  ${broken.join("\n  ")}`,
+      "no broken invariant",
+      broken.join("\n"),
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
