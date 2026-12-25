@@ -68,6 +68,9 @@ pub const MIGRATIONS: &[Migration] = &[
         present_probe: "to_regprocedure('app_enter_workspace(text)') IS NOT NULL"),
     migration!("20261224160822_path_tombstones", search_only: false,
         present_probe: "to_regclass('fs_path_tombstones') IS NOT NULL"),
+    // CREATE OR REPLACE of one function: applying it again is safe, so no probe marks it present.
+    migration!("20261224165141_twin_glob_and_symlink", search_only: false,
+        present_probe: "false"),
 ];
 
 /// The migrations a host applies, in order.

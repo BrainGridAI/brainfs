@@ -454,3 +454,129 @@ pub fn extract_bearer_token(headers: &http::HeaderMap) -> Result<String, Gateway
     }
     Ok(trimmed.to_string())
 }
+
+/// BFS-51 R6: properties of the token code over generated input.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use brainfs_core::store::MemoryStore;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, RngSeed};
+
+    /// K2: the cases of each property; tests/unit/fv-next-contracts.test.ts pins this number.
+    const PROPERTY_CASES: u32 = 256;
+    const SECRET: &[u8] = b"bfs51-property-signing-secret-0123456789";
+    /// A fixed clock, so a token never expires during a run.
+    const NOW: i64 = 1_798_000_000;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: PROPERTY_CASES,
+            rng_seed: RngSeed::Fixed(20261224),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn mint(
+        workspace_id: &str,
+        read_roots: Option<Vec<String>>,
+        write_rules: Option<WriteRules>,
+    ) -> MintedSessionTokens {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        let store = MemoryStore::new();
+        rt.block_on(mint_session_tokens(
+            &store,
+            SECRET,
+            MintTokenOptions {
+                workspace_id: workspace_id.to_string(),
+                session_id: "session-p".to_string(),
+                read_roots,
+                write_rules,
+                ttl_secs: 900,
+                max_session_secs: 3600,
+                now_epoch_secs: Some(NOW),
+            },
+        ))
+        .expect("mint a token")
+    }
+
+    fn rel_path() -> impl Strategy<Value = String> {
+        prop::collection::vec("[abmdtx]{1,3}", 1..=3).prop_map(|s| s.join("/"))
+    }
+
+    fn policy() -> impl Strategy<Value = (Option<Vec<String>>, Option<WriteRules>)> {
+        (
+            prop::option::of(prop::collection::vec(rel_path(), 1..=3)),
+            prop::option::of(
+                (
+                    prop::collection::vec(rel_path(), 0..=2),
+                    prop::collection::vec(rel_path().prop_map(|p| format!("{p}/**")), 0..=2),
+                )
+                    .prop_map(|(allow, deny)| WriteRules { allow, deny }),
+            ),
+        )
+    }
+
+    fn header(value: &str) -> Option<http::HeaderMap> {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(value).ok()?,
+        );
+        Some(h)
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_minted_token_verifies_to_its_claims(ws in "[a-z]{1,8}", (roots, rules) in policy()) {
+            let minted = mint(&ws, roots.clone(), rules.clone());
+            let claims = verify_access_token_stateless(SECRET, &minted.access_token, NOW, Some(&ws));
+            let claims = claims.map_err(|e| TestCaseError::fail(e.message))?;
+            prop_assert_eq!(&claims.workspace_id, &ws);
+            prop_assert_eq!(&claims.read_roots, &roots);
+            prop_assert_eq!(
+                serde_json::to_value(&claims.write_rules).ok(),
+                serde_json::to_value(&rules).ok()
+            );
+            prop_assert_eq!(claims.exp, minted.expires_at);
+        }
+
+        #[test]
+        fn a_token_with_one_byte_changed_fails(ws in "[a-z]{1,8}", index in any::<prop::sample::Index>(), byte in 0x20u8..0x7f) {
+            let minted = mint(&ws, None, None);
+            let mut bytes = minted.access_token.into_bytes();
+            let i = index.index(bytes.len());
+            prop_assume!(bytes[i] != byte);
+            bytes[i] = byte;
+            let changed = String::from_utf8(bytes).expect("printable ASCII");
+            prop_assert!(
+                verify_access_token_stateless(SECRET, &changed, NOW, Some(&ws)).is_err(),
+                "{changed:?} verified"
+            );
+        }
+
+        #[test]
+        fn any_string_is_refused_unless_minted(raw in any::<String>()) {
+            prop_assert!(verify_access_token_stateless(SECRET, &raw, NOW, None).is_err());
+        }
+
+        #[test]
+        fn extract_bearer_token_takes_only_a_bearer_value(raw in prop_oneof![
+            any::<String>(),
+            "(Bearer |bearer |Basic |Bearer)[ -~]{0,12}",
+        ]) {
+            if let Some(h) = header(&raw)
+                && let Ok(t) = extract_bearer_token(&h)
+            {
+                let rest = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "));
+                prop_assert!(!t.is_empty(), "empty token from {raw:?}");
+                prop_assert_eq!(rest.map(str::trim), Some(t.as_str()), "from {:?}", raw);
+            }
+        }
+    }
+}
