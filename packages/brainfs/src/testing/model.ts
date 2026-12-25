@@ -888,11 +888,16 @@ export interface RunOptions {
   audit?: () => Promise<string[]>;
   /**
    * BFS-51 R1: arms the fault an operation names before the store call runs, and disarms it
-   * after. A commit that fails while a fault is armed has an unknown outcome: the runner replays
-   * the turn once, exactly, and resolves what is still unknown from the workspace head.
+   * after. A commit that fails while a fault is armed has an unknown outcome: the runner commits
+   * the same turn once more, and resolves what is still unknown from the commit list.
    */
   arm?: (fault: string) => void;
   disarm?: () => void;
+  /**
+   * BFS-51 R1: the commit id of the turn's final commit in the commit list of the workspace, or
+   * null when the list does not hold it. Without it, the runner reads the workspace head.
+   */
+  committed?: (ids: { sessionId: string; turnId: string }) => Promise<number | null>;
   pinned?: PinnedDifference[];
   maxBytes?: number;
   /** Counts each operation kind and result the run reached, for the report. */
@@ -921,7 +926,6 @@ export async function runAgainstModel(
       real: BrainFsTurn;
       model: TurnModel;
       ids: { sessionId: string; turnId: string };
-      calls: Array<(turn: BrainFsTurn) => Promise<unknown>>;
     }
   >();
   const claims: Array<{ realId: string; modelId: number; session: string }> = [];
@@ -986,7 +990,6 @@ export async function runAgainstModel(
         real: fs.beginTurn({ sessionId, turnId }),
         model: new TurnModel(server, sessionId, turnId),
         ids: { sessionId, turnId },
-        calls: [],
       };
       open.set(s, t);
     }
@@ -1006,7 +1009,6 @@ export async function runAgainstModel(
       let bytes = "";
       const code = await codeOf(async () => {
         bytes = (await t.real.readFile(op.path)).toString("utf8");
-        t.calls.push((turn) => turn.readFile(op.path));
       });
       const wantText =
         want.code === "ok" && "bytes" in want ? `ok ${JSON.stringify(want.bytes)}` : want.code;
@@ -1015,10 +1017,9 @@ export async function runAgainstModel(
       const t = turnOf(op.session);
       const exp = expectedHash(op.expect, op.path);
       const want = t.model.write(op.path, op.content, null, exp);
-      const call = (turn: BrainFsTurn) =>
-        turn.writeFile(op.path, op.content, exp === undefined ? {} : { expectedHash: exp });
-      const got = await codeOf(() => call(t.real));
-      if (got === "ok") t.calls.push(call);
+      const got = await codeOf(() =>
+        t.real.writeFile(op.path, op.content, exp === undefined ? {} : { expectedHash: exp }),
+      );
       compare(op, "write", want, got);
     } else if (op.kind === "delete") {
       const t = turnOf(op.session);
@@ -1026,29 +1027,23 @@ export async function runAgainstModel(
         op,
         "delete",
         t.model.delete(op.path),
-        await codeOf(async () => {
-          await t.real.deleteFile(op.path);
-          t.calls.push((turn) => turn.deleteFile(op.path));
-        }),
+        await codeOf(() => t.real.deleteFile(op.path)),
       );
     } else if (op.kind === "rename") {
       const t = turnOf(op.session);
       const exp = expectedHash(op.expect, op.to);
       const want = t.model.rename(op.from, op.to, op.copy, exp);
-      const call = (turn: BrainFsTurn) =>
-        turn.renameFile(op.from, op.to, {
+      const got = await codeOf(() =>
+        t.real.renameFile(op.from, op.to, {
           copySource: op.copy,
           ...(exp === undefined ? {} : { expectedTargetHash: exp }),
-        });
-      const got = await codeOf(() => call(t.real));
-      if (got === "ok") t.calls.push(call);
+        }),
+      );
       compare(op, "rename", want, got);
     } else if (op.kind === "symlink") {
       const t = turnOf(op.session);
       const want = t.model.write(op.path, op.target, op.target);
-      const call = (turn: BrainFsTurn) => turn.writeSymlink(op.path, op.target);
-      const got = await codeOf(() => call(t.real));
-      if (got === "ok") t.calls.push(call);
+      const got = await codeOf(() => t.real.writeSymlink(op.path, op.target));
       compare(op, "symlink", want, got);
     } else if (op.kind === "checkpoint") {
       const t = turnOf(op.session);
@@ -1143,15 +1138,17 @@ export async function runAgainstModel(
         } finally {
           opts.disarm?.();
         }
+        // A refusal is a result. A storage error hides the outcome: the replay settles it. The
+        // replay must not follow a refusal: it rebuilds the turn on the current head.
         if (first === "storage_error") first = null;
         if (first !== null) {
           compare(op, "commit", wantText, first === "ok" ? got : first);
         } else {
-          const replayTurn = fs.beginTurn(t.ids);
+          // The exact replay: the same turn, with its base, session, turn id and message. A
+          // failed commit leaves the turn open, so it commits once more.
           let replayed: string | null;
           try {
-            for (const call of t.calls) await call(replayTurn);
-            replayed = await codeOf(() => attempt(replayTurn));
+            replayed = await codeOf(() => attempt(t.real));
           } catch {
             replayed = null;
           }
@@ -1164,16 +1161,22 @@ export async function runAgainstModel(
               replayed === "ok" ? got.replace(" idempotent", "") : replayed,
             );
           } else {
-            // Both replies are lost: the head says whether the commit landed (AC29).
-            const stat = await fs.stat();
-            if (stat.headCommitId > newestReal) {
+            // Both replies are lost: the commit list says whether the commit landed (AC29).
+            let landed: number | null;
+            if (opts.committed) {
+              landed = await opts.committed(t.ids);
+            } else {
+              const stat = await fs.stat();
+              landed = stat.headCommitId > newestReal ? stat.headCommitId : null;
+            }
+            if (landed !== null) {
               if (!("commitId" in want)) {
                 return fail(
                   `${showOp(op)}: a hidden commit landed, the model refuses it with ${want.code}`,
                 );
               }
-              realIdOf.set(want.commitId, stat.headCommitId);
-              newestReal = stat.headCommitId;
+              realIdOf.set(want.commitId, landed);
+              newestReal = landed;
             } else {
               server.restoreState(before);
             }

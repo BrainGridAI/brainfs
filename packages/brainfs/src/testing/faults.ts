@@ -84,7 +84,8 @@ function trigger(plan: FaultPlan, points: readonly FaultPoint[]): (point: FaultP
 interface SocketClient {
   query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
   release(err?: boolean | Error): void;
-  connection?: { stream?: { destroy(err?: Error): void } };
+  on?(event: "error", listener: (err: Error) => void): unknown;
+  connection?: { stream?: { destroy(): void } };
 }
 
 const COMMIT_STATEMENT = /\bapp_commit_fs_turn\s*\(/;
@@ -123,10 +124,12 @@ export function faultyDbAdapter(
       if (fires("commit:before")) throw new InjectedFault("commit:before");
       if (canSocket && fires("commit:socket")) {
         const client = (await inner.connect?.()) as SocketClient;
+        // The closed socket emits an error on the client; it is the injected fault, not a crash.
+        client.on?.("error", () => undefined);
         const running = client.query(sql, params);
         // The statement is on the socket once `query` returned; close it before the reply.
         await new Promise((resolve) => setTimeout(resolve, 5));
-        client.connection?.stream?.destroy(new InjectedFault("commit:socket"));
+        client.connection?.stream?.destroy();
         try {
           await running;
         } catch {

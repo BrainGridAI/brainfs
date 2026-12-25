@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 const RPCS = "20261207145518_workspace_rpcs";
 const RLS = "20261207145519_workspace_rls";
+/** BFS-53: the newest definition of the guard, with the tombstone table. */
+const TOMBSTONES = "20261224160822_path_tombstones";
 
 function read(version: string): string {
   return readFileSync(resolve(REPO_ROOT, "migrations", `${version}.sql`), "utf8");
@@ -33,11 +35,14 @@ function migrationTables(sql: string): string[] {
 
 describe("BFS-9 RLS table lists", () => {
   it("BFS-9 AC14.5: the RPC guard and the RLS migration name the same tenant tables and ledger version", () => {
-    const rpcs = read(RPCS);
+    const rpcs = read(TOMBSTONES);
     const rls = read(RLS);
     const guard = guardTables(rpcs);
-    expect(guard).toHaveLength(8);
+    expect(guard).toHaveLength(9);
+    expect(guard).toContain("fs_path_tombstones");
     expect([...migrationTables(rls)].sort()).toEqual([...guard].sort());
+    // The first guard lists the 8 tables of its time; the newest one adds the tombstones.
+    expect(guardTables(read(RPCS))).toEqual(guard.filter((t) => t !== "fs_path_tombstones"));
 
     const guardBody = rpcs.slice(rpcs.indexOf("FUNCTION _brainfs_assert_rls_consistent("));
     expect(guardBody).toContain(`version = '${RLS}'`);

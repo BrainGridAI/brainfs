@@ -66,6 +66,8 @@ pub const MIGRATIONS: &[Migration] = &[
         present_probe: "to_regclass('fs_blob_pins') IS NOT NULL"),
     migration!("20261207145518_workspace_rpcs", search_only: false,
         present_probe: "to_regprocedure('app_enter_workspace(text)') IS NOT NULL"),
+    migration!("20261224160822_path_tombstones", search_only: false,
+        present_probe: "to_regclass('fs_path_tombstones') IS NOT NULL"),
 ];
 
 /// The migrations a host applies, in order.
@@ -4101,9 +4103,66 @@ struct MemoryState {
     chunks: BTreeMap<(String, String, i32), MemoryChunk>,
     /// `(scope_id, sha256)` -> `created_at`.
     pins: BTreeMap<(String, String), DateTime<Utc>>,
+    /// BFS-53: `(workspace_id, path, session_id, turn_id)` -> the newest pruned change of the
+    /// path by that turn, as `fs_path_tombstones` holds it.
+    tombstones: BTreeMap<TombstoneKey, i64>,
 }
 
+/// `(workspace_id, path, session_id, turn_id)` of a tombstone.
+type TombstoneKey = (String, String, String, String);
+
 impl MemoryState {
+    /// BFS-53: a change of `path` after `after` by a turn other than `(session, turn)` that
+    /// history pruning removed, as the tombstones record it.
+    fn tombstone_after(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        after: i64,
+        session: &str,
+        turn: &str,
+    ) -> bool {
+        self.tombstones.iter().any(|((w, p, s, t), cid)| {
+            w == workspace_id && p == path && *cid > after && !(s == session && t == turn)
+        })
+    }
+
+    /// BFS-53: records each change that history pruning removes, then keeps the newest touch
+    /// of the two newest turns per path, as `app_gc_prune_and_collect` does.
+    fn record_tombstones(&mut self, workspace_id: &str, pruned: &[CommitChange]) {
+        for cc in pruned {
+            let Some(owner) = self.commits.iter().find(|c| c.commit_id == cc.commit_id) else {
+                continue;
+            };
+            let (session, turn) = (owner.session_id.clone(), owner.turn_id.clone());
+            for path in std::iter::once(&cc.path).chain(cc.previous_path.iter()) {
+                let key = (
+                    workspace_id.to_string(),
+                    path.clone(),
+                    session.clone(),
+                    turn.clone(),
+                );
+                let cid = self.tombstones.entry(key).or_insert(cc.commit_id);
+                *cid = (*cid).max(cc.commit_id);
+            }
+        }
+        let mut by_path: BTreeMap<String, Vec<(i64, TombstoneKey)>> = BTreeMap::new();
+        for (key, cid) in &self.tombstones {
+            if key.0 == workspace_id {
+                by_path
+                    .entry(key.1.clone())
+                    .or_default()
+                    .push((*cid, key.clone()));
+            }
+        }
+        for (_, mut touches) in by_path {
+            touches.sort_by_key(|t| std::cmp::Reverse(t.0));
+            for (_, key) in touches.into_iter().skip(2) {
+                self.tombstones.remove(&key);
+            }
+        }
+    }
+
     /// The workspace may read `sha256`: a file, a change, or a live staging authorization of
     /// the workspace names it. A commit clears the window, so a cleared row authorizes nothing
     /// (R9), as GC treats it.
@@ -4603,6 +4662,14 @@ impl BrainFsStore for MemoryStore {
                                         && c.turn_id == input.turn_id)
                                 })
                     });
+                let touched_externally = touched_externally
+                    || st.tombstone_after(
+                        &input.workspace_id,
+                        &m.path,
+                        base_cid,
+                        &input.session_id,
+                        &input.turn_id,
+                    );
                 if touched_externally {
                     let actual = cur_file.map(|f| f.sha256.clone());
                     return Err(BrainFsError::CasConflict {
@@ -4880,6 +4947,14 @@ impl BrainFsStore for MemoryStore {
                                         && c.turn_id == input.turn_id)
                                 })
                     });
+                    let overridden_externally = overridden_externally
+                        || st.tombstone_after(
+                            &input.workspace_id,
+                            &ch.path,
+                            cp_cid,
+                            &input.session_id,
+                            &input.turn_id,
+                        );
                     let vacated_later_in_turn = st.changes.iter().any(|self_cc| {
                         self_cc.workspace_id == input.workspace_id
                             && self_cc.commit_id > cp_cid
@@ -5220,7 +5295,7 @@ impl BrainFsStore for MemoryStore {
                 .values()
                 .map(|f| (f.workspace_id.clone(), f.path.clone(), f.sha256.clone()))
                 .collect();
-            st.changes.retain(|cc| {
+            let keep = |cc: &CommitChange| {
                 if cc.workspace_id != workspace_id {
                     return true;
                 }
@@ -5231,7 +5306,11 @@ impl BrainFsStore for MemoryStore {
                 cc.sha256.as_ref().is_some_and(|sha| {
                     live_pairs.contains(&(cc.workspace_id.clone(), cc.path.clone(), sha.clone()))
                 })
-            });
+            };
+            let pruned: Vec<CommitChange> =
+                st.changes.iter().filter(|cc| !keep(cc)).cloned().collect();
+            st.record_tombstones(workspace_id, &pruned);
+            st.changes.retain(keep);
 
             let now = Utc::now();
             let referenced: BTreeSet<String> = st
@@ -5813,6 +5892,7 @@ mod pin_tests {
             st.files.retain(|(w, _), _| w != ws);
             st.commits.retain(|c| c.workspace_id != ws);
             st.changes.retain(|c| c.workspace_id != ws);
+            st.tombstones.retain(|(w, _, _, _), _| w != ws);
             st.workspace_blobs.retain(|(w, _)| w != ws);
             st.workspace_blob_pending.retain(|(w, _), _| w != ws);
             st.claims.retain(|c| c.workspace_id != ws);
