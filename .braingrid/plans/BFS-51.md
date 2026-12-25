@@ -780,6 +780,11 @@ Scenario: The pull request body holds the report
   when the plan is ready, then go on without waiting".
 - **D8** (made): standing approval S6 covers the ready mark and the merge into dev; no release and
   no npm publish: "S6 covers the ready mark and merge into dev; no release or npm publish".
+- **D9** (made, build): the R10 contract follows the shipped API. `FaultPlan` also takes
+  `{ at: null }` (a wrapper that injects nothing, for a control run) and an `injected` counter;
+  `runModel` also takes `path` (the replay of a failure report) and `workspacePrefix`;
+  `HistoryEvent` has `copy` for a rename with `copySource`. Each addition is optional, so every
+  call of the planned contract still works (review round RR1, FND5).
 
 ## Technical design
 
@@ -833,6 +838,7 @@ then one timestamped migration replaces that function.
 export function runModel(opts: {
   open: (workspaceId: string) => Promise<BrainFs>;
   runs?: number; seed?: number; maxOps?: number;
+  path?: string; workspacePrefix?: string; // D9
 }): Promise<ModelReport>;
 export interface ModelReport {
   ok: boolean; runs: number; seed: number; workspaceIds: string[];
@@ -840,7 +846,7 @@ export interface ModelReport {
 }
 export interface HistoryEvent {
   seq: number; done: number; kind: "read" | "write" | "delete" | "rename" | "symlink" | "checkpoint" | "commit";
-  session: string; turn: string; path?: string; to?: string; sha256?: string | null;
+  session: string; turn: string; path?: string; to?: string; copy?: boolean; sha256?: string | null;
   outcome?: "ok" | "idempotent" | string; commitId?: number;
 }
 export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEvent[] };
@@ -852,7 +858,9 @@ export function faultyDbAdapter(
   inner: BrainFsDbAdapter & { connect?: () => Promise<unknown> }, plan: FaultPlan,
 ): BrainFsDbAdapter;
 export function faultyObjectStore(inner: BrainFsObjectStore, plan: FaultPlan): BrainFsObjectStore;
-export type FaultPlan = { seed: number } | { at: FaultPoint; times?: number };
+export type FaultPlan = // D9: `at: null` and `injected`
+  | { seed: number; injected?: Partial<Record<FaultPoint, number>> }
+  | { at: FaultPoint | null; times?: number; injected?: Partial<Record<FaultPoint, number>> };
 export type FaultPoint = "commit:before" | "commit:reply" | "commit:socket"
   | "object:put" | "object:put-slow" | "object:delete";
 export function fsck(opts: { databaseUrl: string; workspaceId: string }): Promise<FsckReport>;
