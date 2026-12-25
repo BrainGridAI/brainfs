@@ -86,7 +86,7 @@ interface SocketClient {
   release(err?: boolean | Error): void;
   on?(event: "error", listener: (err: Error) => void): unknown;
   connection?: {
-    stream?: { destroy(): void; pause(): unknown; writableLength?: number };
+    stream?: { destroy(): void; pause(): unknown; resume?(): unknown; writableLength?: number };
   };
 }
 
@@ -132,7 +132,14 @@ export function faultyDbAdapter(
       if (!COMMIT_STATEMENT.test(sql)) return query.call(inner, sql, params);
       if (fires("commit:before")) throw new InjectedFault("commit:before");
       if (canSocket && fires("commit:socket")) {
-        const client = (await inner.connect?.()) as SocketClient;
+        let client: SocketClient;
+        try {
+          client = (await inner.connect?.()) as SocketClient;
+        } catch (err) {
+          // RR2 FND78: no client, no socket: the fault did not happen.
+          uncount(plan, "commit:socket");
+          throw err;
+        }
         const stream = client.connection?.stream;
         if (typeof stream?.destroy !== "function" || typeof stream.pause !== "function") {
           client.release();
@@ -164,6 +171,17 @@ export function faultyDbAdapter(
         // pg writes the statement inside query(); wait until the socket has sent it.
         for (let i = 0; i < 200 && (stream.writableLength ?? 0) > 0; i++) {
           await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        if ((stream.writableLength ?? 0) > 0) {
+          // RR2 FND79: the statement is still in the buffer, so a close now is no fault after
+          // the write. The call goes on as an ordinary query and counts no fault.
+          stream.resume?.();
+          await running;
+          client.release();
+          uncount(plan, "commit:socket");
+          const done = box.outcome;
+          if ("error" in done) throw done.error;
+          return done.value;
         }
         await new Promise((resolve) => setImmediate(resolve));
         const replyFirst = box.settled;

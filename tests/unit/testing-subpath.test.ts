@@ -383,6 +383,38 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
     return { log, pool: { query: async () => ({ rows: [] }), connect: async () => client } };
   }
 
+  it("BFS-51 AC2 socket: a failed connect counts no socket fault", async () => {
+    const pool = {
+      query: async () => ({ rows: [] }),
+      connect: async () => {
+        throw new Error("connection unavailable");
+      },
+    };
+    const plan: { at: "commit:socket"; times: number; injected?: Record<string, number> } = {
+      at: "commit:socket",
+      times: 1,
+    };
+    await expect(commit(faultyDbAdapter(pool, plan))).rejects.toThrow("connection unavailable");
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
+    expect(plan.times).toBe(1);
+  });
+
+  it("BFS-51 AC2 socket: a statement still in the buffer is not closed and counts no fault", async () => {
+    const { log, pool } = fakePool(async () => ({ rows: [{ ok: 2 }] }));
+    const client = (await pool.connect()) as unknown as {
+      connection: { stream: { writableLength: number; resume?: () => void } };
+    };
+    client.connection.stream.writableLength = 1;
+    client.connection.stream.resume = () => log.push("resume");
+    const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
+      at: "commit:socket",
+    };
+    await expect(commit(faultyDbAdapter(pool, plan))).resolves.toEqual({ rows: [{ ok: 2 }] });
+    expect(log).toContain("resume");
+    expect(log).not.toContain("destroy");
+    expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
+  });
+
   it("BFS-51 AC2 socket: a reply that comes first is returned and no fault is counted", async () => {
     const { log, pool } = fakePool(async () => ({ rows: [{ ok: 1 }] }));
     const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
