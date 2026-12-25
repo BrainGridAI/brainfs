@@ -200,6 +200,11 @@ describe("BFS-51 AC20 regressions of the history check", () => {
 // error of the query is handled.
 describe("BFS-51 AC2 regressions of commit:socket", () => {
   const COMMIT = "SELECT app_commit_fs_turn($1)";
+  /** The query of a wrapped adapter: a pool adapter always has one. */
+  function commit(db: ReturnType<typeof faultyDbAdapter>) {
+    if (!db.query) throw new Error("the wrapped adapter has no query");
+    return db.query(COMMIT, []);
+  }
   function fakePool(query: () => Promise<{ rows: Record<string, unknown>[] }>, stream = true) {
     const log: string[] = [];
     const client = {
@@ -231,7 +236,7 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
       at: "commit:socket",
     };
     const db = faultyDbAdapter(pool, plan);
-    await expect(db.query(COMMIT, [])).resolves.toEqual({ rows: [{ ok: 1 }] });
+    await expect(commit(db)).resolves.toEqual({ rows: [{ ok: 1 }] });
     expect(log.indexOf("pause")).toBeLessThan(log.indexOf("query"));
     expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
   });
@@ -248,7 +253,7 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
     const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
       at: "commit:socket",
     };
-    await expect(faultyDbAdapter(pool, plan).query(COMMIT, [])).rejects.toMatchObject({
+    await expect(commit(faultyDbAdapter(pool, plan))).rejects.toMatchObject({
       point: "commit:socket",
     });
     expect(log.indexOf("destroy")).toBeLessThan(log.indexOf("reply"));
@@ -263,9 +268,7 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
       const { pool } = fakePool(async () => {
         throw new Error("early");
       });
-      await expect(
-        faultyDbAdapter(pool, { at: "commit:socket" }).query(COMMIT, []),
-      ).rejects.toThrow("early");
+      await expect(commit(faultyDbAdapter(pool, { at: "commit:socket" }))).rejects.toThrow("early");
       await new Promise((r) => setTimeout(r, 20));
       expect(unhandled).toEqual([]);
     } finally {
@@ -278,7 +281,7 @@ describe("BFS-51 AC2 regressions of commit:socket", () => {
     const plan: { at: "commit:socket"; injected?: Record<string, number> } = {
       at: "commit:socket",
     };
-    await expect(faultyDbAdapter(pool, plan).query(COMMIT, [])).rejects.toMatchObject({
+    await expect(commit(faultyDbAdapter(pool, plan))).rejects.toMatchObject({
       code: "invalid_argument",
     });
     expect(plan.injected?.["commit:socket"] ?? 0).toBe(0);
