@@ -459,6 +459,17 @@ export class ServerModel {
         if (m.checkSource && m.sourceExpected !== sha256Hex(src.content)) {
           return { code: "cas_conflict" };
         }
+        // A blind rename that carries the turn's own bytes (a write, then a rename) checks its
+        // source against the turn base, as the stores do: a newer commit of the source by
+        // another turn refuses it.
+        if (!m.checkSource && !m.copy && m.content !== null && base !== null && this.head > base) {
+          const from = m.from;
+          const srcChanged = src.commitId > base && !own(src.commitId);
+          const srcRow = this.changes.some(
+            (c) => c.commitId > base && (c.path === from || c.prev === from) && !own(c.commitId),
+          );
+          if (srcChanged || srcRow) return { code: "cas_conflict" };
+        }
         const target = m.symlink ?? src.symlink;
         if (target !== null && !resolveSymlink(m.path, target, "read").ok) {
           return { code: "invalid_argument" };
@@ -864,6 +875,28 @@ async function codeOf(run: () => Promise<unknown>): Promise<string> {
   }
 }
 
+/**
+ * True when `err` is the fault that the runner armed: an `InjectedFault` of that point, or an
+ * error whose message or cause names it (the store may wrap the wrapper's error). The closed
+ * socket of `commit:socket` reaches the client as a connection error.
+ */
+function isInjected(err: unknown, fault: string): boolean {
+  const texts: string[] = [];
+  let e: unknown = err;
+  for (let depth = 0; e !== null && e !== undefined && depth < 5; depth++) {
+    texts.push(e instanceof Error ? `${e.name} ${e.message}` : String(e));
+    e = (e as { cause?: unknown }).cause;
+  }
+  const text = texts.join("\n");
+  if (text.includes(`injected fault ${fault}`)) return true;
+  return (
+    fault === "commit:socket" &&
+    /Connection terminated|ECONNRESET|EPIPE|socket hang up|Client has encountered a connection error/i.test(
+      text,
+    )
+  );
+}
+
 export class ModelMismatch extends Error {
   /** How many operations ran, the failing one included. Later operations play no part. */
   constructor(
@@ -1140,8 +1173,9 @@ export async function runAgainstModel(
         try {
           first = await codeOf(() => attempt(t.real));
         } catch (err) {
-          // A difference from the model is a failure, never an unknown outcome.
-          if (err instanceof ModelMismatch) throw err;
+          // A difference from the model is a failure, never an unknown outcome. Only the armed
+          // fault hides the outcome: any other error is a fault of the store or the harness.
+          if (err instanceof ModelMismatch || !isInjected(err, op.fault)) throw err;
           first = null;
         } finally {
           opts.disarm?.();
@@ -1155,12 +1189,9 @@ export async function runAgainstModel(
           // The exact replay: the same turn, with its base, session, turn id and message. A
           // failed commit leaves the turn open, so it commits once more.
           let replayed: string | null;
-          try {
-            replayed = await codeOf(() => attempt(t.real));
-          } catch (err) {
-            if (err instanceof ModelMismatch) throw err;
-            replayed = null;
-          }
+          // No fault is armed for the replay: an error that is no refusal of the store fails the
+          // run.
+          replayed = await codeOf(() => attempt(t.real));
           if (replayed === "storage_error") replayed = null;
           if (replayed !== null) {
             compare(

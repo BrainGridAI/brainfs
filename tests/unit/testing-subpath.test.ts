@@ -197,6 +197,158 @@ describe("BFS-51 AC20 regressions of the history check", () => {
   });
 });
 
+// BFS-51 RR2: the recorder records every write of the SDK, and the checker keeps the store's
+// order and the turn overlay (FND70 to FND75).
+describe("BFS-51 AC20 regressions of the history check, round 2", () => {
+  it("BFS-51 AC20 handle write: a write through the handle is recorded with its commit", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec2" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFile("a", "one");
+    await t1.commit("one");
+    await fs.writeFile("a", "two", { sessionId: "s", turnId: "two" });
+    expect((await fs.readFile("a")).toString()).toBe("two");
+    const events = history();
+    expect(events.filter((e) => e.kind === "write")).toHaveLength(2);
+    expect(events.filter((e) => e.kind === "commit" && e.outcome === "ok")).toHaveLength(2);
+    expect(checkHistory(events).lost).toEqual([]);
+  });
+
+  it("BFS-51 AC20 symlinkTarget: a symlink made by writeFile is read through its link", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec3" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFile("a", "one");
+    await t1.commit("one");
+    const t2 = fs.beginTurn({ sessionId: "s", turnId: "two" });
+    await t2.writeFile("b", "a", { symlinkTarget: "a" });
+    await t2.commit("link");
+    expect((await fs.readFile("b")).toString()).toBe("one");
+    const events = history();
+    expect(events.find((e) => e.path === "b" && e.kind !== "read")?.kind).toBe("symlink");
+    expect(checkHistory(events).lost).toEqual([]);
+  });
+
+  it("BFS-51 AC20 empty checkpoint: a checkpoint that saves nothing keeps the overlay", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec4" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFile("a", "one");
+    await t1.commit("one");
+    const t2 = fs.beginTurn({ sessionId: "s", turnId: "two" });
+    await t2.writeFile("a", "two");
+    const saved = await t2.checkpoint();
+    expect((await t2.readFile("a")).toString()).toBe("two");
+    const events = history();
+    if (saved === null) expect(events.find((e) => e.kind === "checkpoint")?.outcome).toBe("none");
+    expect(checkHistory(events).lost).toEqual([]);
+  });
+
+  it("BFS-51 AC20 copy source: a read of a copy's source in its turn is still checked", () => {
+    const r = checkHistory([
+      ...firstVersion,
+      ev("rename", "t2", [5, 6], { path: "a", to: "b", copy: true }),
+      ev("read", "t2", [7, 8], { path: "a", sha256: null }),
+    ]);
+    expect(r.ok).toBe(false);
+    expect(r.lost[0]?.write.sha256).toBe(v1);
+  });
+
+  it("BFS-51 AC20 older reply: a pending older commit does not excuse a read of its version", () => {
+    const events = (read: string) => [
+      ev("write", "t1", [1, 2], { path: "a", sha256: v1 }),
+      ev("commit", "t1", [3, 10], { outcome: "ok", commitId: 1 }),
+      ev("write", "t2", [4, 5], { path: "a", sha256: v2 }),
+      ev("commit", "t2", [6, 7], { outcome: "ok", commitId: 2 }),
+      ev("read", "", [8, 9], { path: "a", sha256: read }),
+    ];
+    expect(checkHistory(events(v1)).ok).toBe(false);
+    expect(checkHistory(events(v2)).ok).toBe(true);
+  });
+
+  it("BFS-51 AC20 superseded: a write replaced in its own turn is not an unread version", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec5" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFile("a", "one");
+    await t1.writeFile("a", "two");
+    await t1.commit("two");
+    expect((await fs.readFile("a")).toString()).toBe("two");
+    const r = checkHistory(history());
+    expect(r.ok).toBe(true);
+    expect(r.unread).toEqual([]);
+  });
+
+  it("BFS-51 AC20 writeFiles: each item of a batch write is one write event", async () => {
+    const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos-rec6" }));
+    const t1 = fs.beginTurn({ sessionId: "s", turnId: "one" });
+    await t1.writeFiles([
+      { path: "a", content: "one" },
+      { path: "b", content: "bee" },
+    ]);
+    await t1.commit("batch");
+    await fs.readFiles(["a", "b"]);
+    const r = checkHistory(history());
+    expect(history().filter((e) => e.kind === "write")).toHaveLength(2);
+    expect(r.ok).toBe(true);
+    expect(r.unread).toEqual([]);
+  });
+});
+
+describe("BFS-51 AC21 regressions of the model, round 2", () => {
+  it("BFS-51 AC21 blind rename: the model refuses a stale blind rename as the stores do", async () => {
+    const fs = await BrainFs.open({ workspaceId: "kernos-fnd69", maxBytes: QUOTA_BYTES });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "a", content: "mine", expect: "none" },
+      { kind: "rename", session: 0, from: "a", to: "e", copy: false, expect: "none" },
+      { kind: "write", session: 1, path: "a", content: "other", expect: "none" },
+      { kind: "commit", session: 1 },
+      { kind: "commit", session: 0 },
+    ];
+    await expect(runAgainstModel(fs, ops, { maxBytes: QUOTA_BYTES })).resolves.toBeUndefined();
+  });
+
+  it("BFS-51 AC21 armed fault: an error that is not the armed fault fails the run", async () => {
+    const real = await BrainFs.open({ workspaceId: "kernos-fnd77", maxBytes: QUOTA_BYTES });
+    let committed = 0;
+    const broken = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "beginTurn") {
+          return (...args: Parameters<BrainFs["beginTurn"]>) => {
+            const turn = target.beginTurn(...args);
+            return new Proxy(turn, {
+              get(t, p) {
+                if (p === "commit") {
+                  return async (...a: Parameters<BrainFsTurn["commit"]>) => {
+                    // The prelude commits; the armed commit after it meets a broken client.
+                    committed += 1;
+                    if (committed > 1) throw new TypeError("broken client");
+                    return t.commit(...a);
+                  };
+                }
+                const v = Reflect.get(t, p, t);
+                return typeof v === "function" ? v.bind(t) : v;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const ops: Op[] = [
+      ...prelude(false),
+      { kind: "write", session: 0, path: "a", content: "x", expect: "none" },
+      { kind: "commit", session: 0, fault: "object:put" },
+    ];
+    await expect(
+      runAgainstModel(broken, ops, {
+        maxBytes: QUOTA_BYTES,
+        arm: () => undefined,
+        disarm: () => undefined,
+        committed: async () => null,
+      }),
+    ).rejects.toThrow("broken client");
+  });
+});
+
 // BFS-51 RR1 FND20, FND21: commit:socket closes the socket before the reply, and an early
 // error of the query is handled.
 describe("BFS-51 AC2 regressions of commit:socket", () => {

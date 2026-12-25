@@ -118,6 +118,77 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
     return bufs;
   }
 
+  /**
+   * A write event. A write with `symlinkTarget` makes a symlink, whose read follows the link: its
+   * bytes are unknown here.
+   */
+  function writeEvent(
+    at: { session: string; turn: string },
+    path: string,
+    content: string | Uint8Array,
+    opts: unknown,
+  ): Omit<HistoryEvent, "seq" | "done"> {
+    const link = (opts as { symlinkTarget?: unknown } | undefined)?.symlinkTarget;
+    if (typeof link === "string") return { kind: "symlink", ...at, path, sha256: undefined };
+    return { kind: "write", ...at, path, sha256: sha256Of(content) };
+  }
+
+  /** One write event per item of a `writeFiles` call, all with the call's `seq` and `done`. */
+  async function trackWrites(
+    at: { session: string; turn: string },
+    items: { path: string; content: string | Uint8Array }[],
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const seq = tick();
+    const base = items.map((it) => writeEvent(at, it.path, it.content, it));
+    try {
+      await run();
+    } catch (err) {
+      const done = tick();
+      for (const b of base) events.push({ ...b, seq, done, outcome: codeOf(err) });
+      throw err;
+    }
+    const done = tick();
+    for (const b of base) events.push({ ...b, seq, done });
+  }
+
+  /**
+   * A call of the handle that writes and commits in one turn of its own (`writeFile`,
+   * `deleteFile`, `renameFile`, `writeSymlink`, `restoreFile`): one change event and one commit
+   * event, in the session and turn the call names.
+   */
+  async function trackOneShot<T>(
+    change: Omit<HistoryEvent, "seq" | "done" | "session" | "turn">,
+    at: { session: string; turn: string },
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const seq = tick();
+    try {
+      const out = await run();
+      const done = tick();
+      events.push({ ...change, ...at, seq, done });
+      const commit: HistoryEvent = { kind: "commit", ...at, seq, done };
+      commitAfter((out ?? null) as CommitTurnOutcome | null, commit);
+      events.push(commit);
+      return out;
+    } catch (err) {
+      const done = tick();
+      events.push({ ...change, ...at, seq, done, outcome: codeOf(err) });
+      throw err;
+    }
+  }
+
+  let oneShot = 0;
+  /** The session and turn of a one-shot call: the ones it names, else a fresh pair. */
+  const oneShotAt = (opts: unknown) => {
+    const o = (opts ?? {}) as { sessionId?: unknown; turnId?: unknown };
+    oneShot += 1;
+    return {
+      session: typeof o.sessionId === "string" ? o.sessionId : "default",
+      turn: typeof o.turnId === "string" ? o.turnId : `one-shot-${oneShot}`,
+    };
+  };
+
   const commitAfter = (out: CommitTurnOutcome | null, event: HistoryEvent) => {
     if (out === null) {
       event.outcome = "none";
@@ -153,8 +224,17 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
               );
           case "writeFile":
             return (path: string, content: string | Uint8Array, ...rest: unknown[]) =>
-              track({ kind: "write", ...at, path, sha256: sha256Of(content) }, () =>
+              track(writeEvent(at, path, content, rest[0]), () =>
                 value.call(target, path, content, ...rest),
+              );
+          case "writeFiles":
+            return (items: { path: string; content: string | Uint8Array }[], ...rest: unknown[]) =>
+              trackWrites(at, items, () => value.call(target, items, ...rest) as Promise<void>);
+          case "editFile":
+            // The new bytes depend on the file: the event holds unknown bytes.
+            return (path: string, ...rest: unknown[]) =>
+              track({ kind: "write", ...at, path, sha256: undefined }, () =>
+                value.call(target, path, ...rest),
               );
           case "deleteFile":
             return (path: string, ...rest: unknown[]) =>
@@ -215,6 +295,23 @@ export function recordHistory(fs: BrainFs): { fs: BrainFs; history(): HistoryEve
         return (paths: string[]) =>
           trackReads("", "", paths, () => value.call(target, paths) as Promise<Buffer[]>);
       }
+      if (prop === "writeFile") {
+        return (path: string, content: string | Uint8Array, opts?: unknown) =>
+          trackOneShot(
+            { kind: "write", path, sha256: sha256Of(content) },
+            oneShotAt(opts),
+            () => value.call(target, path, content, opts) as Promise<CommitTurnOutcome | null>,
+          );
+      }
+      if (prop === "restoreFile") {
+        // The restored bytes are those of an earlier commit: the event holds unknown bytes.
+        return (path: string, commitId: number, meta: unknown) =>
+          trackOneShot(
+            { kind: "write", path, sha256: undefined },
+            oneShotAt(meta),
+            () => value.call(target, path, commitId, meta) as Promise<CommitTurnOutcome>,
+          );
+      }
       return value.bind(target);
     },
   });
@@ -251,9 +348,13 @@ function normalPath(path: string): string {
   return out.join("/");
 }
 
+/**
+ * A commit or checkpoint that saved the turn's changes and emptied its overlay. A checkpoint
+ * with nothing to save (`none`) leaves the overlay as it was.
+ */
 const acknowledges = (e: HistoryEvent) =>
   (e.kind === "commit" || e.kind === "checkpoint") &&
-  (e.outcome === "ok" || e.outcome === "idempotent" || e.outcome === "none");
+  (e.outcome === "ok" || e.outcome === "idempotent");
 
 /** Later of two versions: by commit id when both have one, else by the end of the reply. */
 function newer(a: Version, b: Version): number {
@@ -276,9 +377,9 @@ function changedInTurn(ordered: HistoryEvent[], r: HistoryEvent): boolean {
     if (acknowledges(e)) changed = false;
     else if (e.kind !== "read" && e.kind !== "checkpoint" && e.kind !== "commit") {
       if (e.outcome !== undefined) continue;
-      if (normalPath(e.path ?? "") === path || (e.to !== undefined && normalPath(e.to) === path)) {
-        changed = true;
-      }
+      // A copy changes its destination only: its source keeps its bytes.
+      const source = !(e.kind === "rename" && e.copy) && normalPath(e.path ?? "") === path;
+      if (source || (e.to !== undefined && normalPath(e.to) === path)) changed = true;
     }
   }
   return changed;
@@ -307,12 +408,20 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
       const acknowledged = e.outcome === "ok" || e.outcome === "idempotent";
       const list = pending.get(key(e)) ?? [];
       if (acknowledged) {
+        // The turn's overlay holds the last change of each path: an earlier change of a path
+        // that a later one in the same turn replaced never reached the store.
+        const last = new Map<string, Version>();
         for (const m of list) {
           const add = (raw: string, sha256: string | null | undefined) => {
             const path = normalPath(raw);
-            const vs = versions.get(path) ?? [];
-            vs.push({ sha256, write: m, ackSeq: e.seq, ackDone: e.done, commitId: e.commitId });
-            versions.set(path, vs);
+            last.delete(path);
+            last.set(path, {
+              sha256,
+              write: m,
+              ackSeq: e.seq,
+              ackDone: e.done,
+              commitId: e.commitId,
+            });
           };
           if (!m.path) continue;
           if (m.kind === "delete") add(m.path, null);
@@ -321,6 +430,11 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
             if (m.to) add(m.to, undefined);
           } else if (m.kind === "symlink") add(m.path, undefined);
           else add(m.path, m.sha256);
+        }
+        for (const [path, v] of last) {
+          const vs = versions.get(path) ?? [];
+          vs.push(v);
+          versions.set(path, vs);
         }
       }
       // A failed commit keeps the turn's changes: a retry of the same turn may still
@@ -338,8 +452,15 @@ export function checkHistory(events: HistoryEvent[]): HistoryReport {
     const vs = versions.get(normalPath(r.path)) ?? [];
     const before = vs.filter((v) => v.ackDone < r.seq);
     const newest = before.sort(newer).at(-1);
-    // Versions whose commit started before the read ended may be seen too.
-    const allowed = vs.filter((v) => v === newest || (v.ackSeq < r.done && !before.includes(v)));
+    // Versions whose commit started before the read ended may be seen too, unless the store put
+    // them before the newest completed one (a lower commit id).
+    const allowed = vs.filter(
+      (v) =>
+        v === newest ||
+        (v.ackSeq < r.done &&
+          !before.includes(v) &&
+          (newest === undefined || newer(v, newest) > 0)),
+    );
     if (allowed.some((v) => v.sha256 === undefined)) continue;
     const match = allowed.find((v) => v.sha256 === (r.sha256 ?? null));
     if (match) {
