@@ -1035,13 +1035,13 @@ describe("J2: the release workflow", () => {
 
 describe("the contributor docs", () => {
   it.each([
-    [1, "CLAUDE.md"],
+    [1, "AGENTS.md"],
     [2, "changelog/README.md"],
   ])("BFS-38 AC15.%i: %s says how to add an entry", (_n, doc) => {
     const whole = readFileSync(join(REPO_ROOT, doc), "utf8");
-    // CLAUDE.md: only its changelog section counts; the README is all changelog.
+    // AGENTS.md (CLAUDE.md imports it): only its changelog section counts; the README is all changelog.
     const text =
-      doc === "CLAUDE.md" ? (/^### Changelog\n[\s\S]*?(?=^#)/m.exec(whole)?.[0] ?? "") : whole;
+      doc === "AGENTS.md" ? (/^### Changelog\n[\s\S]*?(?=^#)/m.exec(whole)?.[0] ?? "") : whole;
     for (const words of [
       "changelog/entries/",
       "<YYYY-MM-DD>-<nn>-<slug>.ts",

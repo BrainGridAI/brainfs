@@ -1,0 +1,19 @@
+version: 2
+stages:
+  - plan
+  - breakdown
+  - build
+  - verify
+  - review
+  - merge-readiness
+  - post-merge
+progression:
+  verify:
+    - { when: success, to: review }
+    - when: implementationFailure
+      to: build
+      bound: { counter: verifyReturns, max: 5, exhausted: { ask: extendVerifyReturns } }
+autoApprovals:
+  merge:
+    into: dev
+    when: allGatesPass
