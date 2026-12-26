@@ -8,7 +8,7 @@
 
 One five-crate Rust workspace compiles into two deliverables:
 
-1. `@braingrid/brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`@braingrid/brainfs`), Vercel AI SDK tools (`@braingrid/brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`@braingrid/brainfs/gateway`).
+1. `@braingrid/brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`@braingrid/brainfs`), Vercel AI SDK tools (`@braingrid/brainfs/ai`), a stateless HTTP + SSE Mount Gateway (`@braingrid/brainfs/gateway`), and test helpers that check your application against the guarantees of brainfs (`@braingrid/brainfs/testing`).
 2. `brainfs` CLI binary (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
 
 ---
@@ -383,7 +383,7 @@ Full SDK signatures, `dbAdapter` pool sharing, claims, and Next.js gateway route
 
 ## Top five Postgres providers
 
-Every `brainfs` commit acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtext('brainfs'), hashtext(workspace_id))`) inside `app_commit_fs_turn`. Because `pg_advisory_xact_lock` releases automatically when the SQL transaction ends, atomic commits, reads, claims, and hybrid search work cleanly through transaction-mode connection poolers (PgBouncer, Supavisor, Neon PgBouncer, RDS Proxy).
+Every `brainfs` commit acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0))`) inside `app_commit_fs_turn`. Because `pg_advisory_xact_lock` releases automatically when the SQL transaction ends, atomic commits, reads, claims, and hybrid search work cleanly through transaction-mode connection poolers (PgBouncer, Supavisor, Neon PgBouncer, RDS Proxy).
 
 Session-scoped features have one distinction to plan around:
 
@@ -803,6 +803,7 @@ Pick a simpler or more specialized tool when your workload matches one of these 
 - [Architecture and wire protocol](docs/architecture.md): crate layout, `app_commit_fs_turn` locking, blob GC, VFS snapshot/budget invariants, and gateway endpoints.
 - [TypeScript SDK guide](docs/sdk.md): `BrainFs`, `dbAdapter`, `objectStore`, path claims, `ProjectionProvider::invoke`, `@braingrid/brainfs/ai`, and `@braingrid/brainfs/gateway`.
 - [CLI reference](docs/cli.md): every `brainfs` subcommand, `--auto` and `-- <cmd>` mount modes, `.brainfsignore`, and `user.brainfs.*` extended attributes.
+- [Guarantees](docs/guarantees.md): what brainfs guarantees, what it does not, the test that proves each guarantee, and the POSIX table of the Linux mount.
 - [Changelog](docs/changelog.md): release notes in customer language.
 
 ## License

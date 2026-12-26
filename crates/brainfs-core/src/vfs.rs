@@ -321,3 +321,57 @@ fn compile_glob_list(patterns: &[String]) -> Result<GlobSet, BrainFsError> {
         .build()
         .map_err(|err| BrainFsError::InvalidArgument(format!("failed building glob set: {err}")))
 }
+
+/// BFS-51 R6: properties of the path normalizer over generated input.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, RngSeed};
+
+    /// K2: the cases of each property; tests/unit/fv-next-contracts.test.ts pins this number.
+    const PROPERTY_CASES: u32 = 256;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: PROPERTY_CASES,
+            rng_seed: RngSeed::Fixed(20261224),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// RR6 FND121: the value that config() returns is K2's, whatever its source text holds;
+    /// tests/unit/rust-properties.test.ts requires this test to pass.
+    #[test]
+    fn the_property_config_is_k2() {
+        let c = config();
+        assert_eq!(c.cases, PROPERTY_CASES);
+        assert_eq!(c.rng_seed, RngSeed::Fixed(20261224));
+        assert!(c.failure_persistence.is_none());
+    }
+
+    /// Path-like input: names, `.`, `..`, empty segments, a leading `/`, spaces and NUL.
+    fn path_like() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec!["a", "bc", ".", "..", "", " ", "x ", "\0", "/"]),
+            0..=8,
+        )
+        .prop_map(|s| s.join("/"))
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn normalize_rel_path_is_idempotent_and_canonical(raw in prop_oneof![path_like(), any::<String>()]) {
+            if let Ok(v) = normalize_rel_path(&raw, PathViolationContext::Write) {
+                prop_assert!(!v.starts_with('/'), "{v:?} starts with /");
+                for seg in v.split('/') {
+                    prop_assert!(!seg.is_empty() && seg != "." && seg != "..", "{v:?} holds the segment {seg:?}");
+                }
+                prop_assert_eq!(normalize_rel_path(&v, PathViolationContext::Write).ok(), Some(v.clone()));
+            }
+        }
+    }
+}

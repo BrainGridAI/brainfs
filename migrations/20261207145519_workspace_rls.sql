@@ -33,7 +33,8 @@ DECLARE
   -- holds the same list; tests/unit/rls-table-lists.test.ts fails when the two differ.
   v_tenant_tables text[] := ARRAY[
     'fs_workspaces', 'fs_workspace_blobs', 'fs_files', 'fs_commits',
-    'fs_commit_changes', 'fs_path_claims', 'fs_gateway_sessions', 'fs_chunks'
+    'fs_commit_changes', 'fs_path_claims', 'fs_gateway_sessions', 'fs_chunks',
+    'fs_path_tombstones'
   ];
 BEGIN
   IF pg_catalog.current_setting('server_version_num')::int < 160000 THEN

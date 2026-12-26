@@ -26,6 +26,8 @@ use crate::sync_watch::{
 };
 
 const ROOT_INO: u64 = 1;
+/// The longest file name, in bytes, that Linux allows (NAME_MAX).
+const NAME_MAX: usize = 255;
 const ATTR_TTL: Duration = Duration::ZERO;
 
 struct FuseInodeMap {
@@ -120,6 +122,9 @@ struct OpenFdBacking {
     /// True once this handle changed the file (a write, a truncate, or a create), so its close
     /// counts as local activity for the background save.
     wrote: AtomicBool,
+    /// BFS-51 R4: the first errno a write through this handle met on the staging file. `flush`
+    /// and `fsync` report it once, then clear it.
+    error: Mutex<Option<i32>>,
     _open_permit: OpenSlotPermit,
     _ram_reservation: Option<RamReservation>,
 }
@@ -132,6 +137,31 @@ pub struct BrainFsLinuxFuse {
     open_fds: RwLock<BTreeMap<u64, OpenFdBacking>>,
     next_fh: AtomicU64,
     mirror_caller_uid: bool,
+}
+
+impl OpenFdBacking {
+    /// Keeps the first write error of the handle.
+    fn keep_error(&self, e: &std::io::Error) {
+        let mut kept = self.error.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.is_none() {
+            *kept = Some(e.raw_os_error().unwrap_or(libc::EIO));
+        }
+    }
+
+    /// The kept error, once: a later call on the same handle sees none.
+    fn take_error(&self) -> Option<i32> {
+        self.error.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+/// BFS-51 R4: the rename flags the mount honours. `Ok(true)` is `RENAME_NOREPLACE`; any other
+/// flag, a combination or an unknown bit is `EINVAL`, checked before anything changes.
+fn rename_noreplace(flags: RenameFlags) -> Result<bool, Errno> {
+    match flags.bits() {
+        0 => Ok(false),
+        b if b == libc::RENAME_NOREPLACE => Ok(true),
+        _ => Err(Errno::EINVAL),
+    }
 }
 
 impl BrainFsLinuxFuse {
@@ -349,6 +379,12 @@ impl Filesystem for BrainFsLinuxFuse {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         if let Err(e) = self.check_caller(req) {
             reply.error(e);
+            return;
+        }
+        // POSIX: a name longer than NAME_MAX is ENAMETOOLONG, also when no such file exists, so
+        // unlink, rename, rmdir and truncate of it fail as on a local disk (BFS-51 AC5).
+        if name.len() > NAME_MAX {
+            reply.error(Errno::ENAMETOOLONG);
             return;
         }
         let Ok(clean_name) = Self::validate_child_name(name) else {
@@ -725,7 +761,7 @@ impl Filesystem for BrainFsLinuxFuse {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
@@ -733,6 +769,13 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.error(e);
             return;
         }
+        let noreplace = match rename_noreplace(flags) {
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
+                return;
+            }
+        };
         let Ok(clean_name) = Self::validate_child_name(name) else {
             reply.error(Errno::EINVAL);
             return;
@@ -774,7 +817,7 @@ impl Filesystem for BrainFsLinuxFuse {
         }
         if let Err(e) = self
             .daemon
-            .rename_staging_with_unhydrated(&from_str, &to_str)
+            .rename_staging_with_unhydrated(&from_str, &to_str, noreplace)
         {
             reply.error(io_to_errno(e));
             return;
@@ -887,6 +930,7 @@ impl Filesystem for BrainFsLinuxFuse {
                     file: Mutex::new(file),
                     writable_rel,
                     wrote: AtomicBool::new(want_write && truncate),
+                    error: Mutex::new(None),
                     _open_permit: open_permit,
                     _ram_reservation: ram_reservation,
                 },
@@ -987,6 +1031,7 @@ impl Filesystem for BrainFsLinuxFuse {
                     file: Mutex::new(file),
                     writable_rel: Some(rel_plain_create),
                     wrote: AtomicBool::new(true),
+                    error: Mutex::new(None),
                     _open_permit: open_permit,
                     _ram_reservation: None,
                 },
@@ -1064,7 +1109,7 @@ impl Filesystem for BrainFsLinuxFuse {
     fn write(
         &self,
         req: &Request,
-        ino: INodeNo,
+        _ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
@@ -1081,10 +1126,12 @@ impl Filesystem for BrainFsLinuxFuse {
         if let Some(entry) = fds.get(&fh.0) {
             let mut f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                entry.keep_error(&e);
                 reply.error(io_to_errno(e));
                 return;
             }
             if let Err(e) = f.write_all(data) {
+                entry.keep_error(&e);
                 reply.error(io_to_errno(e));
                 return;
             }
@@ -1093,65 +1140,73 @@ impl Filesystem for BrainFsLinuxFuse {
             reply.written(data.len() as u32);
             return;
         }
-        drop(fds);
-
-        let Ok(rel) = self.resolve_ino(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let rel_str = rel.to_string_lossy().to_string();
-        if let Err(e) = self.daemon.ensure_hydrated_blocking(&rel_str) {
-            reply.error(Errno::from_i32(e.os_errno()));
-            return;
-        }
-        let _wg = self.daemon.acquire_write_guard(&rel_str);
-        match confined_openat_file(&self.work_dir, &rel, libc::O_WRONLY, 0) {
-            Ok(mut f) => {
-                if let Err(e) = f.seek(SeekFrom::Start(offset)) {
-                    reply.error(io_to_errno(e));
-                    return;
-                }
-                if let Err(e) = f.write_all(data) {
-                    reply.error(io_to_errno(e));
-                    return;
-                }
-                self.daemon.note_local_activity();
-                reply.written(data.len() as u32);
-            }
-            Err(e) => reply.error(io_to_errno(e)),
-        }
+        // BFS-51 R4: every open and create keeps its handle, so a write with any other handle
+        // has no file to write and no handle to keep its error on: EBADF, as flush and fsync.
+        reply.error(Errno::EBADF);
     }
 
     fn flush(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = fds.get(&fh.0) {
-            let mut f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = f.flush();
+        // RR3 FND108: as open, read and write, a flush is the mount owner's or its peer's only.
+        if let Err(e) = self.check_caller(req) {
+            reply.error(e);
+            return;
         }
-        reply.ok();
+        // BFS-51 R4: the first error of the handle reaches the caller once. Neither flush nor
+        // fsync commits to Postgres: `brainfs flush` is the barrier.
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = fds.get(&fh.0) else {
+            reply.error(Errno::EBADF);
+            return;
+        };
+        let flushed = entry.file.lock().unwrap_or_else(|e| e.into_inner()).flush();
+        if let Err(e) = &flushed {
+            entry.keep_error(e);
+        }
+        match entry.take_error() {
+            Some(errno) => reply.error(Errno::from_i32(errno)),
+            None => reply.ok(),
+        }
     }
 
     fn fsync(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
-        _datasync: bool,
+        datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = fds.get(&fh.0) {
-            let f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = f.sync_all();
+        if let Err(e) = self.check_caller(req) {
+            reply.error(e);
+            return;
         }
-        reply.ok();
+        let fds = self.open_fds.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = fds.get(&fh.0) else {
+            reply.error(Errno::EBADF);
+            return;
+        };
+        let synced = {
+            let f = entry.file.lock().unwrap_or_else(|e| e.into_inner());
+            if datasync {
+                f.sync_data()
+            } else {
+                f.sync_all()
+            }
+        };
+        if let Err(e) = &synced {
+            entry.keep_error(e);
+        }
+        match entry.take_error() {
+            Some(errno) => reply.error(Errno::from_i32(errno)),
+            None => reply.ok(),
+        }
     }
 
     fn fsyncdir(

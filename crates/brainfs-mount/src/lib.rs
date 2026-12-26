@@ -85,7 +85,29 @@ struct CoreTreeState {
     dirty_pins: BTreeMap<String, String>,
     explicit_dirs: BTreeSet<String>,
     deleted_expected: BTreeMap<String, Option<String>>,
+    /// The commit of each path that a remote delete or rename removed and that no newer write
+    /// has filled again. A save that committed before that removal adds no node for the path.
+    removed_at: BTreeMap<String, i64>,
     ignore: BrainFsIgnore,
+}
+
+/// The most removals that `removed_at` keeps; past it the oldest go first.
+const REMOVED_AT_LIMIT: usize = 4096;
+
+impl CoreTreeState {
+    fn note_removed(&mut self, rel: &str, commit_id: i64) {
+        self.removed_at.insert(rel.to_string(), commit_id);
+        if self.removed_at.len() > REMOVED_AT_LIMIT {
+            let oldest = self
+                .removed_at
+                .iter()
+                .min_by_key(|(_, cid)| **cid)
+                .map(|(p, _)| p.clone());
+            if let Some(p) = oldest {
+                self.removed_at.remove(&p);
+            }
+        }
+    }
 }
 
 pub struct MountVfsCore {
@@ -94,6 +116,18 @@ pub struct MountVfsCore {
     tree: RwLock<CoreTreeState>,
     handles: RwLock<BTreeMap<u64, OpenHandleEntry>>,
     next_fh: AtomicU64,
+}
+
+/// A file that a save of the mount wrote or removed, as its mutation sent it. `deleted` marks a
+/// delete, or the source path of a rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    pub path: String,
+    pub sha256: Option<String>,
+    pub byte_size: u64,
+    pub mode: i32,
+    pub symlink_target: Option<String>,
+    pub deleted: bool,
 }
 
 impl MountVfsCore {
@@ -122,6 +156,7 @@ impl MountVfsCore {
                 dirty_pins: BTreeMap::new(),
                 explicit_dirs,
                 deleted_expected: BTreeMap::new(),
+                removed_at: BTreeMap::new(),
                 ignore: BrainFsIgnore::default(),
             }),
             handles: RwLock::new(BTreeMap::new()),
@@ -238,6 +273,90 @@ impl MountVfsCore {
         Ok(())
     }
 
+    /// A save of this mount committed `paths` as `commit_id`: their nodes take that commit id.
+    /// The event of that commit does not apply here, because the save moved the head past it.
+    /// BFS-51 R9: after a save, each saved file reports the commit that holds it. A file that
+    /// the mount created has no node yet; the save adds one from the saved content, as a seeded
+    /// remote file has, so `user.brainfs.commit_id` answers for it too.
+    pub fn note_saved_files(&self, saved: &[SavedFile], commit_id: i64) {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        for f in saved {
+            let rel = normalize_mount_rel(&f.path);
+            if f.deleted {
+                // A node that a newer commit or a local edit owns stays.
+                if guard
+                    .files
+                    .get(&rel)
+                    .is_some_and(|n| !n.dirty && n.commit_id < commit_id)
+                {
+                    guard.files.remove(&rel);
+                }
+                continue;
+            }
+            let tier = if f.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
+                "inline"
+            } else {
+                "object"
+            };
+            if let Some(node) = guard.files.get_mut(&rel) {
+                if node.commit_id >= commit_id {
+                    continue;
+                }
+                node.commit_id = commit_id;
+                if node.dirty {
+                    continue;
+                }
+                if let Some(sha256) = &f.sha256 {
+                    if &node.sha256 != sha256 {
+                        node.mtime_ns = now_ns.max(node.mtime_ns + 1_000_000);
+                        node.sha256 = sha256.clone();
+                    }
+                    node.byte_size = f.byte_size;
+                    node.mode = f.mode;
+                    node.symlink_target = f.symlink_target.clone();
+                    node.tier = tier.to_string();
+                    node.expected_sha256 = Some(sha256.clone());
+                }
+                continue;
+            }
+            let Some(sha256) = f.sha256.clone() else {
+                continue;
+            };
+            // RR8 FND55: a remote delete or rename newer than this save removed the path.
+            if guard
+                .removed_at
+                .get(&rel)
+                .is_some_and(|cid| *cid > commit_id)
+            {
+                continue;
+            }
+            ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
+            guard.files.insert(
+                rel.clone(),
+                MountFileNode {
+                    path: rel,
+                    sha256: sha256.clone(),
+                    byte_size: f.byte_size,
+                    mode: f.mode,
+                    symlink_target: f.symlink_target.clone(),
+                    commit_id,
+                    mtime_ns: now_ns,
+                    dirty: false,
+                    tier: tier.to_string(),
+                    claim: String::new(),
+                    is_projection: false,
+                    is_executable_tool: false,
+                    expected_sha256: Some(sha256),
+                    custom_xattrs: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
     pub fn apply_tree_snapshot(
         &self,
         head_commit_id: i64,
@@ -349,6 +468,7 @@ impl MountVfsCore {
                     continue;
                 }
                 guard.files.remove(&rel);
+                guard.note_removed(&rel, event.commit_id);
                 continue;
             }
 
@@ -360,6 +480,7 @@ impl MountVfsCore {
                     let is_dirty = guard.files.get(&prev_rel).is_some_and(|n| n.dirty);
                     if !is_dirty {
                         guard.files.remove(&prev_rel);
+                        guard.note_removed(&prev_rel, event.commit_id);
                     }
                 }
             }
@@ -367,6 +488,7 @@ impl MountVfsCore {
             let Some(ref new_sha) = ch.sha256 else {
                 continue;
             };
+            guard.removed_at.remove(&rel);
             ensure_parent_dirs(&mut guard.explicit_dirs, &rel);
             let tier = if ch.byte_size as usize <= K1_INLINE_BLOB_THRESHOLD {
                 "inline".to_string()
@@ -755,6 +877,126 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// BFS-51 R9 (RR1 FND6): a save of a file that the mount created gives it a node with the
+    /// save's commit, so its commit_id attribute answers; a save of a known file moves it forward.
+    #[test]
+    fn a_saved_new_file_reports_its_commit_id() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        core.seed_remote_file("/a.txt", &sha256_hex(b"seed"), 4, 0o644, 3, 1000);
+        let saved = |path: &str, bytes: &[u8]| SavedFile {
+            path: path.to_string(),
+            sha256: Some(sha256_hex(bytes)),
+            byte_size: bytes.len() as u64,
+            mode: 0o644,
+            symlink_target: None,
+            deleted: false,
+        };
+        core.note_saved_files(&[saved("new/b.txt", b"fresh"), saved("a.txt", b"next")], 9);
+        let read = |p: &str| match core.getxattr(p, "user.brainfs.commit_id", 64) {
+            Ok(XattrReply::Data(v)) => String::from_utf8(v).unwrap(),
+            other => panic!("{p}: {other:?}"),
+        };
+        assert_eq!(read("/new/b.txt"), "9");
+        assert_eq!(read("/a.txt"), "9");
+        let node = core.stat_node("/new/b.txt").unwrap();
+        assert_eq!((node.byte_size, node.dirty), (5, false));
+        // An older commit never moves a node back.
+        core.note_saved_files(&[saved("a.txt", b"next")], 4);
+        assert_eq!(read("/a.txt"), "9");
+    }
+
+    /// BFS-51 R9 (RR2 FND63, FND64): a save of a known file gives its node the saved content
+    /// (size, tier, hash), and a saved delete or rename source removes the node.
+    #[test]
+    fn a_save_updates_the_node_content_and_removes_deleted_paths() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        core.seed_remote_file("/a.txt", &sha256_hex(b"x"), 1, 0o644, 3, 1000);
+        core.seed_remote_file("/gone.txt", &sha256_hex(b"g"), 1, 0o644, 3, 1000);
+        core.seed_remote_file("/old.txt", &sha256_hex(b"o"), 1, 0o644, 3, 1000);
+        let big = vec![7u8; 300_000];
+        let file = |path: &str, bytes: &[u8], deleted: bool| SavedFile {
+            path: path.to_string(),
+            sha256: (!deleted).then(|| sha256_hex(bytes)),
+            byte_size: bytes.len() as u64,
+            mode: 0o600,
+            symlink_target: None,
+            deleted,
+        };
+        core.note_saved_files(
+            &[
+                file("a.txt", &big, false),
+                file("gone.txt", b"", true),
+                file("old.txt", b"", true),
+                file("new.txt", b"o", false),
+            ],
+            9,
+        );
+        let a = core.stat_node("/a.txt").unwrap();
+        assert_eq!(a.sha256, sha256_hex(&big));
+        assert_eq!(
+            a.expected_sha256.as_deref(),
+            Some(sha256_hex(&big).as_str())
+        );
+        assert_eq!(
+            (a.byte_size, a.mode, a.tier.as_str()),
+            (300_000, 0o600, "object")
+        );
+        assert!(a.mtime_ns > 1000);
+        assert!(core.stat_node("/gone.txt").is_err());
+        assert!(core.stat_node("/old.txt").is_err());
+        assert_eq!(core.stat_node("/new.txt").unwrap().commit_id, 9);
+        // An older save neither removes nor rewrites a node that a newer commit holds.
+        core.note_saved_files(&[file("a.txt", b"x", false), file("new.txt", b"", true)], 4);
+        assert_eq!(core.stat_node("/a.txt").unwrap().byte_size, 300_000);
+        assert!(core.stat_node("/new.txt").is_ok());
+    }
+
+    /// BFS-51 R9 (RR8 FND55): a save whose commit is older than a remote delete that the mount
+    /// already applied adds no node for the deleted path; a newer save does.
+    #[test]
+    fn a_save_older_than_a_remote_delete_does_not_bring_the_path_back() {
+        let fetcher = CountingTestFetcher::new(0);
+        let core = MountVfsCore::new("kernos", MountBudgetConfig::default(), fetcher, None);
+        let delete = |commit_id: i64, path: &str| brainfs_core::history::CommitEvent {
+            commit_id,
+            workspace_id: "kernos".to_string(),
+            session_id: "remote".to_string(),
+            turn_id: format!("t{commit_id}"),
+            message: "delete".to_string(),
+            created_at: chrono::Utc::now(),
+            changes: vec![brainfs_core::history::CommitChange {
+                commit_id,
+                workspace_id: "kernos".to_string(),
+                path: path.to_string(),
+                previous_path: None,
+                op: "delete".to_string(),
+                sha256: None,
+                previous_sha256: Some(sha256_hex(b"fresh")),
+                mode: 0o644,
+                symlink_target: None,
+                byte_size: 0,
+            }],
+        };
+        let saved = |path: &str| SavedFile {
+            path: path.to_string(),
+            sha256: Some(sha256_hex(b"fresh")),
+            byte_size: 5,
+            mode: 0o644,
+            symlink_target: None,
+            deleted: false,
+        };
+        // The save committed at 5; the catch-up applied a remote delete at 6 before the save
+        // reached its bookkeeping.
+        core.apply_remote_commit_event(&delete(6, "new.txt"), 1000);
+        core.note_saved_files(&[saved("new.txt")], 5);
+        assert!(core.stat_node("/new.txt").is_err());
+        // A save newer than the delete makes the path again.
+        core.note_saved_files(&[saved("new.txt")], 7);
+        assert_eq!(core.stat_node("/new.txt").unwrap().commit_id, 7);
+    }
 
     struct CountingTestFetcher {
         blobs: RwLock<BTreeMap<String, Vec<u8>>>,

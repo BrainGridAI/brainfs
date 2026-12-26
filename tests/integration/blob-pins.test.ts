@@ -289,6 +289,14 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
     testDb = await startTestPostgresContainer();
     databaseUrl = testDb.url;
     pool = new pg.Pool({ connectionString: databaseUrl, max: 40 });
+    // pool.end() resolves before each client's socket has closed, and the forced drop of the
+    // database then ends that socket with 57P01 on a client that no longer has a listener. Only
+    // that shutdown error is ignored; any other client error still surfaces.
+    pool.on("connect", (client) => {
+      client.on("error", (err: Error & { code?: string }) => {
+        if (err.code !== "57P01") throw err;
+      });
+    });
     await BrainFs.open({ workspaceId: "bootstrap-pins", databaseUrl, migrate: true });
   });
 
@@ -1024,12 +1032,13 @@ describe("BFS-15 blob pins on the Postgres stores", () => {
         for (let i = 0; i < 200; i += batch) {
           await raceRound();
         }
-        // The race must happen: some pins win and some lose to a GC claim. A run where one
-        // outcome has not occurred yet races up to 400 more blobs, so timing alone does not
-        // fail the test; 0 of 600 means no race happened.
+        // The race must happen: some pins win and some lose to a GC claim. A pin loses in about
+        // 1 to 2 of 100 races on an idle machine and fewer under load (BFS-51: 0 of 600 in two
+        // loaded check runs). A run where one outcome has not occurred yet races up to 1800 more
+        // blobs, so timing alone does not fail the test; 0 of 2000 means no race happened.
         for (
           let extra = 0;
-          extra < 400 && (count("pinned") === 0 || count("blob_not_found") === 0);
+          extra < 1800 && (count("pinned") === 0 || count("blob_not_found") === 0);
           extra += batch
         ) {
           await raceRound();

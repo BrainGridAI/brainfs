@@ -38,6 +38,8 @@ flowchart LR
 | `crates/brainfs-mount` | OS-independent mount VFS engine (`cache.rs`, `budget.rs`, open-fd snapshots, cancellation-safe singleflight hydration, xattrs, `.brainfsignore`), plus `fuse_linux.rs`, `nfs_macos.rs`, and `sync_watch.rs`. |
 | `crates/brainfs-cli` | Standalone `brainfs` binary (`migrate`, `serve`, `token`, `ls`, `tree`, `cat`, `push`, `pull`, `mv`, `log`, `diff`, `restore`, `index`, `search`, `exec`, `mount`, `sync`, `flush`, `status`, `unmount`, `fsck`). |
 
+The npm package has four entry points: `@braingrid/brainfs` (the SDK), `@braingrid/brainfs/ai` (Vercel AI SDK tools), `@braingrid/brainfs/gateway` (the Mount Gateway) and `@braingrid/brainfs/testing` (the model runner, the history check, fault wrappers and `fsck` for your tests; see [guarantees.md](guarantees.md)).
+
 Every network client in the workspace compiles against `rustls`. `Cargo.lock` contains zero occurrences of `openssl-sys` or `native-tls`, so `cargo zigbuild --release --target x86_64-unknown-linux-musl` produces a single self-contained Linux binary.
 
 ## Postgres schema and atomic turn commit
@@ -54,7 +56,7 @@ Timestamped SQL migrations define the storage engine. `migrate` records each one
 
 Every turn buffers writes, ranged edits, deletes, and renames in memory, then commits in one database round trip:
 
-1. The transaction acquires `pg_advisory_xact_lock(hashtext('brainfs'), hashtext(p_workspace_id))`, serializing concurrent writers on the same `workspace_id` without blocking other tenants.
+1. The transaction acquires `pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0))`, serializing concurrent writers on the same `workspace_id` without blocking other tenants.
 2. If `(workspace_id, session_id, turn_id)` already exists in `fs_commits`, the function returns the original `commit_id` immediately without duplicating rows.
 3. For every touched path, the function verifies active `fs_path_claims` (`exclusive` lease blocks other sessions) and checks `expected_sha256` against the current `fs_files.sha256` (`conflict` error on mismatch).
 4. Net workspace byte delta is checked against `fs_workspaces.max_bytes` across writes, overwrites, and renames (`quota_exceeded` on overflow).

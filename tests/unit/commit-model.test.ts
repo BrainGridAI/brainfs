@@ -6,6 +6,7 @@ import {
   type BrainFsTurn,
   type CommitTurnOutcome,
 } from "@braingrid/brainfs";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   checkProperty,
@@ -18,7 +19,7 @@ import {
   QUOTA_BYTES,
   readFvConfig,
   runAgainstModel,
-} from "../support/commit-model.js";
+} from "../../packages/brainfs/dist/testing/model.js";
 
 // BFS-44: the commit protocol on the in-memory store. The Postgres runs of the same model are in
 // tests/integration/commit-model.test.ts and tests/integration/commit-model-rls.test.ts.
@@ -93,7 +94,7 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
       });
       await runAgainstModel(fs, ops);
     };
-    const details = await checkProperty(prop, { seed: FV.seed, numRuns: FV.runs.memory });
+    const details = await checkProperty(fc, prop, { seed: FV.seed, numRuns: FV.runs.memory });
     const ms = Date.now() - started;
     process.stdout.write(`[FV] in-memory: ${details.numRuns} runs, ${ms} ms\n`);
     expect(details.failed, details.failed ? describeFailure(details) : "").toBe(false);
@@ -174,6 +175,7 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
   it("BFS-44 AC1.4: a harness error in the first run is kept after shrinking", async () => {
     let calls = 0;
     const details = await checkProperty(
+      fc,
       async () => {
         calls += 1;
         if (calls === 1) throw new Error("harness");
@@ -399,7 +401,8 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     });
   });
 
-  it("BFS-44 AC20: fast-check is an exact root dev dependency and the npm package does not name it", () => {
+  // BFS-51 R11: the npm package names fast-check as an optional peer only.
+  it("BFS-44 AC20: fast-check is an exact root dev dependency and an optional peer of the npm package only", () => {
     const fields = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
     const root = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
     const pkg = JSON.parse(
@@ -408,8 +411,10 @@ describe("BFS-44 the model of the turn protocol on the in-memory store", () => {
     expect(root.devDependencies?.["fast-check"]).toMatch(/^[0-9]+\.[0-9]+\.[0-9]+$/);
     for (const field of fields) {
       if (field !== "devDependencies") expect(root[field]?.["fast-check"]).toBeUndefined();
-      expect(pkg[field]?.["fast-check"]).toBeUndefined();
+      if (field !== "peerDependencies") expect(pkg[field]?.["fast-check"]).toBeUndefined();
     }
+    expect(pkg.peerDependencies?.["fast-check"]).toBeDefined();
+    expect(pkg.peerDependenciesMeta?.["fast-check"]).toEqual({ optional: true });
     expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
   });
 });

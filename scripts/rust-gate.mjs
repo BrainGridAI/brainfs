@@ -65,6 +65,9 @@ function buildDist() {
       ...(existsSync("packages/brainfs/src/gateway/index.ts")
         ? ["packages/brainfs/src/gateway/index.ts"]
         : []),
+      ...(existsSync("packages/brainfs/src/testing/index.ts")
+        ? ["packages/brainfs/src/testing/index.ts"]
+        : []),
     ],
     { stdio: "inherit", env },
   );
@@ -79,6 +82,8 @@ function buildDist() {
 function buildTestBinaries() {
   const linuxArch = arch() === "arm64" ? "aarch64" : "x86_64";
   runCargo(["build", "--release", "--locked", "-p", "brainfs-cli"]);
+  // BFS-51 R5: the Rust side of the SQL twin test (tests/integration/sql-twins.test.ts).
+  runCargo(["build", "--locked", "-p", "brainfs-core", "--example", "twin_oracle"]);
   runCargo([
     "zigbuild",
     "--release",

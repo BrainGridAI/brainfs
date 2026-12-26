@@ -133,8 +133,10 @@ export const MUTANTS: SqlMutant[] = [
     id: "M16-star-crosses-slash",
     fn: "app_glob_matches",
     breaks: "A `*` in a claim pattern matches across `/`.",
-    find: "v_rx := v_rx || '[^/]*';",
-    replace: "v_rx := v_rx || '.*';",
+    // BFS-51: the glob of 20261224165141 also writes '[^/]*' for a part-segment `**`, so the
+    // site names the branch of a single `*`.
+    find: "ELSIF v_ch = '*' THEN\n      v_rx := v_rx || '[^/]*';",
+    replace: "ELSIF v_ch = '*' THEN\n      v_rx := v_rx || '.*';",
   },
   {
     id: "M17-ancestor-is-the-path",

@@ -121,6 +121,8 @@ describe("BFS-36 R2: migrate once into a template", () => {
       "20261206221023_perf_bulk_ops",
       "20261207101551_blob_pins",
       "20261207145518_workspace_rpcs",
+      "20261224160822_path_tombstones",
+      "20261224165141_twin_glob_and_symlink",
     ]);
   });
 
