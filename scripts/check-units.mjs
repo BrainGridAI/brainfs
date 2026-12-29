@@ -17,6 +17,9 @@
 //   node scripts/check-units.mjs list
 //     The groups and units as JSON.
 //
+// A unit with `release: true` runs in a release run only: KIT_RELEASE_TREE=1, or a detached head
+// (`kit release worktree` checks out one). Every other run leaves it out and says so.
+//
 // The kit runs the Mac units of a shard one after another, in list order. The supervisor lets the
 // units of one shared build run at the same time and still gives each unit its own command, exit
 // and report.
@@ -86,7 +89,22 @@ export const E2E_FLOWS = [
   "live-vercel",
   "live-modal",
   "bench",
+  "bench-live",
 ];
+
+/**
+ * The units that run in a release run only: the W1 wall-time benchmark of blob pins, the live
+ * cloud flows and the live cloud benchmark. The PR run keeps a test for each of their guards
+ * (tests/unit/check-units.test.ts names them).
+ */
+export const RELEASE_UNITS = ["int:bench", "e2e:live-vercel", "e2e:live-modal", "e2e:bench-live"];
+
+/** True in a release run: KIT_RELEASE_TREE=1, or a detached head. */
+export function releaseRun(env = process.env, cwd = ROOT) {
+  if (env.KIT_RELEASE_TREE === "1") return true;
+  // `git symbolic-ref -q HEAD` exits 1 on a detached head, 0 on a branch.
+  return spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd, stdio: "ignore" }).status === 1;
+}
 
 const RUST_GATE = ["node", "scripts/rust-gate.mjs"];
 
@@ -114,6 +132,16 @@ const BUILDS = {
  * `estSecs` is the measured time of the unit (scripts/kit-units.mjs gives it to the kit).
  */
 export function units() {
+  const release = (unit) => (RELEASE_UNITS.includes(unit.id) ? { ...unit, release: true } : unit);
+  return allUnits().map(release);
+}
+
+/** The units of this run: a run that is not a release run leaves out the release units. */
+export function unitsOfRun(release = releaseRun()) {
+  return units().filter((unit) => release || !unit.release);
+}
+
+function allUnits() {
   const vitest = (id, group, phase, lane, estSecs, project, files, env = {}) => ({
     id,
     group,
@@ -162,10 +190,11 @@ export function units() {
       vitest(
         `e2e:${flow}`,
         "e2e",
-        flow === "bench" ? 2 : 1,
-        // One ngrok tunnel at a time: the live flows share a lane, the bench runs after them.
-        flow.startsWith("live-") ? "ngrok" : flow,
-        { "local-cli": 150, "sync-fallback": 60, "suspend-resume": 60 }[flow] ?? 120,
+        flow.startsWith("bench") ? 2 : 1,
+        // One ngrok tunnel at a time: the live flows share a lane, the two bench flows run after
+        // them, one after the other.
+        flow.startsWith("live-") ? "ngrok" : flow.startsWith("bench") ? "bench" : flow,
+        { "local-cli": 150, "sync-fallback": 60, "suspend-resume": 60, bench: 60 }[flow] ?? 120,
         "e2e",
         [E2E_FILE],
         { BRAINFS_E2E_FLOW: flow },
@@ -177,7 +206,7 @@ export function units() {
 export const GROUPS = Object.keys(BUILDS);
 
 function groupUnits(group) {
-  return units().filter((unit) => unit.group === group);
+  return unitsOfRun().filter((unit) => unit.group === group);
 }
 
 /** The command of a unit. A vitest unit writes its JUnit report to `report`. */
@@ -386,8 +415,15 @@ function tail(path, lines) {
 }
 
 function pickUnits(group, ids) {
-  const list = groupUnits(group);
+  const list = ids.length === 0 ? groupUnits(group) : units().filter((u) => u.group === group);
   if (ids.length === 0) {
+    for (const unit of units().filter(
+      (u) => u.group === group && u.release && !list.some((v) => v.id === u.id),
+    )) {
+      process.stdout.write(
+        `[check-units] ${unit.id} runs in a release run only (KIT_RELEASE_TREE=1 or a detached head): it does not run here\n`,
+      );
+    }
     for (const unit of list.filter((u) => u.platform && u.platform !== process.platform)) {
       process.stdout.write(
         `[check-units] ${unit.id} needs ${unit.platform}: it does not run here\n`,

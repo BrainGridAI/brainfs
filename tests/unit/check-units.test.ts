@@ -1,7 +1,8 @@
 // The test units of the check run (scripts/check-units.mjs, scripts/kit-units.mjs): each test runs
 // once, in one unit, and no test file or Rust test is left out of every unit.
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -9,7 +10,10 @@ import {
   E2E_FILE,
   E2E_FLOWS,
   integrationFiles,
+  RELEASE_UNITS,
+  releaseRun,
   units,
+  unitsOfRun,
 } from "../../scripts/check-units.mjs";
 
 const ROOT = process.cwd();
@@ -24,6 +28,7 @@ interface Unit {
   files?: string[];
   env?: Record<string, string>;
   argv?: string[];
+  release?: boolean;
 }
 
 const ALL = units() as Unit[];
@@ -103,6 +108,78 @@ describe("the check run units", () => {
     for (const flow of E2E_FLOWS) {
       expect(src, flow).toMatch(new RegExp(`(it|describe)\\.runIf\\([^\\n]*inFlow\\("${flow}"\\)`));
     }
+    // A describe of more than one flow gates each of its tests to one flow, so no test runs twice.
+    const lines = src.split("\n");
+    const starts = lines.flatMap((line, i) => (/^ {2}(describe|it|test)\b/.test(line) ? [i] : []));
+    const shared = starts.filter((i) => lines[i]?.includes(" || "));
+    expect(shared.length).toBeGreaterThan(1);
+    for (const start of shared) {
+      const end = starts.find((i) => i > start) ?? lines.length;
+      const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
+      expect(tests.length, lines[start]).toBeGreaterThan(1);
+      for (const line of tests) {
+        expect(line, line).toMatch(/^ {6}it\.runIf\(inFlow\("[a-z-]+"\)\)\(/);
+      }
+    }
+  });
+
+  it("the bench and the live cloud units run in a release run only", () => {
+    expect(ALL.filter((u) => u.release).map((u) => u.id)).toEqual(RELEASE_UNITS);
+    expect(RELEASE_UNITS).toEqual([
+      "int:bench",
+      "e2e:live-vercel",
+      "e2e:live-modal",
+      "e2e:bench-live",
+    ]);
+    expect(unitsOfRun(true)).toEqual(ALL);
+    expect(unitsOfRun(false).map((u: Unit) => u.id)).toEqual(
+      ALL.filter((u) => !RELEASE_UNITS.includes(u.id)).map((u) => u.id),
+    );
+    expect(ALL.find((u) => u.id === "int:bench")?.files).toEqual([
+      "tests/integration/blob-pins-bench.test.ts",
+    ]);
+    // The live part of the bench leaves the PR run; its dry-run part stays (e2e:bench).
+    const src = readFileSync(join(ROOT, E2E_FILE), "utf8");
+    expect(src).toMatch(/it\.runIf\(inFlow\("bench-live"\)\)\(\s*"BFS-14 AC3\.2:/);
+    expect(src).toMatch(/it\.runIf\(inFlow\("bench"\)\)\(\s*"BFS-14 AC3\.1:/);
+  });
+
+  it("a release run is KIT_RELEASE_TREE=1 or a detached head", () => {
+    const dir = mkdtempSync(join(tmpdir(), "check-units-release-"));
+    try {
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+          cwd: dir,
+          stdio: "ignore",
+        });
+      git("init", "-q", "-b", "main");
+      git("commit", "-q", "--allow-empty", "-m", "one");
+      expect(releaseRun({}, dir)).toBe(false);
+      expect(releaseRun({ KIT_RELEASE_TREE: "1" }, dir)).toBe(true);
+      git("checkout", "-q", "--detach");
+      expect(releaseRun({}, dir)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the PR run keeps a test for each guard of a release unit", () => {
+    const pr = unitsOfRun(false) as Unit[];
+    const inUnit = (id: string) => pr.find((u) => u.id === id);
+    // The pin scope (RB1): blob-pins in int:pg-core, blob-pins-memory-store in the unit project.
+    expect(inUnit("int:pg-core")?.files).toContain("tests/integration/blob-pins.test.ts");
+    expect(statSync(join(ROOT, "tests/unit/blob-pins-memory-store.test.ts")).isFile()).toBe(true);
+    // The gateway tokens: AC13 and AC10 in e2e:local-cli, AC20 in e2e:suspend-resume.
+    expect(inUnit("e2e:local-cli")).toBeDefined();
+    expect(inUnit("e2e:suspend-resume")).toBeDefined();
+    const src = readFileSync(join(ROOT, E2E_FILE), "utf8");
+    for (const [flow, test] of [
+      ["local-cli", "BFS-1 AC13:"],
+      ["local-cli", "BFS-1 AC10:"],
+      ["suspend-resume", "BFS-1 AC20:"],
+    ]) {
+      expect(src, test).toMatch(new RegExp(`it\\.runIf\\(inFlow\\("${flow}"\\)\\)\\(\\s*"${test}`));
+    }
   });
 
   it("the vitest projects split the integration files from the console e2e file", async () => {
@@ -128,12 +205,21 @@ describe("the check run units", () => {
   });
 
   it("the kit unit list has a build unit, then every unit of the group, each with a JUnit report", () => {
-    const out = execFileSync("node", ["scripts/kit-units.mjs"], {
-      cwd: ROOT,
-      encoding: "utf8",
-      env: { ...process.env, KIT_CHECKS: "", KIT_LEVEL_CHECKS: "" },
-    });
-    const kit = JSON.parse(out).units as Array<{
+    const list = (release: string) =>
+      JSON.parse(
+        execFileSync("node", ["scripts/kit-units.mjs"], {
+          cwd: ROOT,
+          encoding: "utf8",
+          env: { ...process.env, KIT_CHECKS: "", KIT_LEVEL_CHECKS: "", KIT_RELEASE_TREE: release },
+        }),
+      ).units as Array<{ id: string }>;
+    // This checkout's HEAD decides the run without KIT_RELEASE_TREE; with it, every unit runs.
+    const run = new Set((unitsOfRun(releaseRun({})) as Unit[]).map((u) => u.id));
+    const other = list("").map((u) => u.id);
+    expect(other.filter((id) => ALL.some((u) => u.id === id))).toEqual(
+      ALL.filter((u) => run.has(u.id)).map((u) => u.id),
+    );
+    const kit = list("1") as Array<{
       id: string;
       check: string;
       estSecs?: number;

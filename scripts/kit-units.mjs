@@ -13,7 +13,10 @@
 // the units in their parallel lanes; each later unit waits for its own result and exits with it.
 // A Mac shard runs no setup hook, and a new checkout has no CLI binary under `target/`: the build
 // unit builds the binaries the tests read (`rust-gate.mjs test-binaries`).
-import { units as checkUnits } from "./check-units.mjs";
+//
+// The release units of scripts/check-units.mjs (RELEASE_UNITS) are listed in a release run only:
+// KIT_RELEASE_TREE=1, or a detached head.
+import { unitsOfRun } from "./check-units.mjs";
 
 const DOCKER_REASON =
   "needs Docker (the test Postgres and the FUSE3 container) and the ngrok endpoint; a sandbox has neither";
@@ -31,7 +34,7 @@ function groupUnits(group, check, kind, buildSecs, buildArgs = []) {
       argv: [...CHECK_UNITS, "start", group, ...buildArgs],
       ...mac,
     },
-    ...checkUnits()
+    ...unitsOfRun()
       .filter((unit) => unit.group === group)
       .map((unit) => ({
         id: unit.id,
