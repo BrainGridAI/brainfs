@@ -100,23 +100,111 @@ function propertyTestsOutside(files: Record<string, string>): string[] {
 }
 
 /**
- * True when a Rust source holds a doc test: a fence in a `///` or `//!` line, in a block comment
- * or a #[doc] string, or an indented code block (4 spaces after a blank doc line).
+ * The doc comments of a Rust source, each as its text lines: the `///` and `//!` lines of a run
+ * (one doc each), the doc block comments (opened by slash-star-star or slash-star-bang), and
+ * the strings of #[doc = "..."]. String and char literals are skipped, so a glob string that
+ * holds slash-star-star is no comment.
  */
-function hasDocTest(src: string): boolean {
-  const blocks = src.match(/\/\*[\s\S]*?\*\//g) ?? [];
-  if (/\/\/[^\n]*```/.test(src) || /#\[doc[^\]]*```/.test(src)) return true;
-  if (blocks.some((block) => block.includes("```"))) return true;
-  let blank = true;
-  for (const line of src.split("\n")) {
-    const doc = line.match(/^\s*\/\/[/!](?![/!])( ?)(.*)$/);
-    if (!doc) {
-      blank = true;
+function rustDocs(src: string): string[][] {
+  const docs: string[][] = [];
+  let lineRun: string[] | null = null;
+  let i = 0;
+  const endRun = () => {
+    if (lineRun) docs.push(lineRun);
+    lineRun = null;
+  };
+  while (i < src.length) {
+    const rest = src.slice(i, i + 3);
+    if (src.startsWith("//", i)) {
+      const end = src.indexOf("\n", i) === -1 ? src.length : src.indexOf("\n", i);
+      const line = src.slice(i, end);
+      const doc = /^\/\/[/!](?![/!])/.test(line);
+      if (doc) {
+        lineRun ??= [];
+        lineRun.push(line.slice(3).replace(/^ /, ""));
+      } else endRun();
+      i = end + 1;
       continue;
     }
-    const text = doc[2] ?? "";
-    if (blank && /^( {4}|\t)\S/.test(text)) return true;
-    blank = text.trim() === "";
+    if (src.startsWith("/*", i)) {
+      endRun();
+      let depth = 0;
+      let j = i;
+      while (j < src.length) {
+        if (src.startsWith("/*", j)) {
+          depth++;
+          j += 2;
+        } else if (src.startsWith("*/", j)) {
+          depth--;
+          j += 2;
+          if (depth === 0) break;
+        } else j++;
+      }
+      const block = src.slice(i, j);
+      if (/^\/\*[*!]/.test(block) && !/^\/\*\*\*/.test(block) && block !== "/**/") {
+        docs.push(
+          block
+            .slice(3, -2)
+            .split("\n")
+            .map((line) => line.replace(/^\s*\* ?/, (m) => (m.includes("*") ? "" : m))),
+        );
+      }
+      i = j;
+      continue;
+    }
+    if (/^r#*"/.test(src.slice(i, i + 8)) && !/\w/.test(src[i - 1] ?? "")) {
+      const hashes = (src.slice(i + 1).match(/^#*/) ?? [""])[0];
+      const close = `"${hashes}`;
+      const end = src.indexOf(close, i + 2 + hashes.length);
+      i = end === -1 ? src.length : end + close.length;
+      continue;
+    }
+    if (src[i] === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
+      const text = src.slice(i + 1, j);
+      if (/#\[doc\s*=\s*$/.test(src.slice(Math.max(0, i - 20), i))) {
+        docs.push(text.split("\\n"));
+      }
+      i = j + 1;
+      continue;
+    }
+    if (src[i] === "'" && /^'(\\.|[^\\'])'/.test(src.slice(i, i + 4 + 6))) {
+      // A char literal ('"', '\\'', '\\u{..}'); a lifetime has no closing quote and goes on.
+      const m = src.slice(i).match(/^'(\\u\{[0-9a-fA-F]+\}|\\.|[^\\'])'/);
+      i += m ? m[0].length : 1;
+      continue;
+    }
+    if (src[i] === "\n" && rest !== "") {
+      // A blank line or code between doc lines ends a run of them.
+      const next = src.slice(i + 1).match(/^\s*/)?.[0] ?? "";
+      if (
+        !src.startsWith("///", i + 1 + next.length) &&
+        !src.startsWith("//!", i + 1 + next.length)
+      ) {
+        endRun();
+      }
+    }
+    i++;
+  }
+  endRun();
+  return docs;
+}
+
+/**
+ * True when a Rust source holds a doc test: a fence in any doc comment, or an indented code
+ * block (after a blank line, a line indented 4 more than the doc's text).
+ */
+function hasDocTest(src: string): boolean {
+  for (const lines of rustDocs(src)) {
+    if (lines.some((line) => line.includes("```"))) return true;
+    const indents = lines.filter((l) => l.trim()).map((l) => l.length - l.trimStart().length);
+    const base = Math.min(...indents);
+    for (let k = 1; k < lines.length; k++) {
+      const line = lines[k] ?? "";
+      const indent = line.length - line.trimStart().length;
+      if (line.trim() && (lines[k - 1] ?? "").trim() === "" && indent >= base + 4) return true;
+    }
   }
   return false;
 }
@@ -493,6 +581,12 @@ describe("the check run units", () => {
     expect(hasDocTest(`/*!\n${fence}\na();\n${fence}\n*/\n`)).toBe(true);
     expect(hasDocTest(`#[doc = "${fence}\\na();\\n${fence}"]\nfn a() {}\n`)).toBe(true);
     expect(hasDocTest("/// Adds.\n///\n///     a();\nfn a() {}\n")).toBe(true);
+    expect(hasDocTest("/**\nAdds.\n\n    a();\n*/\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/**\n * Adds.\n *\n *     a();\n */\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/*!\n  Adds.\n\n      a();\n*/\n")).toBe(true);
+    // A plain block comment is no doc, and a doc block with no indented line holds no test.
+    expect(hasDocTest("/*\nAdds.\n\n    a();\n*/\nfn a() {}\n")).toBe(false);
+    expect(hasDocTest("/**\n * Adds.\n *\n * More.\n */\npub fn a() {}\n")).toBe(false);
     // An indented line that goes on a paragraph is no code block.
     expect(hasDocTest("/// - one\n///     two\nfn a() {}\n")).toBe(false);
   });
