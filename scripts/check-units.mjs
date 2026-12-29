@@ -24,7 +24,7 @@
 // units of one shared build run at the same time and still gives each unit its own command, exit
 // and report.
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
@@ -814,21 +814,30 @@ export function startOf(pid) {
   return ps.status === 0 ? (ps.stdout ?? "").trim() : "";
 }
 
+/** What a start keeps of a file of its run folder, or "" when the file is gone. */
+const keptIn = (dir, name) => {
+  const path = join(dir, name);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
+
 /**
  * True when pid is the live supervisor that the start of the shard run in `dir` spawned. A pid
- * in an old serve.pid can name another process after the system gives it out again, also one
- * with the same command line: so the process must have the start time that serve.started keeps
- * (a new process with that pid starts later), and its command line must name
- * `check-units.mjs serve` and this run folder.
+ * in an old serve.pid can name another process after the system gives it out again, also in the
+ * same second and with a like command line. So the start gives its supervisor a random token
+ * (serve.token) on its command line, and keeps its start time (serve.started): the process
+ * must have that start time, and its command line must end with `check-units.mjs serve ...`,
+ * the token and this run folder. No other process carries a token of 128 random bits.
  */
 export function isSupervisor(pid, dir) {
   if (!alive(pid)) return false;
-  const started = join(dir, "serve.started");
-  const kept = existsSync(started) ? readFileSync(started, "utf8").trim() : "";
-  if (kept === "" || startOf(pid) !== kept) return false;
+  const token = keptIn(dir, "serve.token");
+  const started = keptIn(dir, "serve.started");
+  if (!/^[0-9a-f]{32}$/.test(token) || started === "" || startOf(pid) !== started) return false;
   const ps = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
   const line = (ps.stdout ?? "").trim();
-  return ps.status === 0 && /check-units\.mjs serve /.test(line) && line.endsWith(` ${dir}`);
+  return (
+    ps.status === 0 && /check-units\.mjs serve /.test(line) && line.endsWith(` ${token} ${dir}`)
+  );
 }
 
 /**
@@ -862,10 +871,12 @@ export function commandStart(group, { lint, plan }) {
   // The units' budgets add up to the deadline of the supervisor; at it, it stops what still runs.
   const deadlineMs = groupUnits(group).reduce((sum, u) => sum + u.estSecs, 0) * 3 * 1000;
   const log = openSync(join(dir, "serve.log"), "w");
+  const token = randomBytes(16).toString("hex");
+  writeFileSync(join(dir, "serve.token"), `${token}\n`);
   const child = spawn(
     process.execPath,
-    // The run folder last: a later start knows its own supervisor by it (isSupervisor).
-    [join(ROOT, "scripts/check-units.mjs"), "serve", group, String(deadlineMs), dir],
+    // The token and the run folder last: a later start knows its own supervisor by them.
+    [join(ROOT, "scripts/check-units.mjs"), "serve", group, String(deadlineMs), token, dir],
     { cwd: ROOT, env: process.env, stdio: ["ignore", log, log], detached: true },
   );
   writeFileSync(join(dir, "serve.pid"), `${child.pid}\n`);

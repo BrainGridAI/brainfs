@@ -278,33 +278,49 @@ describe("the runner of the check run units", () => {
     const mine = join(dir, "run", "shard-mine");
     const theirs = join(dir, "run", "shard-theirs");
     mkdirSync(mine, { recursive: true });
-    const serve = (run: string) =>
-      spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1", run], {
-        stdio: "ignore",
-      });
+    const token = "0123456789abcdef0123456789abcdef";
+    writeFileSync(join(mine, "serve.token"), `${token}\n`);
+    const serve = (run: string, with_ = token) =>
+      spawn(
+        process.execPath,
+        ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1", with_, run],
+        { stdio: "ignore" },
+      );
     const other = spawn(process.execPath, ["-e", hold], { stdio: "ignore" });
     const own = serve(mine);
     const another = serve(theirs);
     // `lstart` counts seconds: the process that takes the old pid starts in a later second.
     await new Promise((r) => setTimeout(r, 1100));
     const later = serve(mine);
+    // The same second as the supervisor and its command line, with another token.
+    const forged = serve(mine, "fedcba9876543210fedcba9876543210");
     try {
       const seen = drive(`
         const { writeFileSync } = await import("node:fs");
         writeFileSync(${JSON.stringify(join(mine, "serve.started"))}, r.startOf(${own.pid}) + "\\n");
         const at = (pid) => r.isSupervisor(pid, ${JSON.stringify(mine)});
-        console.log(JSON.stringify({ other: at(${other.pid}), another: at(${another.pid}), later: at(${later.pid}), own: at(${own.pid}) }));
+        // The forged process with the start time kept: only its token tells it apart.
+        writeFileSync(${JSON.stringify(join(mine, "serve.started"))}, r.startOf(${forged.pid}) + "\\n");
+        const forged = at(${forged.pid});
+        writeFileSync(${JSON.stringify(join(mine, "serve.started"))}, r.startOf(${own.pid}) + "\\n");
+        console.log(JSON.stringify({ other: at(${other.pid}), another: at(${another.pid}), later: at(${later.pid}), own: at(${own.pid}), forged }));
       `) as unknown as Record<string, boolean>;
       // A process that got the pid later, with the same command line or not, or the supervisor
       // of another shard run, is not the supervisor that this run's start spawned.
-      expect(seen).toEqual({ other: false, another: false, later: false, own: true });
+      expect(seen).toEqual({
+        other: false,
+        another: false,
+        later: false,
+        own: true,
+        forged: false,
+      });
     } finally {
-      for (const p of [other, own, another, later]) p.kill("SIGKILL");
+      for (const p of [other, own, another, later, forged]) p.kill("SIGKILL");
     }
     const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
     // The supervisor carries its run folder last on its command line, and its start keeps the
     // supervisor's start time.
-    expect(source).toContain('"serve", group, String(deadlineMs), dir],');
+    expect(source).toContain('"serve", group, String(deadlineMs), token, dir],');
     expect(source).toContain(
       'writeFileSync(join(dir, "serve.started"), `$' + "{startOf(child.pid)}\\n`);",
     );
@@ -323,29 +339,36 @@ describe("the runner of the check run units", () => {
       const { join } = await import("node:path");
       const dir = r.runDir();
       const hold = "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)";
-      const victim = () => spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "integration", "1", dir], { detached: true, stdio: "ignore" });
+      const token = "0123456789abcdef0123456789abcdef";
+      const victim = (t = token) => spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "integration", "1", t, dir], { detached: true, stdio: "ignore" });
       const alive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
       const gone = async (pid) => { for (let i = 0; i < 100 && alive(pid); i++) await new Promise((t) => setTimeout(t, 20)); return !alive(pid); };
       const restart = (pid, started) => {
         mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, "serve.pid"), pid + "\\n");
         writeFileSync(join(dir, "serve.started"), started + "\\n");
+        writeFileSync(join(dir, "serve.token"), token + "\\n");
         return r.commandStart("integration", { lint: false, plan: [] });
       };
       const reused = victim();
       const own = victim();
+      // Same start time and command line as the supervisor, but not its token: a process that
+      // took the pid in the same second.
+      const forged = victim("fedcba9876543210fedcba9876543210");
       await new Promise((t) => setTimeout(t, 300));
       // The supervisor that serve.pid named started earlier: the process with its pid now is
       // another one, though its command line is the same.
       restart(reused.pid, "Mon Jan  1 00:00:00 2024");
       const reusedLives = !(await gone(reused.pid)) || alive(reused.pid);
+      restart(forged.pid, r.startOf(forged.pid));
+      const forgedLives = !(await gone(forged.pid)) || alive(forged.pid);
       // The live supervisor that this run's start spawned: the restart stops it.
       restart(own.pid, r.startOf(own.pid));
       const ownGone = await gone(own.pid);
-      for (const p of [reused, own]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
-      console.log(JSON.stringify({ reusedLives, ownGone }));
+      for (const p of [reused, own, forged]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
+      console.log(JSON.stringify({ reusedLives, forgedLives, ownGone }));
     `) as unknown as Record<string, boolean>;
-    expect(seen).toEqual({ reusedLives: true, ownGone: true });
+    expect(seen).toEqual({ reusedLives: true, forgedLives: true, ownGone: true });
   });
 
   it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
