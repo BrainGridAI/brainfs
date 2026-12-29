@@ -1,7 +1,15 @@
 // The test units of the check run (scripts/check-units.mjs, scripts/kit-units.mjs): each test runs
 // once, in one unit, and no test file or Rust test is left out of every unit.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -36,11 +44,11 @@ interface Unit {
 const ALL = units() as Unit[];
 const ofGroup = (group: string) => ALL.filter((u) => u.group === group);
 
-/** Every .rs file under a folder, skipping target/ and node_modules/. */
+/** Every .rs file under a folder, skipping build output, packages, git and scratch folders. */
 function rustFiles(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
-    if (name === "target" || name === "node_modules") continue;
+    if (["target", "node_modules", ".git", ".context", ".kit"].includes(name)) continue;
     const path = join(dir, name);
     if (statSync(path).isDirectory()) out.push(...rustFiles(path));
     else if (name.endsWith(".rs")) out.push(path);
@@ -72,19 +80,21 @@ function sharedDescribes(src: string): { shared: number; problems: string[] } {
   const problems: string[] = [];
   const flowsOf = (line: string) => [...line.matchAll(/inFlow\("([a-z-]+)"\)/g)].map((m) => m[1]);
   // Under any flow-gated describe, one flow or many, a gated test or describe at any depth gates
-  // on flows of that describe only: a flow outside it never runs there.
-  for (const start of starts) {
-    const parentFlows = flowsOf(lines[start] ?? "");
-    if (parentFlows.length === 0) continue;
-    const end = starts.find((i) => i > start) ?? lines.length;
-    for (const line of lines.slice(start + 1, end)) {
-      if (!/^\s+(describe|it|test)\.runIf\(/.test(line)) continue;
-      for (const flow of flowsOf(line)) {
-        if (!parentFlows.includes(flow)) {
-          problems.push(`flow ${flow} is not a flow of its describe: ${line.trim()}`);
-        }
+  // on flows of EVERY gated describe around it: a flow outside one of them never runs there. The
+  // describes around a line are found by indentation.
+  const around: { indent: number; flows: string[] }[] = [];
+  for (const line of lines) {
+    const node = line.match(/^(\s*)(describe|it|test)\b/);
+    if (!node) continue;
+    const indent = node[1]?.length ?? 0;
+    while (around.length > 0 && (around.at(-1)?.indent ?? 0) >= indent) around.pop();
+    const flows = /^\s*(describe|it|test)\.runIf\(/.test(line) ? flowsOf(line) : [];
+    for (const flow of flows) {
+      if (around.some((d) => d.flows.length > 0 && !d.flows.includes(flow))) {
+        problems.push(`flow ${flow} is not a flow of its describe: ${line.trim()}`);
       }
     }
+    around.push({ indent, flows });
   }
   for (const start of shared) {
     const end = starts.find((i) => i > start) ?? lines.length;
@@ -107,131 +117,6 @@ function propertyTestsOutside(files: Record<string, string>): string[] {
       .filter((line) => !/^\s*mod property_tests \{\s*$/.test(line))
       .map((line) => `${path}: ${line.trim()}`),
   );
-}
-
-/**
- * The doc comments of a Rust source, each as its text lines: the `///` and `//!` lines of a run
- * (one doc each), the doc block comments (opened by slash-star-star or slash-star-bang), and
- * the strings of #[doc = "..."]. String and char literals are skipped, so a glob string that
- * holds slash-star-star is no comment.
- */
-function rustDocs(src: string): string[][] {
-  const docs: string[][] = [];
-  let lineRun: string[] | null = null;
-  let i = 0;
-  const endRun = () => {
-    if (lineRun) docs.push(lineRun);
-    lineRun = null;
-  };
-  while (i < src.length) {
-    const rest = src.slice(i, i + 3);
-    if (src.startsWith("//", i)) {
-      const end = src.indexOf("\n", i) === -1 ? src.length : src.indexOf("\n", i);
-      const line = src.slice(i, end);
-      const doc = /^\/\/[/!](?![/!])/.test(line);
-      if (doc) {
-        lineRun ??= [];
-        lineRun.push(line.slice(3).replace(/^ /, ""));
-      } else endRun();
-      i = end + 1;
-      continue;
-    }
-    if (src.startsWith("/*", i)) {
-      endRun();
-      let depth = 0;
-      let j = i;
-      while (j < src.length) {
-        if (src.startsWith("/*", j)) {
-          depth++;
-          j += 2;
-        } else if (src.startsWith("*/", j)) {
-          depth--;
-          j += 2;
-          if (depth === 0) break;
-        } else j++;
-      }
-      const block = src.slice(i, j);
-      if (/^\/\*[*!]/.test(block) && !/^\/\*\*\*/.test(block) && block !== "/**/") {
-        docs.push(
-          block
-            .slice(3, -2)
-            .split("\n")
-            .map((line) => line.replace(/^\s*\* ?/, (m) => (m.includes("*") ? "" : m))),
-        );
-      }
-      i = j;
-      continue;
-    }
-    if (/^r#*"/.test(src.slice(i, i + 8)) && !/\w/.test(src[i - 1] ?? "")) {
-      const hashes = (src.slice(i + 1).match(/^#*/) ?? [""])[0];
-      const close = `"${hashes}`;
-      const end = src.indexOf(close, i + 2 + hashes.length);
-      i = end === -1 ? src.length : end + close.length;
-      continue;
-    }
-    if (src[i] === '"') {
-      let j = i + 1;
-      while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
-      const text = src.slice(i + 1, j);
-      if (/#\[doc\s*=\s*$/.test(src.slice(Math.max(0, i - 20), i))) {
-        docs.push(text.split("\\n"));
-      }
-      i = j + 1;
-      continue;
-    }
-    if (src[i] === "'" && /^'(\\.|[^\\'])'/.test(src.slice(i, i + 4 + 6))) {
-      // A char literal ('"', '\\'', '\\u{..}'); a lifetime has no closing quote and goes on.
-      const m = src.slice(i).match(/^'(\\u\{[0-9a-fA-F]+\}|\\.|[^\\'])'/);
-      i += m ? m[0].length : 1;
-      continue;
-    }
-    if (src[i] === "\n" && rest !== "") {
-      // A blank line or code between doc lines ends a run of them.
-      const next = src.slice(i + 1).match(/^\s*/)?.[0] ?? "";
-      if (
-        !src.startsWith("///", i + 1 + next.length) &&
-        !src.startsWith("//!", i + 1 + next.length)
-      ) {
-        endRun();
-      }
-    }
-    i++;
-  }
-  endRun();
-  return docs;
-}
-
-/**
- * True when a Rust source holds a doc test: a fence (backticks or tildes) in any doc comment,
- * or an indented code block (after a blank line, a line indented 4 more than the doc's text).
- */
-/** The Markdown columns of a line's indentation: a tab moves to the next multiple of 4. */
-function columns(line: string): number {
-  let col = 0;
-  for (const ch of line) {
-    if (ch === " ") col++;
-    else if (ch === "\t") col += 4 - (col % 4);
-    else break;
-  }
-  return col;
-}
-
-function hasDocTest(src: string): boolean {
-  for (const lines of rustDocs(src)) {
-    // CommonMark has two fences: three backticks or three tildes, each one a doc test.
-    if (lines.some((line) => /^\s*(```|~~~)/.test(line))) return true;
-    const indents = lines.filter((l) => l.trim()).map(columns);
-    const base = Math.min(...indents);
-    for (let k = 1; k < lines.length; k++) {
-      const line = lines[k] ?? "";
-      const before = (lines[k - 1] ?? "").trim();
-      // An indented code block starts after a blank line, a heading or a thematic break.
-      const opens =
-        before === "" || /^#{1,6}(\s|$)/.test(before) || /^([-*_])( *\1){2,} *$/.test(before);
-      if (line.trim() && opens && columns(line) >= base + 4) return true;
-    }
-  }
-  return false;
 }
 
 /** An env with no GIT_* variable, so a git call in a temp repo never reaches this checkout. */
@@ -478,8 +363,7 @@ describe("the check run units", () => {
   });
 
   it("the Rust tests that a vitest file owns live where the skips of rust-gate expect them", () => {
-    const withProperties = rustFiles(join(ROOT, "crates"))
-      .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
+    const withProperties = rustFiles(ROOT)
       .filter((path) => /\bmod property_tests\b/.test(readFileSync(path, "utf8")))
       .map((path) => path.slice(ROOT.length + 1))
       .sort();
@@ -491,9 +375,7 @@ describe("the check run units", () => {
     ]);
     // The skip "property_tests" is a substring filter: no other Rust test may hold that name.
     const sources = Object.fromEntries(
-      rustFiles(join(ROOT, "crates"))
-        .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
-        .map((path) => [path.slice(ROOT.length + 1), readFileSync(path, "utf8")]),
+      rustFiles(ROOT).map((path) => [path.slice(ROOT.length + 1), readFileSync(path, "utf8")]),
     );
     expect(propertyTestsOutside(sources)).toEqual([]);
     const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
@@ -507,13 +389,17 @@ describe("the check run units", () => {
     );
   });
 
-  it("no Rust doc comment holds a code block: the runs have no doc test to leave out", () => {
-    const withDocTests = rustFiles(join(ROOT, "crates"))
-      .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
-      // Any fence counts: a `///` or `//!` line, a `/** */` or `/*! */` block, or a #[doc] string.
-      .filter((path) => hasDocTest(readFileSync(path, "utf8")));
-    // A doc test needs `cargo test --doc` in a unit: add it to rust-gate.mjs with the first one.
-    expect(withDocTests).toEqual([]);
+  it("the Rust unit run takes the doc tests, as cargo test --workspace on dev did", () => {
+    const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
+    const unitMode = gate.slice(
+      gate.indexOf('mode === "unit"'),
+      gate.indexOf('mode === "mac-build"'),
+    );
+    // No target flag (--lib, --tests, --bins) narrows it, so cargo runs the doc tests as well.
+    expect(unitMode).toContain(
+      'runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);',
+    );
+    expect(unitMode).not.toMatch(/"--(lib|tests|bins)"/);
   });
 
   it("pnpm verify by hand still runs every vitest project: unit, integration and e2e", () => {
@@ -556,9 +442,8 @@ describe("the check run units", () => {
     const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
     expect(gate).toContain('["-p", "brainfs-mount", "--tests"]');
     expect(gate).toContain('["-p", "brainfs-cli", "--tests"]');
-    expect(gate).toContain(
-      'runCargo(["test", "--workspace", "--tests", "--locked", "--", ...skipArgs()]);',
-    );
+    // The unit run takes every default target, the doc tests too: no target selection flag.
+    expect(gate).toContain('runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);');
   });
 
   it("the shared-describe check refuses a child of no flow or of a flow outside its describe", () => {
@@ -591,9 +476,51 @@ describe("the check run units", () => {
     expect(sharedDescribes(single).problems).toEqual([
       'flow suspend-resume is not a flow of its describe: it.runIf(inFlow("suspend-resume"))("lost", () => {});',
     ]);
+    // A test two describes deep gates on a flow of each gated describe around it.
+    const nested = [
+      'describe("x", () => {',
+      '  describe.runIf(inFlow("local-cli") || inFlow("suspend-resume"))("both", () => {',
+      '    it.runIf(inFlow("local-cli"))("a", () => {});',
+      '    it.runIf(inFlow("suspend-resume"))("b", () => {});',
+      '    describe.runIf(inFlow("local-cli"))("inner", () => {',
+      '      it.runIf(inFlow("suspend-resume"))("lost", () => {});',
+      "    });",
+      "  });",
+      "});",
+    ].join("\n");
+    expect(sharedDescribes(nested).problems).toContain(
+      'flow suspend-resume is not a flow of its describe: it.runIf(inFlow("suspend-resume"))("lost", () => {});',
+    );
     expect(sharedDescribes(src('it("two", () => {});')).problems).toEqual([
       'not gated on one flow: it("two", () => {});',
     ]);
+  });
+
+  it("the Rust inventory takes every .rs file of the repository, package tests too", () => {
+    const root = mkdtempSync(join(tmpdir(), "check-units-rs-"));
+    try {
+      for (const rel of [
+        "crates/a/src/lib.rs",
+        "packages/brainfs/tests/example.rs",
+        "packages/brainfs/src/x.rs",
+        "target/debug/build/gen.rs",
+        "node_modules/pkg/y.rs",
+      ]) {
+        mkdirSync(join(root, rel, ".."), { recursive: true });
+        writeFileSync(join(root, rel), "");
+      }
+      expect(
+        rustFiles(root)
+          .map((p) => p.slice(root.length + 1))
+          .sort(),
+      ).toEqual([
+        "crates/a/src/lib.rs",
+        "packages/brainfs/src/x.rs",
+        "packages/brainfs/tests/example.rs",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("the property_tests check refuses any other Rust name that holds property_tests", () => {
@@ -605,33 +532,6 @@ describe("the check run units", () => {
     expect(propertyTestsOutside({ "c.rs": "mod other_property_tests {\n}\n" })).toEqual([
       "c.rs: mod other_property_tests {",
     ]);
-  });
-
-  it("the doc test check finds a fence in any doc form and an indented code block", () => {
-    const fence = "```";
-    expect(hasDocTest("/// Adds.\nfn a() {}\n")).toBe(false);
-    expect(hasDocTest(`out.push_str("\\n${fence}\\n");\n`)).toBe(false);
-    expect(hasDocTest(`/// ${fence}\n/// a();\n/// ${fence}\nfn a() {}\n`)).toBe(true);
-    expect(hasDocTest(`//! ${fence}\n//! a();\n//! ${fence}\n`)).toBe(true);
-    expect(hasDocTest(`/**\n ${fence}\n a();\n ${fence}\n */\nfn a() {}\n`)).toBe(true);
-    expect(hasDocTest(`/*!\n${fence}\na();\n${fence}\n*/\n`)).toBe(true);
-    expect(hasDocTest(`#[doc = "${fence}\\na();\\n${fence}"]\nfn a() {}\n`)).toBe(true);
-    expect(hasDocTest("/// Adds.\n///\n///     a();\nfn a() {}\n")).toBe(true);
-    // A tab is four Markdown columns; a heading opens a code block with no blank line.
-    expect(hasDocTest("/// Adds.\n///\n/// \tassert!(false);\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/// Adds.\n///\n///\tassert!(false);\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/// # Example\n///     a();\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/// Adds.\n/// ---\n///     a();\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/**\n~~~rust\nassert!(false);\n~~~\n*/\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/// ~~~\n/// a();\n/// ~~~\nfn a() {}\n")).toBe(true);
-    expect(hasDocTest("/**\nAdds.\n\n    a();\n*/\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/**\n * Adds.\n *\n *     a();\n */\npub fn a() {}\n")).toBe(true);
-    expect(hasDocTest("/*!\n  Adds.\n\n      a();\n*/\n")).toBe(true);
-    // A plain block comment is no doc, and a doc block with no indented line holds no test.
-    expect(hasDocTest("/*\nAdds.\n\n    a();\n*/\nfn a() {}\n")).toBe(false);
-    expect(hasDocTest("/**\n * Adds.\n *\n * More.\n */\npub fn a() {}\n")).toBe(false);
-    // An indented line that goes on a paragraph is no code block.
-    expect(hasDocTest("/// - one\n///     two\nfn a() {}\n")).toBe(false);
   });
 
   it("a cargo log becomes a JUnit report with one case for each test", () => {

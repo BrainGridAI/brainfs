@@ -27,6 +27,7 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -339,27 +340,68 @@ const running = new Set();
 
 const lockPath = (id) => join(UNITS_DIR, `${id}.lock`);
 
+/** The pid in a lock file, or 0 when the file is gone or holds no pid. */
+function holderOf(path) {
+  try {
+    const pid = Number(readFileSync(path, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Waits a few milliseconds without a timer, as the lock is taken in sync code. */
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 /**
  * Takes the lock of a unit, so that two runs of one unit (a check run and a run by hand) never
- * share its report, log and errors files. Returns the pid that holds it, or null when taken.
+ * share its report, log and errors files. Returns the pid that holds it, null when taken, or -1
+ * when no attempt took it.
+ *
+ * The lock file appears whole: the pid goes in a file of this process first, and a hard link
+ * puts it at the lock path, which fails when a lock is there. So no reader sees an empty lock.
+ * Only the holder of a second lock (the breaker) removes a stale lock, and only after it reads
+ * the lock again under that breaker, so a racer never removes a lock that another run just took.
  */
-function lockUnit(id) {
+export function lockUnit(id) {
   const path = lockPath(id);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
-      return null;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      const holder = Number(readFileSync(path, "utf8").trim());
-      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && alive(holder)) {
-        return holder;
+  const breaker = `${path}.break`;
+  const mine = `${path}.${process.pid}.tmp`;
+  writeFileSync(mine, `${process.pid}\n`);
+  try {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      try {
+        linkSync(mine, path);
+        return null;
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
       }
-      // A lock of a run that ended (or a cut lock file) is stale.
-      rmSync(path, { force: true });
+      const holder = holderOf(path);
+      if (holder === process.pid) return null;
+      if (holder > 0 && alive(holder)) return holder;
+      // The lock is stale (its run ended) or gone. Break it under the breaker only.
+      try {
+        linkSync(mine, breaker);
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+        // A breaker of a run that died is stale too; another breaker waits.
+        const breakerHolder = holderOf(breaker);
+        if (breakerHolder > 0 && !alive(breakerHolder)) rmSync(breaker, { force: true });
+        pause(5);
+        continue;
+      }
+      try {
+        const now = holderOf(path);
+        if (now > 0 && now !== holder && alive(now)) return now;
+        if (now === 0 || !alive(now)) rmSync(path, { force: true });
+      } finally {
+        rmSync(breaker, { force: true });
+      }
     }
+    return -1;
+  } finally {
+    rmSync(mine, { force: true });
   }
-  return -1;
 }
 
 /** Frees the lock of a unit, once the run has read the unit's files. */

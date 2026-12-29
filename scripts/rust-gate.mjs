@@ -180,9 +180,9 @@ if (mode === "build") {
   runCargo(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
 } else if (mode === "unit") {
   buildNativeAddon();
-  // `--tests`: every test target of the workspace (lib, bins and tests/*.rs), as `cargo test
-  // --workspace` ran them, without the doc tests (none exist: tests/unit/check-units.test.ts).
-  runCargo(["test", "--workspace", "--tests", "--locked", "--", ...skipArgs()]);
+  // Every default target of the workspace (lib, bins, tests/*.rs and the doc tests), as `cargo
+  // test --workspace` in `pnpm test:all` ran them, but the tests a vitest file owns.
+  runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);
 } else if (mode === "mac-build") {
   buildMacTests();
 } else if (mode === "mac") {

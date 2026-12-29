@@ -166,6 +166,49 @@ describe("the runner of the check run units", () => {
     expect(existsSync(join(dir, "t:stale.lock"))).toBe(false);
   });
 
+  it("racers on one stale lock: exactly one takes it, and every other one names that holder", async () => {
+    const ended = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], {
+      encoding: "utf8",
+    });
+    const lock = join(dir, "t:race.lock");
+    const runs = Array.from({ length: 5 }, () => 0);
+    for (const round of runs.keys()) {
+      writeFileSync(lock, ended.stdout);
+      const at = Date.now() + 1500;
+      // Each racer waits for one start time, takes the lock, and stays alive while the rest race.
+      const racers = Array.from({ length: 8 }, () => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { lockUnit } from ${JSON.stringify(RUNNER)};
+             while (Date.now() < ${at}) {}
+             const got = lockUnit("t:race");
+             console.log(JSON.stringify({ pid: process.pid, got }));
+             setTimeout(() => {}, 1500);`,
+          ],
+          { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir } },
+        );
+        let out = "";
+        child.stdout.on("data", (b) => {
+          out += b;
+        });
+        return new Promise<{ pid: number; got: number | null }>((done) => {
+          child.on("exit", () => done(JSON.parse(out.trim())));
+        });
+      });
+      const seen = await Promise.all(racers);
+      const winners = seen.filter((s) => s.got === null);
+      expect(winners, `round ${round}`).toHaveLength(1);
+      const winner = winners[0]?.pid;
+      for (const s of seen) if (s.got !== null) expect(s.got).toBe(winner);
+      expect(readFileSync(lock, "utf8").trim()).toBe(String(winner));
+      runs[round] = winner ?? 0;
+    }
+    expect(runs.every((pid) => pid > 0)).toBe(true);
+  }, 60_000);
+
   it("a reader of a file that writeWhole rewrites sees the whole text or no file, never a part", async () => {
     const path = join(dir, "u.exit");
     const text = `${"7".repeat(1 << 20)}\n`;
