@@ -225,6 +225,26 @@ describe("the runner of the check run units", () => {
     expect(existsSync(join(dir, "t:read.lock"))).toBe(false);
   });
 
+  it("two runs by hand, one after the other: the later run leaves the earlier run's record whole", () => {
+    const byHand = (out: string, folder: string) =>
+      drive(`
+        const list = [{ id: "t:hand", phase: 1, lane: "a",
+          argv: [${node}, "-e", "console.log('${out}'); process.exit(${out === "A-OUT" ? 0 : 3})"] }];
+        const exit = await r.runByHand("integration", list, { dir: ${JSON.stringify(join(dir, folder))}, plan: [] });
+        console.log(JSON.stringify({ exit }));
+      `);
+    expect(byHand("A-OUT", "hand-a")).toEqual({ exit: 0 });
+    expect(byHand("B-OUT", "hand-b")).toEqual({ exit: 1 });
+    // The shared files hold the later run; the folder of the earlier run still holds its own.
+    expect(readFileSync(join(dir, "t:hand.log"), "utf8")).toContain("B-OUT");
+    const first = readFileSync(join(dir, "hand-a", "t:hand.log"), "utf8");
+    expect(first).toContain("A-OUT");
+    expect(first).not.toContain("B-OUT");
+    expect(readFileSync(join(dir, "hand-a", "t:hand.xml"), "utf8")).not.toContain("<failure");
+    expect(readFileSync(join(dir, "hand-b", "t:hand.xml"), "utf8")).toContain("<failure");
+    expect(existsSync(join(dir, "hand-a", "integration:build.xml"))).toBe(true);
+  });
+
   it("the kit's consumer gets the snapshot of its run, not the shared files a later run rewrote", () => {
     const run = join(dir, "run", "shard-1");
     const target = join(dir, "kit-report.xml");

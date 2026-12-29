@@ -608,11 +608,6 @@ function pickUnits(group, ids) {
 }
 
 async function commandRun(group, ids) {
-  const list = pickUnits(group, ids);
-  if (!runBuild(group, { lint: false })) {
-    process.stdout.write(`[check-units] ${group}:build failed: no unit ran\n`);
-    return 1;
-  }
   process.on("SIGINT", () => {
     stopAll();
     process.exit(130);
@@ -621,12 +616,29 @@ async function commandRun(group, ids) {
     stopAll();
     process.exit(143);
   });
+  return runByHand(group, pickUnits(group, ids));
+}
+
+/**
+ * A run by hand (`run <group>`, as pnpm verify starts it): the build, then the units. Its reports,
+ * logs and errors files go to a folder of this run too (`dir`), while each unit's lock holds, so
+ * a later run that rewrites the shared files of `.kit/units` leaves this run's record whole.
+ */
+export async function runByHand(group, list, { dir = handRunDir(), plan } = {}) {
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  if (!runBuild(group, { lint: false, dir, ...(plan ? { plan } : {}) })) {
+    process.stdout.write(`[check-units] ${group}:build failed: no unit ran\n`);
+    return 1;
+  }
   // Each unit's log, whole, when the unit ends: the output of the run is the output of its units.
   const results = await runLanes(list, (unit, result) => {
     // A unit that another run holds has its log in that run.
     if (result.locked) return;
-    process.stdout.write(`\n[check-units] ===== ${unit.id}: ${logPath(unit.id)} =====\n`);
-    process.stdout.write(readFileSync(logPath(unit.id), "utf8"));
+    snapshotUnit(unit.id, dir);
+    const log = join(dir, `${unit.id}.log`);
+    process.stdout.write(`\n[check-units] ===== ${unit.id}: ${log} =====\n`);
+    if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
   });
   const failed = list.filter((u) => results.get(u.id)?.exit !== 0);
   process.stdout.write("\n[check-units] unit            exit  secs\n");
@@ -639,7 +651,21 @@ async function commandRun(group, ids) {
   if (failed.length > 0) {
     process.stdout.write(`[check-units] failed: ${failed.map((u) => u.id).join(", ")}\n`);
   }
+  process.stdout.write(`[check-units] the reports of this run: ${dir}\n`);
   return failed.length === 0 ? 0 : 1;
+}
+
+/** The folder of one run by hand; the newest runs by hand keep theirs, older ones are removed. */
+function handRunDir() {
+  const base = join(UNITS_DIR, "run");
+  mkdirSync(base, { recursive: true });
+  const old = readdirSync(base)
+    .filter((name) => /^hand-\d+$/.test(name))
+    .filter((name) => !alive(Number(name.slice("hand-".length))))
+    .map((name) => ({ name, at: mtimeOf(join(base, name)) }))
+    .sort((x, y) => y.at - x.at);
+  for (const { name } of old.slice(5)) rmSync(join(base, name), { recursive: true, force: true });
+  return join(base, `hand-${process.pid}`);
 }
 
 /** The folder of the supervisor of one kit shard run. */
