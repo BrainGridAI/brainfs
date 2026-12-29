@@ -155,7 +155,12 @@ describe("the runner of the check run units", () => {
   it("two runs by hand get folders of their own; the units of one shard run share its folder", () => {
     const hand = [runDirOf({}), runDirOf({})];
     expect(hand[0]).not.toBe(hand[1]);
-    for (const path of hand) expect(path).toMatch(/run\/id-local-\d+-[0-9a-f]{16}$/);
+    for (const path of hand) expect(path).toMatch(/run\/local-\d+-[0-9a-f]{16}$/);
+    // A shard id that spells a run by hand ("local-<pid>") never takes the folder of that run.
+    for (const path of hand) {
+      const pid = /run\/local-(\d+)-/.exec(path)?.[1];
+      expect(runDirOf({ KIT_SHARD_RUN: `local-${pid}` })).not.toBe(path);
+    }
     expect(runDirOf({ KIT_SHARD_RUN: "s1" })).toBe(runDirOf({ KIT_SHARD_RUN: "s1" }));
   });
 
@@ -168,7 +173,7 @@ describe("the runner of the check run units", () => {
     for (const [i, path] of dirs.entries()) {
       // A plain folder name right under .kit/units/run, never the run folder or a parent of it.
       expect(path.startsWith(`${base}/`), ids[i]).toBe(true);
-      expect(path.slice(base.length + 1), ids[i]).toMatch(/^id-[^/]+$/);
+      expect(path.slice(base.length + 1), ids[i]).toMatch(/^shard-[^/]+$/);
     }
     // An empty id is refused: it names no shard run.
     expect(runDirOf({ KIT_SHARD_RUN: "" })).toBe("");

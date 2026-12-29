@@ -701,15 +701,18 @@ function handRunDir() {
  * "a"), and no id names `.kit/units/run` or a folder above it. An empty id is refused.
  */
 export function runDir() {
-  const id = process.env.KIT_SHARD_RUN ?? `local-${process.pid}`;
-  if (id === "") throw new Error("KIT_SHARD_RUN is empty: name the shard run");
+  const shard = process.env.KIT_SHARD_RUN;
+  if (shard === "") throw new Error("KIT_SHARD_RUN is empty: name the shard run");
+  // A shard run and a run by hand name their folders apart: a shard id "local-1234" never takes
+  // the folder of the run by hand of pid 1234.
+  const [kind, id] = shard === undefined ? ["local", String(process.pid)] : ["shard", shard];
   // A readable part for a person, and the hash that keeps the name one to one.
   const label = id
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, "_")
     .slice(0, 40);
-  const hash = createHash("sha256").update(id).digest("hex").slice(0, 16);
-  return join(UNITS_DIR, "run", `id-${label}-${hash}`);
+  const hash = createHash("sha256").update(`${kind}\0${id}`).digest("hex").slice(0, 16);
+  return join(UNITS_DIR, "run", `${kind}-${label}-${hash}`);
 }
 
 function alive(pid) {

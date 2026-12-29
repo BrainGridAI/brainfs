@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { dirname } from "node:path";
+import { exactSkipArgs, listedTests } from "./rust-owned-tests.mjs";
 
 const mode = process.argv[2] ?? "check";
 if (!existsSync("Cargo.toml")) {
@@ -105,19 +106,18 @@ function buildTestBinaries() {
 }
 
 /**
- * The Rust tests that a vitest file owns, so that the cargo runs here skip them and each test runs
- * once: the proptest modules (tests/unit/rust-properties.test.ts; `mod property_tests` is only in
- * brainfs-core and brainfs-gateway, tests/unit/check-units.test.ts holds it) and the FND55 save
- * regression (tests/unit/rust-fix-regressions.test.ts). A skip matches a substring of the name:
- * tests/unit/check-units.test.ts holds that no other Rust test name holds a skipped name.
+ * The names of the tests of one `cargo test` run (its `-- --list` output). The run then skips the
+ * tests that a vitest file owns (scripts/rust-owned-tests.mjs) by their whole name, so a test whose
+ * name holds an owned name still runs.
  */
-const VITEST_OWNED_SKIPS = [
-  "property_tests",
-  "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
-];
-
-function skipArgs() {
-  return VITEST_OWNED_SKIPS.flatMap((name) => ["--skip", name]);
+function cargoTestNames(args) {
+  const out = execFileSync("cargo", [...args, "--", "--list"], {
+    env,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  return listedTests(out);
 }
 
 /**
@@ -161,7 +161,14 @@ function runMacTests() {
   for (const bin of buildMacTests()) {
     // The line cargo prints before a binary, so scripts/check-units.mjs names its suite.
     process.stdout.write(`     Running ${bin.executable}\n`);
-    const r = spawnSync(bin.executable, skipArgs(), { cwd: bin.cwd, env, stdio: "inherit" });
+    const list = spawnSync(bin.executable, ["--list"], {
+      cwd: bin.cwd,
+      env,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const skips = exactSkipArgs(listedTests(list.stdout ?? ""));
+    const r = spawnSync(bin.executable, skips, { cwd: bin.cwd, env, stdio: "inherit" });
     if (r.status !== 0) failed++;
   }
   if (failed > 0) {
@@ -183,7 +190,8 @@ if (mode === "build") {
   buildNativeAddon();
   // Every default target of the workspace (lib, bins, tests/*.rs and the doc tests), as `cargo
   // test --workspace` in `pnpm test:all` ran them, but the tests a vitest file owns.
-  runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);
+  const test = ["test", "--workspace", "--locked"];
+  runCargo([...test, "--", ...exactSkipArgs(cargoTestNames(test))]);
 } else if (mode === "mac-build") {
   buildMacTests();
 } else if (mode === "mac") {

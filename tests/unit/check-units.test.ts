@@ -26,6 +26,13 @@ import {
   units,
   unitsOfRun,
 } from "../../scripts/check-units.mjs";
+import {
+  exactSkipArgs,
+  listedTests,
+  moduleTests,
+  OWNED_TESTS,
+  ownedTests,
+} from "../../scripts/rust-owned-tests.mjs";
 
 const ROOT = process.cwd();
 
@@ -147,16 +154,15 @@ function propertyTestsOutside(files: Record<string, string>): string[] {
 }
 
 /**
- * The Rust names that hold `name`: every identifier token of every file, in code or in a comment.
- * A cargo `--skip` matches a substring of the full test name, so a skip of one owned test also
- * skips every other test whose name holds it; a scan of every token, not only the one after `fn`,
- * finds a name that a comment or a macro puts away from its `fn`.
+ * The places of the Rust name `name`: every identifier token of every file equal to it, in code
+ * or in a comment. An owned test is skipped by its full name in every test binary, so its name
+ * is declared once in the repository.
  */
-function namesHolding(files: Record<string, string>, name: string): string[] {
+function placesOf(files: Record<string, string>, name: string): string[] {
   return Object.entries(files).flatMap(([path, src]) =>
     [...src.matchAll(/[A-Za-z0-9_]+/g)]
       .map((m) => m[0])
-      .filter((token) => token.includes(name))
+      .filter((token) => token === name)
       .map((token) => `${path}: ${token}`),
   );
 }
@@ -421,44 +427,65 @@ describe("the check run units", () => {
       "crates/brainfs-core/src/vfs.rs",
       "crates/brainfs-gateway/src/token.rs",
     ]);
-    // The skip "property_tests" is a substring filter: no other Rust test may hold that name.
+    // An inventory: `property_tests` names only the module lines of the owned modules.
     const sources = Object.fromEntries(
       rustFiles(ROOT).map((path) => [path.slice(ROOT.length + 1), readFileSync(path, "utf8")]),
     );
     expect(propertyTestsOutside(sources)).toEqual([]);
-    const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
-    expect(gate).toContain('"property_tests",');
-    expect(gate).toContain(
-      '"tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back",',
-    );
-    const props = readFileSync(join(ROOT, "tests/unit/rust-properties.test.ts"), "utf8");
-    expect(props).toContain(
-      '"claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut"',
-    );
-    // The skips of one owned test each (substring filters) skip that test alone: no other Rust
-    // fn holds its name, so no other test loses its run.
+    // Each owned single test is declared once: its full-name skip drops no other test.
     expect(
-      namesHolding(sources, "a_save_older_than_a_remote_delete_does_not_bring_the_path_back"),
+      placesOf(sources, "a_save_older_than_a_remote_delete_does_not_bring_the_path_back"),
     ).toEqual([
       "crates/brainfs-mount/src/lib.rs: a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
     ]);
-    expect(namesHolding(sources, "a_wildcard_base_takes_no_recursive_shortcut")).toEqual([
+    expect(placesOf(sources, "a_wildcard_base_takes_no_recursive_shortcut")).toEqual([
       "crates/brainfs-core/src/claims.rs: a_wildcard_base_takes_no_recursive_shortcut",
     ]);
-    // Known bad: a longer name that holds an owned name is found, also with a comment between
-    // `fn` and the name, and also when a second fn has the owned name itself.
-    expect(
-      namesHolding(
-        {
-          "x.rs": "fn /* regression */ a_wildcard_base_takes_no_recursive_shortcut_twice() {}",
-          "y.rs": "mod tests {\n    fn a_wildcard_base_takes_no_recursive_shortcut() {}\n}\n",
-        },
-        "a_wildcard_base_takes_no_recursive_shortcut",
-      ),
-    ).toEqual([
-      "x.rs: a_wildcard_base_takes_no_recursive_shortcut_twice",
-      "y.rs: a_wildcard_base_takes_no_recursive_shortcut",
+    expect(OWNED_TESTS).toEqual([
+      "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
+      "claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut",
     ]);
+  });
+
+  it("the Rust gate skips each owned test by its whole name: a longer name still runs", () => {
+    const save = "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back";
+    const wildcard = "claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut";
+    const names = [
+      "claims::property_tests::patterns_overlap_is_symmetric",
+      wildcard,
+      `${wildcard}_twice`,
+      "claims::my_property_tests::not_owned",
+      "claims::property_tests_extra::not_owned",
+      save,
+      `${save}_twice`,
+      `other_${save}`,
+      "vfs::tests::plain",
+    ];
+    expect(ownedTests(names)).toEqual([
+      "claims::property_tests::patterns_overlap_is_symmetric",
+      wildcard,
+      `${wildcard}_twice`,
+      save,
+    ]);
+    expect(exactSkipArgs(names)).toEqual([
+      "--exact",
+      ...ownedTests(names).flatMap((name) => ["--skip", name]),
+    ]);
+    // tests/unit/rust-properties.test.ts runs the module tests but the single owned ones.
+    expect(moduleTests(names).filter((n) => !OWNED_TESTS.includes(n))).toEqual([
+      "claims::property_tests::patterns_overlap_is_symmetric",
+      `${wildcard}_twice`,
+    ]);
+    expect(
+      listedTests(
+        "a::b: test\nsrc/lib.rs - f (line 3): test\nx: benchmark\n\n2 tests, 0 benchmarks\n",
+      ),
+    ).toEqual(["a::b", "src/lib.rs - f (line 3)"]);
+    // Both cargo runs of the gate take these skips: the unit run and each Mac test binary.
+    const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
+    expect(gate).toContain("exactSkipArgs(cargoTestNames(test))");
+    expect(gate).toContain('exactSkipArgs(listedTests(list.stdout ?? ""))');
+    expect(gate).not.toMatch(/"--skip"/);
   });
 
   it("the Rust unit run takes the doc tests, as cargo test --workspace on dev did", () => {
@@ -468,9 +495,7 @@ describe("the check run units", () => {
       gate.indexOf('mode === "mac-build"'),
     );
     // No target flag (--lib, --tests, --bins) narrows it, so cargo runs the doc tests as well.
-    expect(unitMode).toContain(
-      'runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);',
-    );
+    expect(unitMode).toContain('const test = ["test", "--workspace", "--locked"];');
     expect(unitMode).not.toMatch(/"--(lib|tests|bins)"/);
   });
 
@@ -526,7 +551,8 @@ describe("the check run units", () => {
     expect(gate).toContain('["-p", "brainfs-mount", "--tests"]');
     expect(gate).toContain('["-p", "brainfs-cli", "--tests"]');
     // The unit run takes every default target, the doc tests too: no target selection flag.
-    expect(gate).toContain('runCargo(["test", "--workspace", "--locked", "--", ...skipArgs()]);');
+    expect(gate).toContain('const test = ["test", "--workspace", "--locked"];');
+    expect(gate).toContain('runCargo([...test, "--", ...exactSkipArgs(cargoTestNames(test))]);');
   });
 
   it("the shared-describe check refuses a child of no flow or of a flow outside its describe", () => {
