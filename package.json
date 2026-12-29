@@ -15,7 +15,7 @@
     "test": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
     "test:unit": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit",
     "test:integration": "node scripts/check-units.mjs run integration",
-    "test:all": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit && node scripts/check-units.mjs run integration",
+    "test:all": "node scripts/rust-gate.mjs build && vitest run --project unit --reporter=verbose && node scripts/rust-gate.mjs unit && node scripts/check-units.mjs run integration && RUN_INTEGRATION=1 node scripts/check-units.mjs run e2e",
     "test:e2e:console": "RUN_INTEGRATION=1 node scripts/check-units.mjs run e2e",
     "test:e2e:gate": "RUN_INTEGRATION=1 node scripts/check-units.mjs run e2e",
     "bench": "node scripts/bench-postgres.mjs",

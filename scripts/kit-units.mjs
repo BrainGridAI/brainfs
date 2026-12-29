@@ -6,7 +6,8 @@
 // run on the Mac, in this checkout (`"place": "mac"`).
 //
 // The units of `verify` together run what `pnpm verify` runs: `pnpm validate`, the unit half of
-// `pnpm test:all` and its integration half, split into the units of scripts/check-units.mjs.
+// `pnpm test:all` and its integration half, split into the units of scripts/check-units.mjs. The
+// e2e half of `pnpm test:all` is the check test:e2e:console (or test:e2e:gate) of each tier.
 //
 // The kit runs the Mac units of a check in one shard, one after another, in this order. The first
 // unit of a group (`<group>:build`) builds once and starts the supervisor of the group, which runs

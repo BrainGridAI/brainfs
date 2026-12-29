@@ -325,6 +325,20 @@ describe("the check run units", () => {
     expect(withDocTests).toEqual([]);
   });
 
+  it("pnpm verify by hand still runs every vitest project: unit, integration and e2e", () => {
+    const scripts = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
+    expect(scripts.verify).toBe("pnpm validate && pnpm test:all");
+    const all: string = scripts["test:all"];
+    expect(all).toContain("vitest run --project unit");
+    expect(all).toContain("node scripts/check-units.mjs run integration");
+    expect(all).toContain("RUN_INTEGRATION=1 node scripts/check-units.mjs run e2e");
+    // The kit's e2e checks run the same group.
+    expect(scripts["test:e2e:console"]).toBe(
+      "RUN_INTEGRATION=1 node scripts/check-units.mjs run e2e",
+    );
+    expect(scripts["test:e2e:gate"]).toBe(scripts["test:e2e:console"]);
+  });
+
   it("a unit's exit file counts only when it holds a whole number", () => {
     expect(exitOf("0\n")).toBe(0);
     expect(exitOf("3")).toBe(3);
