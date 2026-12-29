@@ -245,6 +245,30 @@ describe("the runner of the check run units", () => {
     expect(existsSync(join(dir, "hand-a", "integration:build.xml"))).toBe(true);
   });
 
+  it("a unit run alone keeps its record in its own folder and gives the kit that copy", () => {
+    const alone = (out: string, folder: string) =>
+      drive(
+        `
+        const unit = { id: "t:alone", group: "integration", phase: 1, lane: "a",
+          argv: [${node}, "-e", "console.log('${out}'); process.exit(${out === "A-OUT" ? 0 : 3})"] };
+        const exit = await r.runAlone(unit, { dir: ${JSON.stringify(join(dir, folder))}, plan: [] });
+        console.log(JSON.stringify({ exit }));
+      `,
+        { KIT_UNIT_REPORT: join(dir, `${folder}-kit.xml`) },
+      );
+    expect(alone("A-OUT", "alone-a")).toEqual({ exit: 0 });
+    expect(alone("B-OUT", "alone-b")).toEqual({ exit: 3 });
+    expect(readFileSync(join(dir, "t:alone.log"), "utf8")).toContain("B-OUT");
+    const first = readFileSync(join(dir, "alone-a", "t:alone.log"), "utf8");
+    expect(first).toContain("A-OUT");
+    expect(first).not.toContain("B-OUT");
+    // The kit's copy of each run is the report of that run.
+    expect(readFileSync(join(dir, "alone-a-kit.xml"), "utf8")).not.toContain("<failure");
+    expect(readFileSync(join(dir, "alone-b-kit.xml"), "utf8")).toContain("<failure");
+    expect(existsSync(join(dir, "alone-a", "integration:build.xml"))).toBe(true);
+    expect(existsSync(join(dir, "t:alone.lock"))).toBe(false);
+  });
+
   it("the kit's consumer gets the snapshot of its run, not the shared files a later run rewrote", () => {
     const run = join(dir, "run", "shard-1");
     const target = join(dir, "kit-report.xml");

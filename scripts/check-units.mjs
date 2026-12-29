@@ -816,16 +816,29 @@ async function commandUnit(id) {
     return Number.isInteger(exit) ? exit : 1;
   }
   // No supervisor, or one that ended with no result: the unit builds and runs alone.
-  if (!runBuild(unit.group, { lint: false })) return 1;
-  const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(id) });
+  return runAlone(unit);
+}
+
+/**
+ * Builds and runs one unit alone, with no supervisor. Its files go to a folder of this run too
+ * (`dir`), while the unit's lock holds, and the kit's copy comes from that folder: a later run
+ * that rewrites the shared files of `.kit/units` leaves this run's record whole.
+ */
+export async function runAlone(unit, { dir = handRunDir(), plan } = {}) {
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  if (!runBuild(unit.group, { lint: false, dir, ...(plan ? { plan } : {}) })) return 1;
+  const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
   // The report and the log of a unit that another run holds are not the results of this run.
   if (result.locked) return 1;
   try {
-    process.stdout.write(readFileSync(logPath(id), "utf8"));
-    copyReport(id);
+    snapshotUnit(unit.id, dir);
   } finally {
-    unlockUnit(id);
+    unlockUnit(unit.id);
   }
+  const log = join(dir, `${unit.id}.log`);
+  if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
+  copyReport(unit.id, dir);
   return result.exit;
 }
 
