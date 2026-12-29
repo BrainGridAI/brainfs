@@ -9,9 +9,11 @@ import {
   cargoJunit,
   E2E_FILE,
   E2E_FLOWS,
+  exitOf,
   integrationFiles,
   RELEASE_UNITS,
   releaseRun,
+  unitEnv,
   units,
   unitsOfRun,
 } from "../../scripts/check-units.mjs";
@@ -46,6 +48,23 @@ function rustFiles(dir: string): string[] {
   return out;
 }
 
+/** Every integration test file, found by a walk of its own, apart from integrationFiles(). */
+function walkTests(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(join(ROOT, dir))) {
+    if (name === "node_modules") continue;
+    const rel = `${dir}/${name}`;
+    if (statSync(join(ROOT, rel)).isDirectory()) out.push(...walkTests(rel));
+    else if (name.endsWith(".test.ts")) out.push(rel);
+  }
+  return out.sort();
+}
+
+/** An env with no GIT_* variable, so a git call in a temp repo never reaches this checkout. */
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+}
+
 describe("the check run units", () => {
   it("each integration test file runs in exactly one unit, mount-auto-save once for each transport", () => {
     const runs = new Map<string, string[]>();
@@ -56,6 +75,8 @@ describe("the check run units", () => {
       }
     }
     const files = integrationFiles();
+    // The console e2e file runs in the e2e project only (vitest.config.ts excludes it here).
+    expect(files).toEqual(walkTests("tests/integration").filter((f) => f !== E2E_FILE));
     expect(files.length).toBeGreaterThan(20);
     expect([...runs.keys()].sort()).toEqual(files);
     for (const [file, ids] of runs) {
@@ -115,10 +136,16 @@ describe("the check run units", () => {
     expect(shared.length).toBeGreaterThan(1);
     for (const start of shared) {
       const end = starts.find((i) => i > start) ?? lines.length;
+      const parentFlows = [...(lines[start] ?? "").matchAll(/inFlow\("([a-z-]+)"\)/g)].map(
+        (m) => m[1],
+      );
       const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
       expect(tests.length, lines[start]).toBeGreaterThan(1);
       for (const line of tests) {
-        expect(line, line).toMatch(/^ {6}it\.runIf\(inFlow\("[a-z-]+"\)\)\(/);
+        const child = line.match(/^ {6}it\.runIf\(inFlow\("([a-z-]+)"\)\)\(/);
+        expect(child, line).not.toBeNull();
+        // A child flow outside the parent's flows never runs: the test would be lost.
+        expect(parentFlows, line).toContain(child?.[1]);
       }
     }
   });
@@ -150,14 +177,15 @@ describe("the check run units", () => {
       const git = (...args: string[]) =>
         execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
           cwd: dir,
+          env: cleanGitEnv(),
           stdio: "ignore",
         });
       git("init", "-q", "-b", "main");
       git("commit", "-q", "--allow-empty", "-m", "one");
-      expect(releaseRun({}, dir)).toBe(false);
-      expect(releaseRun({ KIT_RELEASE_TREE: "1" }, dir)).toBe(true);
+      expect(releaseRun(cleanGitEnv(), dir)).toBe(false);
+      expect(releaseRun({ ...cleanGitEnv(), KIT_RELEASE_TREE: "1" }, dir)).toBe(true);
       git("checkout", "-q", "--detach");
-      expect(releaseRun({}, dir)).toBe(true);
+      expect(releaseRun(cleanGitEnv(), dir)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -258,6 +286,17 @@ describe("the check run units", () => {
       "crates/brainfs-core/src/vfs.rs",
       "crates/brainfs-gateway/src/token.rs",
     ]);
+    // The skip "property_tests" is a substring filter: no other Rust test may hold that name.
+    const outside = rustFiles(join(ROOT, "crates"))
+      .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
+      .flatMap((path) =>
+        readFileSync(path, "utf8")
+          .split("\n")
+          .filter((line) => line.includes("property_tests"))
+          .filter((line) => !/^\s*mod property_tests \{\s*$/.test(line))
+          .map((line) => `${path.slice(ROOT.length + 1)}: ${line.trim()}`),
+      );
+    expect(outside).toEqual([]);
     const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
     expect(gate).toContain('"property_tests",');
     expect(gate).toContain(
@@ -272,9 +311,49 @@ describe("the check run units", () => {
   it("no Rust doc comment holds a code block: the runs have no doc test to leave out", () => {
     const withDocTests = rustFiles(join(ROOT, "crates"))
       .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
-      .filter((path) => /^\s*\/\/[/!]\s*```/m.test(readFileSync(path, "utf8")));
+      // Any fence counts: a `///` or `//!` line, a `/** */` or `/*! */` block, or a #[doc] string.
+      .filter((path) => {
+        const src = readFileSync(path, "utf8");
+        const blocks = src.match(/\/\*[\s\S]*?\*\//g) ?? [];
+        return (
+          /\/\/[^\n]*```/.test(src) ||
+          /#\[doc[^\]]*```/.test(src) ||
+          blocks.some((block) => block.includes("```"))
+        );
+      });
     // A doc test needs `cargo test --doc` in a unit: add it to rust-gate.mjs with the first one.
     expect(withDocTests).toEqual([]);
+  });
+
+  it("a unit's exit file counts only when it holds a whole number", () => {
+    expect(exitOf("0\n")).toBe(0);
+    expect(exitOf("3")).toBe(3);
+    // A file read while its writer is still on it is empty or cut: a failure, never exit 0.
+    expect(exitOf("")).toBe(1);
+    expect(exitOf("  ")).toBe(1);
+    expect(exitOf("0x")).toBe(1);
+    const src = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
+    // The writer puts the whole file in place with one rename.
+    expect(src).toMatch(/function writeWhole[\s\S]*?renameSync/);
+    expect(src).toMatch(/writeWhole\([^)]*exit/);
+  });
+
+  it("a unit never inherits BRAINFS_TEST_BUILD, so no lane cleans the shared target", () => {
+    const unit = ALL.find((u) => u.id === "int:nfs-mac") as Unit;
+    const env = unitEnv(unit, { BRAINFS_TEST_BUILD: "1", PATH: "/bin" });
+    expect(env.BRAINFS_TEST_BUILD).toBeUndefined();
+    expect(env.PATH).toBe("/bin");
+    expect(env.RUN_INTEGRATION).toBe("1");
+    expect(env.BRAINFS_MOUNT_TRANSPORT).toBe(unit.env?.BRAINFS_MOUNT_TRANSPORT);
+  });
+
+  it("the Rust units run the integration test targets of each crate too", () => {
+    const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
+    expect(gate).toContain('["-p", "brainfs-mount", "--tests"]');
+    expect(gate).toContain('["-p", "brainfs-cli", "--tests"]');
+    expect(gate).toContain(
+      'runCargo(["test", "--workspace", "--tests", "--locked", "--", ...skipArgs()]);',
+    );
   });
 
   it("a cargo log becomes a JUnit report with one case for each test", () => {

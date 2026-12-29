@@ -122,12 +122,12 @@ function skipArgs() {
 /**
  * The Rust tests of the Mac run (the int:rust unit). Only brainfs-mount and brainfs-cli compile
  * code that differs between macOS and Linux (the NFSv3 mount, errno and xattr values), so only
- * they run again on the Mac; the tests of the other crates run once, in the Linux unit run. The
- * one bin test of the CLI (src/main.rs) runs only here: `--lib` leaves it out of the unit run.
+ * they run again on the Mac; the tests of the other crates run once, in the Linux unit run.
+ * `--tests` takes every test target (lib, bins and tests/*.rs), so a new target runs too.
  */
 const MAC_RUNS = [
-  ["-p", "brainfs-mount", "--lib"],
-  ["-p", "brainfs-cli", "--bins"],
+  ["-p", "brainfs-mount", "--tests"],
+  ["-p", "brainfs-cli", "--tests"],
 ];
 
 /**
@@ -180,7 +180,9 @@ if (mode === "build") {
   runCargo(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
 } else if (mode === "unit") {
   buildNativeAddon();
-  runCargo(["test", "--workspace", "--lib", "--locked", "--", ...skipArgs()]);
+  // `--tests`: every test target of the workspace (lib, bins and tests/*.rs), as `cargo test
+  // --workspace` ran them, without the doc tests (none exist: tests/unit/check-units.test.ts).
+  runCargo(["test", "--workspace", "--tests", "--locked", "--", ...skipArgs()]);
 } else if (mode === "mac-build") {
   buildMacTests();
 } else if (mode === "mac") {

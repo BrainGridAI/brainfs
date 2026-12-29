@@ -31,6 +31,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -67,10 +68,14 @@ const INTEGRATION_FILES = {
   "int:bench": ["blob-pins-bench"],
 };
 
-/** Every test file of tests/integration but the console e2e file, sorted. */
+/**
+ * Every test file under tests/integration, in subfolders too (as the include glob of
+ * vitest.config.ts), but the console e2e file, sorted.
+ */
 export function integrationFiles() {
-  return readdirSync(join(ROOT, INTEGRATION_DIR))
-    .filter((name) => name.endsWith(".test.ts"))
+  return readdirSync(join(ROOT, INTEGRATION_DIR), { recursive: true })
+    .map((name) => String(name).split("\\").join("/"))
+    .filter((name) => name.endsWith(".test.ts") && !name.split("/").includes("node_modules"))
     .map((name) => `${INTEGRATION_DIR}/${name}`)
     .filter((path) => path !== E2E_FILE)
     .sort();
@@ -297,11 +302,21 @@ function buildJunit(group, steps) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="${group}:build">\n  <testsuite name="${group}:build" tests="${steps.length}" failures="${failures}" errors="0" skipped="0">\n${cases}\n  </testsuite>\n</testsuites>\n`;
 }
 
-function unitEnv(unit) {
+/** The exit code in a unit's exit file: only a whole number counts, an empty or cut file is 1. */
+export function exitOf(text) {
+  const trimmed = text.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : 1;
+}
+
+export function unitEnv(unit, env = process.env) {
+  // BRAINFS_TEST_BUILD=1 makes mount-auto-save clean and rebuild the shared target/ (a fix proof
+  // in a fresh checkout). The units share one build that is done already, and the lanes run at
+  // the same time, so no unit cleans it.
+  const { BRAINFS_TEST_BUILD: _build, ...inherited } = env;
   return {
-    ...process.env,
+    ...inherited,
     // An unset RUN_INTEGRATION runs the integration tests, as `pnpm test:all` did.
-    RUN_INTEGRATION: process.env.RUN_INTEGRATION ?? "1",
+    RUN_INTEGRATION: env.RUN_INTEGRATION ?? "1",
     ...(unit.env ?? {}),
   };
 }
@@ -350,14 +365,29 @@ function runUnit(unit, extraEnv = {}) {
   });
 }
 
+/** True after a deadline or a signal: no unit starts after it. */
+let stopped = false;
+
+/** Stops every running unit: SIGTERM, then SIGKILL to a group still alive after 10 s. */
 function stopAll() {
-  for (const pid of running) {
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      // the group already ended
+  stopped = true;
+  const signal = (sig) => {
+    for (const pid of running) {
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        // the group already ended
+      }
     }
-  }
+  };
+  signal("SIGTERM");
+  setTimeout(() => signal("SIGKILL"), 10_000).unref();
+}
+
+/** Writes a file whole: a reader sees no file or the full text, never a part. */
+function writeWhole(path, text) {
+  writeFileSync(`${path}.tmp`, text);
+  renameSync(`${path}.tmp`, path);
 }
 
 /** Runs the build steps of a group in the foreground. Returns true when all of them pass. */
@@ -396,6 +426,16 @@ async function runLanes(list, onDone = () => {}) {
     await Promise.all(
       [...lanes.values()].map(async (lane) => {
         for (const unit of lane) {
+          if (stopped) {
+            const note = `[check-units] ${unit.id} did not start: the run stopped (deadline or signal)\n`;
+            mkdirSync(UNITS_DIR, { recursive: true });
+            writeFileSync(logPath(unit.id), note);
+            process.stdout.write(note);
+            const result = { exit: 1, secs: 0 };
+            results.set(unit.id, result);
+            onDone(unit, result);
+            continue;
+          }
           const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
           results.set(unit.id, result);
           onDone(unit, result);
@@ -536,9 +576,9 @@ async function commandServe(group, deadlineMs) {
     process.exit(143);
   });
   await runLanes(groupUnits(group), (unit, result) => {
-    writeFileSync(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
+    writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
   });
-  writeFileSync(join(dir, "serve.done"), "done\n");
+  writeWhole(join(dir, "serve.done"), "done\n");
   return 0;
 }
 
@@ -576,7 +616,7 @@ async function commandUnit(id) {
     await new Promise((r) => setTimeout(r, 1000));
   }
   if (served) {
-    const exit = Number(readFileSync(exitFile, "utf8").trim());
+    const exit = exitOf(readFileSync(exitFile, "utf8"));
     process.stdout.write(readFileSync(logPath(id), "utf8"));
     copyReport(id);
     // A retry of the unit with the same run id runs it again.
