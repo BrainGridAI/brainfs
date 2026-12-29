@@ -103,6 +103,55 @@ describe("the runner of the check run units", () => {
     expect(readFileSync(join(dir, "t:held.log"), "utf8")).toBe("OTHER LOG");
   });
 
+  it("the lock holds while the run reads the unit's files: a second run then does not start", () => {
+    const second = `
+      const list = [{ id: "t:read", phase: 1, lane: "a", argv: [${node}, "-e", "console.log('B-OUT')"] }];
+      const results = await r.runLanes(list);
+      console.log(JSON.stringify(Object.fromEntries(results)));
+    `;
+    const results = drive(`
+      import { spawnSync } from "node:child_process";
+      import { readFileSync } from "node:fs";
+      const list = [{ id: "t:read", phase: 1, lane: "a", argv: [${node}, "-e", "console.log('A-OUT')"] }];
+      let seen = null;
+      const results = await r.runLanes(list, () => {
+        // The unit ended; this run reads its files now. A second run starts in the meantime.
+        const b = spawnSync(process.execPath, ["--input-type=module", "-e",
+          ${JSON.stringify(`import * as r from ${JSON.stringify(RUNNER)};`)} + ${JSON.stringify(second)}],
+          { env: process.env, encoding: "utf8" });
+        seen = { b: JSON.parse(b.stdout.trim().split("\\n").at(-1)),
+          log: readFileSync(process.env.CHECK_UNITS_DIR + "/t:read.log", "utf8") };
+      });
+      console.log(JSON.stringify({ ...Object.fromEntries(results), seen }));
+    `);
+    const seen = (results as unknown as { seen: { b: Record<string, Result>; log: string } }).seen;
+    expect(seen.b["t:read"]).toMatchObject({ exit: 1, locked: true });
+    expect(seen.log).toContain("A-OUT");
+    expect(seen.log).not.toContain("B-OUT");
+    expect(results["t:read"]?.exit).toBe(0);
+    // Read: the lock is free again.
+    expect(existsSync(join(dir, "t:read.lock"))).toBe(false);
+  });
+
+  it("the kit's consumer gets the snapshot of its run, not the shared files a later run rewrote", () => {
+    const run = join(dir, "run", "shard-1");
+    const target = join(dir, "kit-report.xml");
+    drive(`
+      const list = [{ id: "t:snap", phase: 1, lane: "a", argv: [${node}, "-e", "console.log('A-OUT')"] }];
+      await r.runLanes(list, (unit) => r.snapshotUnit(unit.id, ${JSON.stringify(run)}));
+      console.log("{}");
+    `);
+    // A later run rewrites the shared files before the consumer reads.
+    writeFileSync(join(dir, "t:snap.xml"), "B REPORT");
+    writeFileSync(join(dir, "t:snap.log"), "B LOG");
+    drive(`
+      r.copyReport("t:snap", ${JSON.stringify(run)}, { KIT_UNIT_REPORT: ${JSON.stringify(target)} });
+      console.log("{}");
+    `);
+    expect(readFileSync(target, "utf8")).toContain('name="t:snap"');
+    expect(readFileSync(join(run, "t:snap.log"), "utf8")).toContain("A-OUT");
+  });
+
   it("the lock of a run that ended is stale: the unit runs and frees its lock", () => {
     const ended = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], {
       encoding: "utf8",

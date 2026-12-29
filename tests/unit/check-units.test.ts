@@ -70,19 +70,29 @@ function sharedDescribes(src: string): { shared: number; problems: string[] } {
   const starts = lines.flatMap((line, i) => (/^ {2}(describe|it|test)\b/.test(line) ? [i] : []));
   const shared = starts.filter((i) => lines[i]?.includes(" || "));
   const problems: string[] = [];
+  const flowsOf = (line: string) => [...line.matchAll(/inFlow\("([a-z-]+)"\)/g)].map((m) => m[1]);
+  // Under any flow-gated describe, one flow or many, a gated test or describe at any depth gates
+  // on flows of that describe only: a flow outside it never runs there.
+  for (const start of starts) {
+    const parentFlows = flowsOf(lines[start] ?? "");
+    if (parentFlows.length === 0) continue;
+    const end = starts.find((i) => i > start) ?? lines.length;
+    for (const line of lines.slice(start + 1, end)) {
+      if (!/^\s+(describe|it|test)\.runIf\(/.test(line)) continue;
+      for (const flow of flowsOf(line)) {
+        if (!parentFlows.includes(flow)) {
+          problems.push(`flow ${flow} is not a flow of its describe: ${line.trim()}`);
+        }
+      }
+    }
+  }
   for (const start of shared) {
     const end = starts.find((i) => i > start) ?? lines.length;
-    const parentFlows = [...(lines[start] ?? "").matchAll(/inFlow\("([a-z-]+)"\)/g)].map(
-      (m) => m[1],
-    );
     const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
     if (tests.length < 2) problems.push(`one test only: ${lines[start]}`);
     for (const line of tests) {
       const child = line.match(/^ {6}it\.runIf\(inFlow\("([a-z-]+)"\)\)\(/);
       if (!child) problems.push(`not gated on one flow: ${line.trim()}`);
-      else if (!parentFlows.includes(child[1])) {
-        problems.push(`flow ${child[1]} is not a flow of its describe: ${line.trim()}`);
-      }
     }
   }
   return { shared: shared.length, problems };
@@ -195,16 +205,30 @@ function rustDocs(src: string): string[][] {
  * True when a Rust source holds a doc test: a fence (backticks or tildes) in any doc comment,
  * or an indented code block (after a blank line, a line indented 4 more than the doc's text).
  */
+/** The Markdown columns of a line's indentation: a tab moves to the next multiple of 4. */
+function columns(line: string): number {
+  let col = 0;
+  for (const ch of line) {
+    if (ch === " ") col++;
+    else if (ch === "\t") col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
+
 function hasDocTest(src: string): boolean {
   for (const lines of rustDocs(src)) {
     // CommonMark has two fences: three backticks or three tildes, each one a doc test.
     if (lines.some((line) => /^\s*(```|~~~)/.test(line))) return true;
-    const indents = lines.filter((l) => l.trim()).map((l) => l.length - l.trimStart().length);
+    const indents = lines.filter((l) => l.trim()).map(columns);
     const base = Math.min(...indents);
     for (let k = 1; k < lines.length; k++) {
       const line = lines[k] ?? "";
-      const indent = line.length - line.trimStart().length;
-      if (line.trim() && (lines[k - 1] ?? "").trim() === "" && indent >= base + 4) return true;
+      const before = (lines[k - 1] ?? "").trim();
+      // An indented code block starts after a blank line, a heading or a thematic break.
+      const opens =
+        before === "" || /^#{1,6}(\s|$)/.test(before) || /^([-*_])( *\1){2,} *$/.test(before);
+      if (line.trim() && opens && columns(line) >= base + 4) return true;
     }
   }
   return false;
@@ -556,6 +580,17 @@ describe("the check run units", () => {
     ).toEqual([
       'flow local-cli is not a flow of its describe: it.runIf(inFlow("local-cli"))("two", () => {});',
     ]);
+    // A one-flow describe with a child of another flow loses that child too.
+    const single = [
+      'describe("x", () => {',
+      '  describe.runIf(inFlow("local-cli"))("one flow", () => {',
+      '    it.runIf(inFlow("suspend-resume"))("lost", () => {});',
+      "  });",
+      "});",
+    ].join("\n");
+    expect(sharedDescribes(single).problems).toEqual([
+      'flow suspend-resume is not a flow of its describe: it.runIf(inFlow("suspend-resume"))("lost", () => {});',
+    ]);
     expect(sharedDescribes(src('it("two", () => {});')).problems).toEqual([
       'not gated on one flow: it("two", () => {});',
     ]);
@@ -582,6 +617,11 @@ describe("the check run units", () => {
     expect(hasDocTest(`/*!\n${fence}\na();\n${fence}\n*/\n`)).toBe(true);
     expect(hasDocTest(`#[doc = "${fence}\\na();\\n${fence}"]\nfn a() {}\n`)).toBe(true);
     expect(hasDocTest("/// Adds.\n///\n///     a();\nfn a() {}\n")).toBe(true);
+    // A tab is four Markdown columns; a heading opens a code block with no blank line.
+    expect(hasDocTest("/// Adds.\n///\n/// \tassert!(false);\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/// Adds.\n///\n///\tassert!(false);\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/// # Example\n///     a();\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/// Adds.\n/// ---\n///     a();\npub fn a() {}\n")).toBe(true);
     expect(hasDocTest("/**\n~~~rust\nassert!(false);\n~~~\n*/\npub fn a() {}\n")).toBe(true);
     expect(hasDocTest("/// ~~~\n/// a();\n/// ~~~\nfn a() {}\n")).toBe(true);
     expect(hasDocTest("/**\nAdds.\n\n    a();\n*/\npub fn a() {}\n")).toBe(true);

@@ -362,7 +362,15 @@ function lockUnit(id) {
   return -1;
 }
 
-/** Runs one unit with its output in its log. Resolves to its exit code. */
+/** Frees the lock of a unit, once the run has read the unit's files. */
+export function unlockUnit(id) {
+  rmSync(lockPath(id), { force: true });
+}
+
+/**
+ * Runs one unit with its output in its log. Resolves to its exit code. The unit's lock stays
+ * held: the caller reads the unit's files, then frees it with unlockUnit.
+ */
 function runUnit(unit, extraEnv = {}) {
   mkdirSync(UNITS_DIR, { recursive: true });
   const holder = lockUnit(unit.id);
@@ -399,7 +407,6 @@ function runUnit(unit, extraEnv = {}) {
         const output = readFileSync(logPath(unit.id), "utf8");
         writeFileSync(report, cargoJunit(output, unit.id, exit));
       }
-      rmSync(lockPath(unit.id), { force: true });
       const secs = (Date.now() - started) / 1000;
       process.stdout.write(`[check-units] ${unit.id} exits ${exit} after ${secs.toFixed(0)} s\n`);
       done({ exit, secs });
@@ -473,16 +480,27 @@ export async function runLanes(list, onDone = () => {}) {
           if (stopped) {
             const note = `[check-units] ${unit.id} did not start: the run stopped (deadline or signal)\n`;
             mkdirSync(UNITS_DIR, { recursive: true });
-            writeFileSync(logPath(unit.id), note);
             process.stdout.write(note);
-            const result = { exit: 1, secs: 0 };
+            // Its log says why, unless another run holds the unit and its files.
+            const locked = lockUnit(unit.id) !== null;
+            if (!locked) writeFileSync(logPath(unit.id), note);
+            const result = { exit: 1, secs: 0, ...(locked ? { locked } : {}) };
             results.set(unit.id, result);
-            onDone(unit, result);
+            try {
+              onDone(unit, result);
+            } finally {
+              if (!locked) unlockUnit(unit.id);
+            }
             continue;
           }
           const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
           results.set(unit.id, result);
-          onDone(unit, result);
+          try {
+            // The lock holds while onDone reads the unit's files: no other run writes them.
+            onDone(unit, result);
+          } finally {
+            if (!result.locked) unlockUnit(unit.id);
+          }
         }
       }),
     );
@@ -622,21 +640,41 @@ async function commandServe(group, deadlineMs) {
     process.exit(143);
   });
   await runLanes(groupUnits(group), (unit, result) => {
+    if (!result.locked) snapshotUnit(unit.id, dir);
     writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
   });
   writeWhole(join(dir, "serve.done"), "done\n");
   return 0;
 }
 
-/** Copies a unit's report and errors file to the paths the kit gave the unit. */
-function copyReport(id) {
-  const target = process.env.KIT_UNIT_REPORT;
-  if (target && existsSync(reportPath(id)) && resolve(target) !== reportPath(id)) {
-    copyFileSync(reportPath(id), target);
+/**
+ * Copies a unit's report, log and errors file into the folder of its shard run, while its lock
+ * holds: the kit's consumer reads this copy, never the shared files that a later run rewrites.
+ */
+export function snapshotUnit(id, dir) {
+  mkdirSync(dir, { recursive: true });
+  for (const [from, name] of [
+    [reportPath(id), `${id}.xml`],
+    [logPath(id), `${id}.log`],
+    [errorsPath(id), `${id}.errors`],
+  ]) {
+    rmSync(join(dir, name), { force: true });
+    if (existsSync(from)) copyFileSync(from, join(dir, name));
   }
-  const errors = process.env.KIT_UNIT_ERRORS;
-  if (errors && existsSync(errorsPath(id)) && resolve(errors) !== errorsPath(id)) {
-    copyFileSync(errorsPath(id), errors);
+}
+
+/**
+ * Copies a unit's report and errors file to the paths the kit gave the unit, from `dir` (a shard
+ * run's snapshot) or from the shared unit files.
+ */
+export function copyReport(id, dir = UNITS_DIR, env = process.env) {
+  const report = join(dir, `${id}.xml`);
+  const target = env.KIT_UNIT_REPORT;
+  if (target && existsSync(report) && resolve(target) !== report) copyFileSync(report, target);
+  const errorsFile = join(dir, `${id}.errors`);
+  const errors = env.KIT_UNIT_ERRORS;
+  if (errors && existsSync(errorsFile) && resolve(errors) !== errorsFile) {
+    copyFileSync(errorsFile, errors);
   }
 }
 
@@ -663,8 +701,10 @@ async function commandUnit(id) {
   }
   if (served) {
     const exit = exitOf(readFileSync(exitFile, "utf8"));
-    process.stdout.write(readFileSync(logPath(id), "utf8"));
-    copyReport(id);
+    // The snapshot of this shard run, never the shared files a later run may have rewritten.
+    const log = join(dir, `${id}.log`);
+    if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
+    copyReport(id, dir);
     // A retry of the unit with the same run id runs it again.
     rmSync(exitFile, { force: true });
     return Number.isInteger(exit) ? exit : 1;
@@ -674,8 +714,12 @@ async function commandUnit(id) {
   const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(id) });
   // The report and the log of a unit that another run holds are not the results of this run.
   if (result.locked) return 1;
-  process.stdout.write(readFileSync(logPath(id), "utf8"));
-  copyReport(id);
+  try {
+    process.stdout.write(readFileSync(logPath(id), "utf8"));
+    copyReport(id);
+  } finally {
+    unlockUnit(id);
+  }
   return result.exit;
 }
 
