@@ -74,6 +74,56 @@ function pidIn(path: string): number {
 const writePid = (path: string) =>
   `require('fs').writeFileSync(${JSON.stringify(`${path}.tmp`)}, String(process.pid)); require('fs').renameSync(${JSON.stringify(`${path}.tmp`)}, ${JSON.stringify(path)});`;
 
+/**
+ * Eight racers take the lock at `lock` (a stale one) at one start time, report, and wait for the
+ * `release` file. The first `crash` racers exit 5 before they report. A racer that exits with
+ * no report writes the release, so the others go; its result is `got: -2 - exit`.
+ */
+async function race(lock: string, release: string, crash = 0) {
+  const ended = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], {
+    encoding: "utf8",
+  });
+  writeFileSync(lock, ended.stdout);
+  const at = Date.now() + 1500;
+  let reported = 0;
+  const racers = Array.from({ length: 8 }, (_, i) => {
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { lockUnit } from ${JSON.stringify(RUNNER)};
+         while (Date.now() < ${at}) {}
+         if (${i} < ${crash}) process.exit(5);
+         const got = lockUnit("t:race");
+         console.log(JSON.stringify({ pid: process.pid, got }));
+         const { existsSync } = await import("node:fs");
+         const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);
+         setTimeout(() => process.exit(3), 20_000).unref();`,
+      ],
+      { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir } },
+    );
+    let out = "";
+    child.stdout.on("data", (b) => {
+      const first = !out.includes("\n");
+      out += b;
+      if (first && out.includes("\n") && ++reported === 8) writeFileSync(release, "");
+    });
+    return new Promise<{ pid: number; got: number | null }>((done) => {
+      child.on("exit", (code) => {
+        // A racer that failed before it reported lets the others go, and the round fails.
+        if (!out.includes("\n")) writeFileSync(release, "");
+        try {
+          done(JSON.parse(out.trim()));
+        } catch {
+          done({ pid: child.pid ?? 0, got: -2 - (code ?? 0) });
+        }
+      });
+    });
+  });
+  return Promise.all(racers);
+}
+
 describe("the runner of the check run units", () => {
   it("at the deadline a unit that ignores SIGTERM is killed and no queued unit starts", () => {
     const started = Date.now();
@@ -540,53 +590,10 @@ describe("the runner of the check run units", () => {
   });
 
   it("racers on one stale lock: exactly one takes it, and every other one names that holder", async () => {
-    const ended = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], {
-      encoding: "utf8",
-    });
     const lock = join(dir, "t:race.lock");
     const runs = Array.from({ length: 5 }, () => 0);
     for (const round of runs.keys()) {
-      writeFileSync(lock, ended.stdout);
-      const at = Date.now() + 1500;
-      const release = join(dir, `release-${round}`);
-      // Each racer waits for one start time, takes the lock, and stays alive until every racer
-      // has reported: a late racer never finds the winner gone.
-      let reported = 0;
-      const racers = Array.from({ length: 8 }, () => {
-        const child = spawn(
-          process.execPath,
-          [
-            "--input-type=module",
-            "-e",
-            `import { lockUnit } from ${JSON.stringify(RUNNER)};
-             while (Date.now() < ${at}) {}
-             const got = lockUnit("t:race");
-             console.log(JSON.stringify({ pid: process.pid, got }));
-             const { existsSync } = await import("node:fs");
-             const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);
-             setTimeout(() => process.exit(3), 20_000).unref();`,
-          ],
-          { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir } },
-        );
-        let out = "";
-        child.stdout.on("data", (b) => {
-          const first = !out.includes("\n");
-          out += b;
-          if (first && out.includes("\n") && ++reported === 8) writeFileSync(release, "");
-        });
-        return new Promise<{ pid: number; got: number | null }>((done) => {
-          child.on("exit", (code) => {
-            // A racer that failed before it reported lets the others go, and the round fails.
-            if (!out.includes("\n")) writeFileSync(release, "");
-            try {
-              done(JSON.parse(out.trim()));
-            } catch {
-              done({ pid: child.pid ?? 0, got: -2 - (code ?? 0) });
-            }
-          });
-        });
-      });
-      const seen = await Promise.all(racers);
+      const seen = await race(lock, join(dir, `release-${round}`));
       expect(
         seen.filter((s) => s.got !== null && s.got < 0),
         `round ${round}: every racer reports`,
@@ -600,6 +607,28 @@ describe("the runner of the check run units", () => {
     }
     expect(runs.every((pid) => pid > 0)).toBe(true);
   }, 60_000);
+
+  it("a racer that exits before it reports fails the round at once and lets every other racer go", async () => {
+    const release = join(dir, "release-crash");
+    const at = Date.now();
+    const seen = await race(join(dir, "t:race.lock"), release, 1);
+    // The round ends long before the 20 s exit timer of a racer that waits for the release.
+    expect(Date.now() - at).toBeLessThan(10_000);
+    expect(existsSync(release)).toBe(true);
+    // The racer that crashed is a failed result (exit 5), not a parse error, and the rest report.
+    expect(seen.filter((s) => s.got !== null && s.got < 0).map((s) => s.got)).toEqual([-7]);
+    expect(seen.filter((s) => s.got === null || s.got > 0)).toHaveLength(7);
+  }, 30_000);
+
+  it("a pid file with no pid above 0 is refused before any signal", () => {
+    const path = join(dir, "x.pid");
+    for (const text of ["", "0", "-5", "abc", "12.5", " "]) {
+      writeFileSync(path, text);
+      expect(() => pidIn(path), JSON.stringify(text)).toThrow("no pid in it");
+    }
+    writeFileSync(path, "123\n");
+    expect(pidIn(path)).toBe(123);
+  });
 
   it("a reader of a file that writeWhole rewrites sees the whole text or no file, never a part", async () => {
     const path = join(dir, "u.exit");
