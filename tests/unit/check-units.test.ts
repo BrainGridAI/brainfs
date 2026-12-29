@@ -26,13 +26,6 @@ import {
   units,
   unitsOfRun,
 } from "../../scripts/check-units.mjs";
-import {
-  exactSkipArgs,
-  listedTests,
-  moduleTests,
-  OWNED_TESTS,
-  ownedTests,
-} from "../../scripts/rust-owned-tests.mjs";
 
 const ROOT = process.cwd();
 
@@ -166,6 +159,9 @@ function placesOf(files: Record<string, string>, name: string): string[] {
       .map((token) => `${path}: ${token}`),
   );
 }
+
+/** The owned-test module of the Rust gate, loaded in the tests that read it. */
+const rustOwned = () => import("../../scripts/rust-owned-tests.mjs");
 
 /** An env with no GIT_* variable, so a git call in a temp repo never reaches this checkout. */
 function cleanGitEnv(): NodeJS.ProcessEnv {
@@ -416,7 +412,8 @@ describe("the check run units", () => {
     expect(kit.find((u) => u.id === "verify:build")?.argv).toContain("--lint");
   });
 
-  it("the Rust tests that a vitest file owns live where the skips of rust-gate expect them", () => {
+  it("the Rust tests that a vitest file owns live where the skips of rust-gate expect them", async () => {
+    const { OWNED_TESTS } = await rustOwned();
     const withProperties = rustFiles(ROOT)
       .filter((path) => /\bmod property_tests\b/.test(readFileSync(path, "utf8")))
       .map((path) => path.slice(ROOT.length + 1))
@@ -447,7 +444,8 @@ describe("the check run units", () => {
     ]);
   });
 
-  it("the Rust gate skips each owned test by its whole name: a longer name still runs", () => {
+  it("the Rust gate skips each owned test by its whole name: a longer name still runs", async () => {
+    const { exactSkipArgs, listedTests, moduleTests, OWNED_TESTS, ownedTests } = await rustOwned();
     const save = "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back";
     const wildcard = "claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut";
     const names = [
