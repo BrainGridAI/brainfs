@@ -273,33 +273,41 @@ describe("the runner of the check run units", () => {
     }
   });
 
-  it("a start stops only a live supervisor that has not finished, never a process with its old pid", () => {
+  it("a start stops only a live supervisor that has not finished, never a process with its old pid", async () => {
     const hold = "setInterval(() => {}, 1000)";
     const mine = join(dir, "run", "shard-mine");
     const theirs = join(dir, "run", "shard-theirs");
-    const other = spawn(process.execPath, ["-e", hold], { stdio: "ignore" });
+    mkdirSync(mine, { recursive: true });
     const serve = (run: string) =>
       spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1", run], {
         stdio: "ignore",
       });
+    const other = spawn(process.execPath, ["-e", hold], { stdio: "ignore" });
     const own = serve(mine);
     const another = serve(theirs);
+    // `lstart` counts seconds: the process that takes the old pid starts in a later second.
+    await new Promise((r) => setTimeout(r, 1100));
+    const later = serve(mine);
     try {
       const seen = drive(`
+        const { writeFileSync } = await import("node:fs");
+        writeFileSync(${JSON.stringify(join(mine, "serve.started"))}, r.startOf(${own.pid}) + "\\n");
         const at = (pid) => r.isSupervisor(pid, ${JSON.stringify(mine)});
-        console.log(JSON.stringify({ other: at(${other.pid}), another: at(${another.pid}), own: at(${own.pid}) }));
-      `) as unknown as { other: boolean; another: boolean; own: boolean };
-      // A pid that the system gave to another process, or to the supervisor of another shard
-      // run, is not the supervisor of this run.
-      expect(seen.other).toBe(false);
-      expect(seen.another).toBe(false);
-      expect(seen.own).toBe(true);
+        console.log(JSON.stringify({ other: at(${other.pid}), another: at(${another.pid}), later: at(${later.pid}), own: at(${own.pid}) }));
+      `) as unknown as Record<string, boolean>;
+      // A process that got the pid later, with the same command line or not, or the supervisor
+      // of another shard run, is not the supervisor that this run's start spawned.
+      expect(seen).toEqual({ other: false, another: false, later: false, own: true });
     } finally {
-      for (const p of [other, own, another]) p.kill("SIGKILL");
+      for (const p of [other, own, another, later]) p.kill("SIGKILL");
     }
     const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
-    // The supervisor carries its run folder last on its command line.
+    // The supervisor carries its run folder last on its command line, and its start keeps the
+    // supervisor's start time.
     expect(source).toContain('"serve", group, String(deadlineMs), dir],');
+    expect(source).toContain(
+      'writeFileSync(join(dir, "serve.started"), `$' + "{startOf(child.pid)}\\n`);",
+    );
     // A supervisor that wrote serve.done ended: a start sends no signal to its old pid.
     expect(source).toContain(
       'if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old, dir)) {',

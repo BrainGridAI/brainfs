@@ -808,14 +808,24 @@ function supervisorPid(dir) {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
+/** The start time of a live process as `ps` gives it (`lstart`), or "" when it is gone. */
+export function startOf(pid) {
+  const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" });
+  return ps.status === 0 ? (ps.stdout ?? "").trim() : "";
+}
+
 /**
- * True when pid is the live supervisor of the shard run in `dir`: its command line names
- * `check-units.mjs serve` and this run folder as its last argument. A pid in an old serve.pid can
- * name another process (the supervisor of another shard run included) after the system gives it
- * out again.
+ * True when pid is the live supervisor that the start of the shard run in `dir` spawned. A pid
+ * in an old serve.pid can name another process after the system gives it out again, also one
+ * with the same command line: so the process must have the start time that serve.started keeps
+ * (a new process with that pid starts later), and its command line must name
+ * `check-units.mjs serve` and this run folder.
  */
 export function isSupervisor(pid, dir) {
   if (!alive(pid)) return false;
+  const started = join(dir, "serve.started");
+  const kept = existsSync(started) ? readFileSync(started, "utf8").trim() : "";
+  if (kept === "" || startOf(pid) !== kept) return false;
   const ps = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
   const line = (ps.stdout ?? "").trim();
   return ps.status === 0 && /check-units\.mjs serve /.test(line) && line.endsWith(` ${dir}`);
@@ -855,6 +865,8 @@ function commandStart(group, { lint }) {
     { cwd: ROOT, env: process.env, stdio: ["ignore", log, log], detached: true },
   );
   writeFileSync(join(dir, "serve.pid"), `${child.pid}\n`);
+  // The start time tells this supervisor from a later process that gets its pid.
+  writeFileSync(join(dir, "serve.started"), `${startOf(child.pid)}\n`);
   child.unref();
   process.stdout.write(`[check-units] ${group}: the supervisor ${child.pid} runs the units\n`);
   return 0;
