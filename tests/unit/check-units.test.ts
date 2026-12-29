@@ -147,15 +147,17 @@ function propertyTestsOutside(files: Record<string, string>): string[] {
 }
 
 /**
- * The Rust fns whose name holds `name`. A cargo `--skip` matches a substring of the full test
- * name, so a skip of one owned test also skips every other test whose name holds it.
+ * The Rust names that hold `name`: every identifier token of every file, in code or in a comment.
+ * A cargo `--skip` matches a substring of the full test name, so a skip of one owned test also
+ * skips every other test whose name holds it; a scan of every token, not only the one after `fn`,
+ * finds a name that a comment or a macro puts away from its `fn`.
  */
-function fnsHolding(files: Record<string, string>, name: string): string[] {
+function namesHolding(files: Record<string, string>, name: string): string[] {
   return Object.entries(files).flatMap(([path, src]) =>
-    [...src.matchAll(/\bfn\s+([A-Za-z0-9_]+)/g)]
-      .map((m) => m[1] as string)
-      .filter((fn) => fn.includes(name))
-      .map((fn) => `${path}: ${fn}`),
+    [...src.matchAll(/[A-Za-z0-9_]+/g)]
+      .map((m) => m[0])
+      .filter((token) => token.includes(name))
+      .map((token) => `${path}: ${token}`),
   );
 }
 
@@ -436,20 +438,27 @@ describe("the check run units", () => {
     // The skips of one owned test each (substring filters) skip that test alone: no other Rust
     // fn holds its name, so no other test loses its run.
     expect(
-      fnsHolding(sources, "a_save_older_than_a_remote_delete_does_not_bring_the_path_back"),
+      namesHolding(sources, "a_save_older_than_a_remote_delete_does_not_bring_the_path_back"),
     ).toEqual([
       "crates/brainfs-mount/src/lib.rs: a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
     ]);
-    expect(fnsHolding(sources, "a_wildcard_base_takes_no_recursive_shortcut")).toEqual([
+    expect(namesHolding(sources, "a_wildcard_base_takes_no_recursive_shortcut")).toEqual([
       "crates/brainfs-core/src/claims.rs: a_wildcard_base_takes_no_recursive_shortcut",
     ]);
-    // Known bad: a longer name that holds an owned name is found.
+    // Known bad: a longer name that holds an owned name is found, also with a comment between
+    // `fn` and the name, and also when a second fn has the owned name itself.
     expect(
-      fnsHolding(
-        { "x.rs": "fn a_wildcard_base_takes_no_recursive_shortcut_twice() {}" },
+      namesHolding(
+        {
+          "x.rs": "fn /* regression */ a_wildcard_base_takes_no_recursive_shortcut_twice() {}",
+          "y.rs": "mod tests {\n    fn a_wildcard_base_takes_no_recursive_shortcut() {}\n}\n",
+        },
         "a_wildcard_base_takes_no_recursive_shortcut",
       ),
-    ).toEqual(["x.rs: a_wildcard_base_takes_no_recursive_shortcut_twice"]);
+    ).toEqual([
+      "x.rs: a_wildcard_base_takes_no_recursive_shortcut_twice",
+      "y.rs: a_wildcard_base_takes_no_recursive_shortcut",
+    ]);
   });
 
   it("the Rust unit run takes the doc tests, as cargo test --workspace on dev did", () => {

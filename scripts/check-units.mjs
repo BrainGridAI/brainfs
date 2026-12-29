@@ -24,6 +24,7 @@
 // units of one shared build run at the same time and still gives each unit its own command, exit
 // and report.
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -695,14 +696,20 @@ function handRunDir() {
 
 /**
  * The folder of a shard run. A run by hand (no KIT_SHARD_RUN) gets a folder of its own process,
- * so two runs by hand never remove or copy each other's files. The run id is encoded one to one
- * (two ids never share a folder), and an empty id is refused: it would name `.kit/units/run`.
+ * so two runs by hand never remove or copy each other's files. The folder name is a lowercase
+ * hash of the run id: two ids never share a folder, also on a disk that ignores case ("A" and
+ * "a"), and no id names `.kit/units/run` or a folder above it. An empty id is refused.
  */
 export function runDir() {
   const id = process.env.KIT_SHARD_RUN ?? `local-${process.pid}`;
   if (id === "") throw new Error("KIT_SHARD_RUN is empty: name the shard run");
-  // encodeURIComponent keeps "." and "..": a prefix makes every folder name a plain name.
-  return join(UNITS_DIR, "run", `id-${encodeURIComponent(id)}`);
+  // A readable part for a person, and the hash that keeps the name one to one.
+  const label = id
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "_")
+    .slice(0, 40);
+  const hash = createHash("sha256").update(id).digest("hex").slice(0, 16);
+  return join(UNITS_DIR, "run", `id-${label}-${hash}`);
 }
 
 function alive(pid) {

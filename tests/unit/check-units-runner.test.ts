@@ -155,15 +155,16 @@ describe("the runner of the check run units", () => {
   it("two runs by hand get folders of their own; the units of one shard run share its folder", () => {
     const hand = [runDirOf({}), runDirOf({})];
     expect(hand[0]).not.toBe(hand[1]);
-    for (const path of hand) expect(path).toMatch(/run\/id-local-\d+$/);
+    for (const path of hand) expect(path).toMatch(/run\/id-local-\d+-[0-9a-f]{16}$/);
     expect(runDirOf({ KIT_SHARD_RUN: "s1" })).toBe(runDirOf({ KIT_SHARD_RUN: "s1" }));
   });
 
   it("two shard run ids never share a folder, and no id names the run folder or one above it", () => {
     const base = join(ROOT, ".kit/units/run");
-    const ids = ["a:b", "a_b", "a/b", "a%3Ab", ".", "..", "run", "x y"];
+    const ids = ["a:b", "a_b", "a/b", "a%3Ab", ".", "..", "run", "x y", "A", "a", "Run-1", "run-1"];
     const dirs = ids.map((id) => runDirOf({ KIT_SHARD_RUN: id }));
-    expect(new Set(dirs).size).toBe(ids.length);
+    // Distinct also on a disk that ignores case: "A" and "a" never share a folder.
+    expect(new Set(dirs.map((d) => d.toLowerCase())).size).toBe(ids.length);
     for (const [i, path] of dirs.entries()) {
       // A plain folder name right under .kit/units/run, never the run folder or a parent of it.
       expect(path.startsWith(`${base}/`), ids[i]).toBe(true);
