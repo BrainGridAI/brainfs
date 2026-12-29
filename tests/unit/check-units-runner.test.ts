@@ -314,6 +314,40 @@ describe("the runner of the check run units", () => {
     );
   });
 
+  it("a restart with a stale serve.pid leaves the process that got that pid, and its group, alive", () => {
+    // The driver is a run by hand: its run folder is its own. Each victim leads a process group
+    // and carries the command line of this run's supervisor; serve.pid names it.
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const dir = r.runDir();
+      const hold = "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)";
+      const victim = () => spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "integration", "1", dir], { detached: true, stdio: "ignore" });
+      const alive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+      const gone = async (pid) => { for (let i = 0; i < 100 && alive(pid); i++) await new Promise((t) => setTimeout(t, 20)); return !alive(pid); };
+      const restart = (pid, started) => {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "serve.pid"), pid + "\\n");
+        writeFileSync(join(dir, "serve.started"), started + "\\n");
+        return r.commandStart("integration", { lint: false, plan: [] });
+      };
+      const reused = victim();
+      const own = victim();
+      await new Promise((t) => setTimeout(t, 300));
+      // The supervisor that serve.pid named started earlier: the process with its pid now is
+      // another one, though its command line is the same.
+      restart(reused.pid, "Mon Jan  1 00:00:00 2024");
+      const reusedLives = !(await gone(reused.pid)) || alive(reused.pid);
+      // The live supervisor that this run's start spawned: the restart stops it.
+      restart(own.pid, r.startOf(own.pid));
+      const ownGone = await gone(own.pid);
+      for (const p of [reused, own]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
+      console.log(JSON.stringify({ reusedLives, ownGone }));
+    `) as unknown as Record<string, boolean>;
+    expect(seen).toEqual({ reusedLives: true, ownGone: true });
+  });
+
   it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
     const pidFile = join(dir, "descendant.pid");
     // The leader starts a descendant in its process group that ignores SIGTERM, then exits on

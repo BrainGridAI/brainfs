@@ -831,7 +831,11 @@ export function isSupervisor(pid, dir) {
   return ps.status === 0 && /check-units\.mjs serve /.test(line) && line.endsWith(` ${dir}`);
 }
 
-function commandStart(group, { lint }) {
+/**
+ * `start <group>`: stops the old supervisor of this shard run, runs the build, and spawns the
+ * supervisor. `plan` replaces the build steps (a test runs none).
+ */
+export function commandStart(group, { lint, plan }) {
   const dir = runDir();
   const old = supervisorPid(dir);
   // A supervisor that wrote serve.done ended: its pid can belong to another process now.
@@ -844,7 +848,7 @@ function commandStart(group, { lint }) {
   }
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const ok = runBuild(group, { lint, dir });
+  const ok = runBuild(group, { lint, dir, ...(plan ? { plan } : {}) });
   copyReport(`${group}:build`, dir);
   if (!process.env.KIT_SHARD_RUN) {
     // A run by hand starts no supervisor: each unit then builds and runs alone.
