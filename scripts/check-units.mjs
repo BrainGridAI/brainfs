@@ -39,7 +39,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const UNITS_DIR = join(ROOT, ".kit/units");
+// CHECK_UNITS_DIR moves the unit files for a test of the runner only; the kit reads .kit/units.
+const UNITS_DIR = process.env.CHECK_UNITS_DIR
+  ? resolve(process.env.CHECK_UNITS_DIR)
+  : join(ROOT, ".kit/units");
 const INTEGRATION_DIR = "tests/integration";
 
 /** A test file of tests/integration, by its name without `.test.ts`. */
@@ -72,8 +75,8 @@ const INTEGRATION_FILES = {
  * Every test file under tests/integration, in subfolders too (as the include glob of
  * vitest.config.ts), but the console e2e file, sorted.
  */
-export function integrationFiles() {
-  return readdirSync(join(ROOT, INTEGRATION_DIR), { recursive: true })
+export function integrationFiles(root = ROOT) {
+  return readdirSync(join(root, INTEGRATION_DIR), { recursive: true })
     .map((name) => String(name).split("\\").join("/"))
     .filter((name) => name.endsWith(".test.ts") && !name.split("/").includes("node_modules"))
     .map((name) => `${INTEGRATION_DIR}/${name}`)
@@ -107,8 +110,15 @@ export const RELEASE_UNITS = ["int:bench", "e2e:live-vercel", "e2e:live-modal", 
 /** True in a release run: KIT_RELEASE_TREE=1, or a detached head. */
 export function releaseRun(env = process.env, cwd = ROOT) {
   if (env.KIT_RELEASE_TREE === "1") return true;
-  // `git symbolic-ref -q HEAD` exits 1 on a detached head, 0 on a branch.
-  return spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd, stdio: "ignore" }).status === 1;
+  // `git symbolic-ref -q HEAD` exits 1 on a detached head, 0 on a branch. With no GIT_* variable
+  // (a hook sets GIT_DIR), git reads the repository of cwd, never another one.
+  const gitFree = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+  return (
+    spawnSync("git", ["symbolic-ref", "-q", "HEAD"], { cwd, env: gitFree, stdio: "ignore" })
+      .status === 1
+  );
 }
 
 const RUST_GATE = ["node", "scripts/rust-gate.mjs"];
@@ -327,9 +337,42 @@ const logPath = (id) => join(UNITS_DIR, `${id}.log`);
 /** The process groups of the running units, so that a deadline or a signal stops them all. */
 const running = new Set();
 
+const lockPath = (id) => join(UNITS_DIR, `${id}.lock`);
+
+/**
+ * Takes the lock of a unit, so that two runs of one unit (a check run and a run by hand) never
+ * share its report, log and errors files. Returns the pid that holds it, or null when taken.
+ */
+function lockUnit(id) {
+  const path = lockPath(id);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
+      return null;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      const holder = Number(readFileSync(path, "utf8").trim());
+      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && alive(holder)) {
+        return holder;
+      }
+      // A lock of a run that ended (or a cut lock file) is stale.
+      rmSync(path, { force: true });
+    }
+  }
+  return -1;
+}
+
 /** Runs one unit with its output in its log. Resolves to its exit code. */
 function runUnit(unit, extraEnv = {}) {
   mkdirSync(UNITS_DIR, { recursive: true });
+  const holder = lockUnit(unit.id);
+  if (holder !== null) {
+    // Its files belong to the other run: this run leaves them as they are.
+    process.stdout.write(
+      `[check-units] ${unit.id} did not start: another run (pid ${holder}) runs it\n`,
+    );
+    return Promise.resolve({ exit: 1, secs: 0, locked: true });
+  }
   const report = reportPath(unit.id);
   rmSync(report, { force: true });
   rmSync(errorsPath(unit.id), { force: true });
@@ -356,6 +399,7 @@ function runUnit(unit, extraEnv = {}) {
         const output = readFileSync(logPath(unit.id), "utf8");
         writeFileSync(report, cargoJunit(output, unit.id, exit));
       }
+      rmSync(lockPath(unit.id), { force: true });
       const secs = (Date.now() - started) / 1000;
       process.stdout.write(`[check-units] ${unit.id} exits ${exit} after ${secs.toFixed(0)} s\n`);
       done({ exit, secs });
@@ -368,8 +412,8 @@ function runUnit(unit, extraEnv = {}) {
 /** True after a deadline or a signal: no unit starts after it. */
 let stopped = false;
 
-/** Stops every running unit: SIGTERM, then SIGKILL to a group still alive after 10 s. */
-function stopAll() {
+/** Stops every running unit: SIGTERM, then SIGKILL to a group still alive after graceMs. */
+export function stopAll(graceMs = 10_000) {
   stopped = true;
   const signal = (sig) => {
     for (const pid of running) {
@@ -381,11 +425,11 @@ function stopAll() {
     }
   };
   signal("SIGTERM");
-  setTimeout(() => signal("SIGKILL"), 10_000).unref();
+  setTimeout(() => signal("SIGKILL"), graceMs).unref();
 }
 
 /** Writes a file whole: a reader sees no file or the full text, never a part. */
-function writeWhole(path, text) {
+export function writeWhole(path, text) {
   writeFileSync(`${path}.tmp`, text);
   renameSync(`${path}.tmp`, path);
 }
@@ -415,7 +459,7 @@ function runBuild(group, { lint }) {
  * Runs the units, phase by phase; the lanes of a phase at the same time. `onDone` gets each
  * unit's result as it ends.
  */
-async function runLanes(list, onDone = () => {}) {
+export async function runLanes(list, onDone = () => {}) {
   const phases = [...new Set(list.map((u) => u.phase))].sort((a, b) => a - b);
   const results = new Map();
   for (const phase of phases) {
@@ -491,7 +535,9 @@ async function commandRun(group, ids) {
     process.exit(143);
   });
   // Each unit's log, whole, when the unit ends: the output of the run is the output of its units.
-  const results = await runLanes(list, (unit) => {
+  const results = await runLanes(list, (unit, result) => {
+    // A unit that another run holds has its log in that run.
+    if (result.locked) return;
     process.stdout.write(`\n[check-units] ===== ${unit.id}: ${logPath(unit.id)} =====\n`);
     process.stdout.write(readFileSync(logPath(unit.id), "utf8"));
   });
@@ -626,6 +672,8 @@ async function commandUnit(id) {
   // No supervisor, or one that ended with no result: the unit builds and runs alone.
   if (!runBuild(unit.group, { lint: false })) return 1;
   const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(id) });
+  // The report and the log of a unit that another run holds are not the results of this run.
+  if (result.locked) return 1;
   process.stdout.write(readFileSync(logPath(id), "utf8"));
   copyReport(id);
   return result.exit;

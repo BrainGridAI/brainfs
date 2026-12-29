@@ -60,6 +60,67 @@ function walkTests(dir: string): string[] {
   return out.sort();
 }
 
+/**
+ * The describes of more than one flow in the console e2e file, and what is wrong with them: each
+ * child test gates on one flow, and that flow is one of the parent's, else it never runs or runs
+ * twice.
+ */
+function sharedDescribes(src: string): { shared: number; problems: string[] } {
+  const lines = src.split("\n");
+  const starts = lines.flatMap((line, i) => (/^ {2}(describe|it|test)\b/.test(line) ? [i] : []));
+  const shared = starts.filter((i) => lines[i]?.includes(" || "));
+  const problems: string[] = [];
+  for (const start of shared) {
+    const end = starts.find((i) => i > start) ?? lines.length;
+    const parentFlows = [...(lines[start] ?? "").matchAll(/inFlow\("([a-z-]+)"\)/g)].map(
+      (m) => m[1],
+    );
+    const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
+    if (tests.length < 2) problems.push(`one test only: ${lines[start]}`);
+    for (const line of tests) {
+      const child = line.match(/^ {6}it\.runIf\(inFlow\("([a-z-]+)"\)\)\(/);
+      if (!child) problems.push(`not gated on one flow: ${line.trim()}`);
+      else if (!parentFlows.includes(child[1])) {
+        problems.push(`flow ${child[1]} is not a flow of its describe: ${line.trim()}`);
+      }
+    }
+  }
+  return { shared: shared.length, problems };
+}
+
+/** The lines that name `property_tests` but the module line of an owned property test module. */
+function propertyTestsOutside(files: Record<string, string>): string[] {
+  return Object.entries(files).flatMap(([path, src]) =>
+    src
+      .split("\n")
+      .filter((line) => line.includes("property_tests"))
+      .filter((line) => !/^\s*mod property_tests \{\s*$/.test(line))
+      .map((line) => `${path}: ${line.trim()}`),
+  );
+}
+
+/**
+ * True when a Rust source holds a doc test: a fence in a `///` or `//!` line, in a block comment
+ * or a #[doc] string, or an indented code block (4 spaces after a blank doc line).
+ */
+function hasDocTest(src: string): boolean {
+  const blocks = src.match(/\/\*[\s\S]*?\*\//g) ?? [];
+  if (/\/\/[^\n]*```/.test(src) || /#\[doc[^\]]*```/.test(src)) return true;
+  if (blocks.some((block) => block.includes("```"))) return true;
+  let blank = true;
+  for (const line of src.split("\n")) {
+    const doc = line.match(/^\s*\/\/[/!](?![/!])( ?)(.*)$/);
+    if (!doc) {
+      blank = true;
+      continue;
+    }
+    const text = doc[2] ?? "";
+    if (blank && /^( {4}|\t)\S/.test(text)) return true;
+    blank = text.trim() === "";
+  }
+  return false;
+}
+
 /** An env with no GIT_* variable, so a git call in a temp repo never reaches this checkout. */
 function cleanGitEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
@@ -129,25 +190,9 @@ describe("the check run units", () => {
     for (const flow of E2E_FLOWS) {
       expect(src, flow).toMatch(new RegExp(`(it|describe)\\.runIf\\([^\\n]*inFlow\\("${flow}"\\)`));
     }
-    // A describe of more than one flow gates each of its tests to one flow, so no test runs twice.
-    const lines = src.split("\n");
-    const starts = lines.flatMap((line, i) => (/^ {2}(describe|it|test)\b/.test(line) ? [i] : []));
-    const shared = starts.filter((i) => lines[i]?.includes(" || "));
-    expect(shared.length).toBeGreaterThan(1);
-    for (const start of shared) {
-      const end = starts.find((i) => i > start) ?? lines.length;
-      const parentFlows = [...(lines[start] ?? "").matchAll(/inFlow\("([a-z-]+)"\)/g)].map(
-        (m) => m[1],
-      );
-      const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
-      expect(tests.length, lines[start]).toBeGreaterThan(1);
-      for (const line of tests) {
-        const child = line.match(/^ {6}it\.runIf\(inFlow\("([a-z-]+)"\)\)\(/);
-        expect(child, line).not.toBeNull();
-        // A child flow outside the parent's flows never runs: the test would be lost.
-        expect(parentFlows, line).toContain(child?.[1]);
-      }
-    }
+    const { shared, problems } = sharedDescribes(src);
+    expect(shared).toBeGreaterThan(1);
+    expect(problems).toEqual([]);
   });
 
   it("the bench and the live cloud units run in a release run only", () => {
@@ -182,6 +227,51 @@ describe("the check run units", () => {
         });
       git("init", "-q", "-b", "main");
       git("commit", "-q", "--allow-empty", "-m", "one");
+      // A GIT_DIR of another repository (as a git hook sets it) changes neither that repository
+      // nor the answer for this one.
+      const other = join(dir, "other");
+      execFileSync("git", ["init", "-q", "-b", "main", other], {
+        env: cleanGitEnv(),
+        stdio: "ignore",
+      });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=t",
+          "-c",
+          "user.email=t@example.com",
+          "commit",
+          "-q",
+          "--allow-empty",
+          "-m",
+          "o",
+        ],
+        { cwd: other, env: cleanGitEnv(), stdio: "ignore" },
+      );
+      execFileSync("git", ["checkout", "-q", "--detach"], {
+        cwd: other,
+        env: cleanGitEnv(),
+        stdio: "ignore",
+      });
+      const saved = process.env.GIT_DIR;
+      process.env.GIT_DIR = join(other, ".git");
+      try {
+        git("commit", "-q", "--allow-empty", "-m", "two");
+        expect(releaseRun(cleanGitEnv(), dir)).toBe(false);
+        expect(releaseRun({}, dir)).toBe(false);
+      } finally {
+        if (saved === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = saved;
+      }
+      const count = (cwd: string) =>
+        execFileSync("git", ["rev-list", "--count", "HEAD"], {
+          cwd,
+          env: cleanGitEnv(),
+          encoding: "utf8",
+        }).trim();
+      expect(count(dir)).toBe("2");
+      expect(count(other)).toBe("1");
       expect(releaseRun(cleanGitEnv(), dir)).toBe(false);
       expect(releaseRun({ ...cleanGitEnv(), KIT_RELEASE_TREE: "1" }, dir)).toBe(true);
       git("checkout", "-q", "--detach");
@@ -287,16 +377,12 @@ describe("the check run units", () => {
       "crates/brainfs-gateway/src/token.rs",
     ]);
     // The skip "property_tests" is a substring filter: no other Rust test may hold that name.
-    const outside = rustFiles(join(ROOT, "crates"))
-      .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
-      .flatMap((path) =>
-        readFileSync(path, "utf8")
-          .split("\n")
-          .filter((line) => line.includes("property_tests"))
-          .filter((line) => !/^\s*mod property_tests \{\s*$/.test(line))
-          .map((line) => `${path.slice(ROOT.length + 1)}: ${line.trim()}`),
-      );
-    expect(outside).toEqual([]);
+    const sources = Object.fromEntries(
+      rustFiles(join(ROOT, "crates"))
+        .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
+        .map((path) => [path.slice(ROOT.length + 1), readFileSync(path, "utf8")]),
+    );
+    expect(propertyTestsOutside(sources)).toEqual([]);
     const gate = readFileSync(join(ROOT, "scripts/rust-gate.mjs"), "utf8");
     expect(gate).toContain('"property_tests",');
     expect(gate).toContain(
@@ -312,15 +398,7 @@ describe("the check run units", () => {
     const withDocTests = rustFiles(join(ROOT, "crates"))
       .concat(rustFiles(join(ROOT, "packages/brainfs/src")))
       // Any fence counts: a `///` or `//!` line, a `/** */` or `/*! */` block, or a #[doc] string.
-      .filter((path) => {
-        const src = readFileSync(path, "utf8");
-        const blocks = src.match(/\/\*[\s\S]*?\*\//g) ?? [];
-        return (
-          /\/\/[^\n]*```/.test(src) ||
-          /#\[doc[^\]]*```/.test(src) ||
-          blocks.some((block) => block.includes("```"))
-        );
-      });
+      .filter((path) => hasDocTest(readFileSync(path, "utf8")));
     // A doc test needs `cargo test --doc` in a unit: add it to rust-gate.mjs with the first one.
     expect(withDocTests).toEqual([]);
   });
@@ -368,6 +446,55 @@ describe("the check run units", () => {
     expect(gate).toContain(
       'runCargo(["test", "--workspace", "--tests", "--locked", "--", ...skipArgs()]);',
     );
+  });
+
+  it("the shared-describe check refuses a child of no flow or of a flow outside its describe", () => {
+    const src = (child: string) =>
+      [
+        'describe("x", () => {',
+        '  describe.runIf(inFlow("bench") || inFlow("bench-live"))("shared", () => {',
+        '      it.runIf(inFlow("bench"))("one", () => {});',
+        `      ${child}`,
+        "  });",
+        "});",
+      ].join("\n");
+    expect(sharedDescribes(src('it.runIf(inFlow("bench-live"))("two", () => {});'))).toEqual({
+      shared: 1,
+      problems: [],
+    });
+    expect(
+      sharedDescribes(src('it.runIf(inFlow("local-cli"))("two", () => {});')).problems,
+    ).toEqual([
+      'flow local-cli is not a flow of its describe: it.runIf(inFlow("local-cli"))("two", () => {});',
+    ]);
+    expect(sharedDescribes(src('it("two", () => {});')).problems).toEqual([
+      'not gated on one flow: it("two", () => {});',
+    ]);
+  });
+
+  it("the property_tests check refuses any other Rust name that holds property_tests", () => {
+    const owned = "#[cfg(test)]\nmod property_tests {\n    fn a() {}\n}\n";
+    expect(propertyTestsOutside({ "a.rs": owned })).toEqual([]);
+    expect(
+      propertyTestsOutside({ "b.rs": "#[test]\nfn claim_property_tests_hold() {}\n" }),
+    ).toEqual(["b.rs: fn claim_property_tests_hold() {}"]);
+    expect(propertyTestsOutside({ "c.rs": "mod other_property_tests {\n}\n" })).toEqual([
+      "c.rs: mod other_property_tests {",
+    ]);
+  });
+
+  it("the doc test check finds a fence in any doc form and an indented code block", () => {
+    const fence = "```";
+    expect(hasDocTest("/// Adds.\nfn a() {}\n")).toBe(false);
+    expect(hasDocTest(`out.push_str("\\n${fence}\\n");\n`)).toBe(false);
+    expect(hasDocTest(`/// ${fence}\n/// a();\n/// ${fence}\nfn a() {}\n`)).toBe(true);
+    expect(hasDocTest(`//! ${fence}\n//! a();\n//! ${fence}\n`)).toBe(true);
+    expect(hasDocTest(`/**\n ${fence}\n a();\n ${fence}\n */\nfn a() {}\n`)).toBe(true);
+    expect(hasDocTest(`/*!\n${fence}\na();\n${fence}\n*/\n`)).toBe(true);
+    expect(hasDocTest(`#[doc = "${fence}\\na();\\n${fence}"]\nfn a() {}\n`)).toBe(true);
+    expect(hasDocTest("/// Adds.\n///\n///     a();\nfn a() {}\n")).toBe(true);
+    // An indented line that goes on a paragraph is no code block.
+    expect(hasDocTest("/// - one\n///     two\nfn a() {}\n")).toBe(false);
   });
 
   it("a cargo log becomes a JUnit report with one case for each test", () => {
