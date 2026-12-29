@@ -809,20 +809,23 @@ function supervisorPid(dir) {
 }
 
 /**
- * True when pid is a live supervisor of check-units (`check-units.mjs serve`): a pid in an old
- * serve.pid can name an unrelated process after the system gives it out again.
+ * True when pid is the live supervisor of the shard run in `dir`: its command line names
+ * `check-units.mjs serve` and this run folder as its last argument. A pid in an old serve.pid can
+ * name another process (the supervisor of another shard run included) after the system gives it
+ * out again.
  */
-export function isSupervisor(pid) {
+export function isSupervisor(pid, dir) {
   if (!alive(pid)) return false;
   const ps = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
-  return ps.status === 0 && /check-units\.mjs serve /.test(ps.stdout ?? "");
+  const line = (ps.stdout ?? "").trim();
+  return ps.status === 0 && /check-units\.mjs serve /.test(line) && line.endsWith(` ${dir}`);
 }
 
 function commandStart(group, { lint }) {
   const dir = runDir();
   const old = supervisorPid(dir);
   // A supervisor that wrote serve.done ended: its pid can belong to another process now.
-  if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old)) {
+  if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old, dir)) {
     try {
       process.kill(-old, "SIGTERM");
     } catch {
@@ -847,7 +850,8 @@ function commandStart(group, { lint }) {
   const log = openSync(join(dir, "serve.log"), "w");
   const child = spawn(
     process.execPath,
-    [join(ROOT, "scripts/check-units.mjs"), "serve", group, String(deadlineMs)],
+    // The run folder last: a later start knows its own supervisor by it (isSupervisor).
+    [join(ROOT, "scripts/check-units.mjs"), "serve", group, String(deadlineMs), dir],
     { cwd: ROOT, env: process.env, stdio: ["ignore", log, log], detached: true },
   );
   writeFileSync(join(dir, "serve.pid"), `${child.pid}\n`);

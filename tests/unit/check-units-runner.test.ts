@@ -60,6 +60,20 @@ function drive(body: string, env: Record<string, string> = {}): Record<string, R
 
 const node = JSON.stringify(process.execPath);
 
+/**
+ * The pid in a pid file of a test process. A pid of 0 or less names a process group of this
+ * test (process.kill(0) signals the test runner's own group): the test fails before any kill.
+ */
+function pidIn(path: string): number {
+  const pid = Number(readFileSync(path, "utf8"));
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error(`${path}: no pid in it`);
+  return pid;
+}
+
+/** A script line that writes this process's pid to `path` whole (a rename): never an empty file. */
+const writePid = (path: string) =>
+  `require('fs').writeFileSync(${JSON.stringify(`${path}.tmp`)}, String(process.pid)); require('fs').renameSync(${JSON.stringify(`${path}.tmp`)}, ${JSON.stringify(path)});`;
+
 describe("the runner of the check run units", () => {
   it("at the deadline a unit that ignores SIGTERM is killed and no queued unit starts", () => {
     const started = Date.now();
@@ -198,9 +212,7 @@ describe("the runner of the check run units", () => {
       console.log(JSON.stringify(Object.fromEntries(results)));
     `);
     expect(results["t:orphan"]?.exit).toBe(0);
-    const pid = Number(readFileSync(pidFile, "utf8"));
-    // A pid of 0 or less names a process group of this test: the test stops before any kill.
-    expect(Number.isInteger(pid) && pid > 0, `pid file: ${pid}`).toBe(true);
+    const pid = pidIn(pidFile);
     let alive = true;
     try {
       process.kill(pid, 0);
@@ -235,8 +247,7 @@ describe("the runner of the check run units", () => {
       for (let i = 0; i < 300 && !existsSync(leaderPid); i++) {
         await new Promise((r) => setTimeout(r, 20));
       }
-      pid = Number(readFileSync(leaderPid, "utf8"));
-      expect(Number.isInteger(pid) && pid > 0, `leader pid: ${pid}`).toBe(true);
+      pid = pidIn(leaderPid);
       // The supervisor dies at once; the unit's process group lives on.
       first.kill("SIGKILL");
       await new Promise((r) => first.once("exit", r));
@@ -264,29 +275,34 @@ describe("the runner of the check run units", () => {
 
   it("a start stops only a live supervisor that has not finished, never a process with its old pid", () => {
     const hold = "setInterval(() => {}, 1000)";
+    const mine = join(dir, "run", "shard-mine");
+    const theirs = join(dir, "run", "shard-theirs");
     const other = spawn(process.execPath, ["-e", hold], { stdio: "ignore" });
-    const serve = spawn(
-      process.execPath,
-      ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1"],
-      {
+    const serve = (run: string) =>
+      spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1", run], {
         stdio: "ignore",
-      },
-    );
+      });
+    const own = serve(mine);
+    const another = serve(theirs);
     try {
       const seen = drive(`
-        console.log(JSON.stringify({ other: r.isSupervisor(${other.pid}), serve: r.isSupervisor(${serve.pid}) }));
-      `) as unknown as { other: boolean; serve: boolean };
-      // A pid that the system gave to another process is no supervisor.
+        const at = (pid) => r.isSupervisor(pid, ${JSON.stringify(mine)});
+        console.log(JSON.stringify({ other: at(${other.pid}), another: at(${another.pid}), own: at(${own.pid}) }));
+      `) as unknown as { other: boolean; another: boolean; own: boolean };
+      // A pid that the system gave to another process, or to the supervisor of another shard
+      // run, is not the supervisor of this run.
       expect(seen.other).toBe(false);
-      expect(seen.serve).toBe(true);
+      expect(seen.another).toBe(false);
+      expect(seen.own).toBe(true);
     } finally {
-      other.kill("SIGKILL");
-      serve.kill("SIGKILL");
+      for (const p of [other, own, another]) p.kill("SIGKILL");
     }
-    // A supervisor that wrote serve.done ended: a start sends no signal to its old pid.
     const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
+    // The supervisor carries its run folder last on its command line.
+    expect(source).toContain('"serve", group, String(deadlineMs), dir],');
+    // A supervisor that wrote serve.done ended: a start sends no signal to its old pid.
     expect(source).toContain(
-      'if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old)) {',
+      'if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old, dir)) {',
     );
   });
 
@@ -294,7 +310,7 @@ describe("the runner of the check run units", () => {
     const pidFile = join(dir, "descendant.pid");
     // The leader starts a descendant in its process group that ignores SIGTERM, then exits on
     // SIGTERM itself; the stop must still reach the descendant.
-    const descendant = `process.on('SIGTERM', () => {}); require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
+    const descendant = `process.on('SIGTERM', () => {}); ${writePid(pidFile)} setInterval(() => {}, 1000)`;
     const leader = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' }); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)`;
     const results = drive(`
       const list = [{ id: "t:leader", phase: 1, lane: "a", argv: [${node}, "-e", ${JSON.stringify(leader)}] }];
@@ -304,7 +320,7 @@ describe("the runner of the check run units", () => {
       console.log(JSON.stringify(Object.fromEntries(results)));
     `);
     expect(results["t:leader"]?.exit).toBe(143);
-    const pid = Number(readFileSync(pidFile, "utf8"));
+    const pid = pidIn(pidFile);
     let alive = true;
     try {
       process.kill(pid, 0);
