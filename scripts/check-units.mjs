@@ -440,7 +440,13 @@ function workDir() {
   for (const name of readdirSync(base)) {
     const pid = Number(name.split("-")[0]);
     if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !alive(pid)) {
-      rmSync(join(base, name), { recursive: true, force: true });
+      // A process left from that run can still write into the folder while it goes: the
+      // removal then fails, and a later run removes it. It never stops this run.
+      try {
+        rmSync(join(base, name), { recursive: true, force: true, maxRetries: 2 });
+      } catch {
+        // removed by a later run
+      }
     }
   }
   const dir = join(base, `${process.pid}-${++works}-${Date.now()}`);
