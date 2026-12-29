@@ -34,6 +34,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -358,49 +359,54 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
  * share its report, log and errors files. Returns the pid that holds it, null when taken, or -1
  * when no attempt took it.
  *
- * The lock file appears whole: the pid goes in a file of this process first, and a hard link
- * puts it at the lock path, which fails when a lock is there. So no reader sees an empty lock.
- * Only the holder of a second lock (the breaker) removes a stale lock, and only after it reads
- * the lock again under that breaker, so a racer never removes a lock that another run just took.
+ * Every take runs under a mutex (`<lock>.take`), held for a few file calls only, so the read of
+ * a stale lock, its removal and the new link happen with no other taker in between. A file
+ * appears whole: the pid goes in a file of this process first, and a hard link puts it in place,
+ * which fails when a file is there. So no reader sees an empty lock. A mutex of a process that
+ * died in its take is removed when it is older than a second.
  */
 export function lockUnit(id) {
   const path = lockPath(id);
-  const breaker = `${path}.break`;
+  const mutex = `${path}.take`;
   const mine = `${path}.${process.pid}.tmp`;
   writeFileSync(mine, `${process.pid}\n`);
   try {
-    for (let attempt = 0; attempt < 200; attempt++) {
+    for (let attempt = 0; attempt < 400; attempt++) {
       try {
-        linkSync(mine, path);
-        return null;
+        linkSync(mine, mutex);
       } catch (err) {
         if (err.code !== "EEXIST") throw err;
-      }
-      const holder = holderOf(path);
-      if (holder === process.pid) return null;
-      if (holder > 0 && alive(holder)) return holder;
-      // The lock is stale (its run ended) or gone. Break it under the breaker only.
-      try {
-        linkSync(mine, breaker);
-      } catch (err) {
-        if (err.code !== "EEXIST") throw err;
-        // A breaker of a run that died is stale too; another breaker waits.
-        const breakerHolder = holderOf(breaker);
-        if (breakerHolder > 0 && !alive(breakerHolder)) rmSync(breaker, { force: true });
+        const taker = holderOf(mutex);
+        if (taker > 0 && !alive(taker) && Date.now() - mtimeOf(mutex) > 1000) {
+          rmSync(mutex, { force: true });
+        }
         pause(5);
         continue;
       }
       try {
-        const now = holderOf(path);
-        if (now > 0 && now !== holder && alive(now)) return now;
-        if (now === 0 || !alive(now)) rmSync(path, { force: true });
+        const holder = holderOf(path);
+        if (holder === process.pid) return null;
+        if (holder > 0 && alive(holder)) return holder;
+        // No lock, or a lock of a run that ended (or a cut file): this run takes it.
+        rmSync(path, { force: true });
+        linkSync(mine, path);
+        return null;
       } finally {
-        rmSync(breaker, { force: true });
+        rmSync(mutex, { force: true });
       }
     }
     return -1;
   } finally {
     rmSync(mine, { force: true });
+  }
+}
+
+/** The change time of a file in milliseconds, or now when it is gone. */
+function mtimeOf(path) {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return Date.now();
   }
 }
 
