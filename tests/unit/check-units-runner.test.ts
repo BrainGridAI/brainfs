@@ -179,6 +179,34 @@ describe("the runner of the check run units", () => {
     expect(runDirOf({ KIT_SHARD_RUN: "" })).toBe("");
   });
 
+  it("a unit ends when its whole process group is gone: no descendant writes after the lock frees", () => {
+    const pidFile = join(dir, "late.pid");
+    const late = join(dir, "late.writes");
+    // The leader exits 0 at once and leaves a descendant in its group that keeps writing.
+    const descendant = `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => fs.appendFileSync(${JSON.stringify(late)}, 'x'), 20)`;
+    const leader = `const c = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' }); const fs = require('fs'); const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)})) { clearInterval(t); process.exit(0); } }, 10)`;
+    const results = drive(`
+      const list = [{ id: "t:orphan", phase: 1, lane: "a", argv: [${node}, "-e", ${JSON.stringify(leader)}] }];
+      const results = await r.runLanes(list);
+      console.log(JSON.stringify(Object.fromEntries(results)));
+    `);
+    expect(results["t:orphan"]?.exit).toBe(0);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    expect(alive).toBe(false);
+    // The lock is free, and nothing writes any more.
+    expect(existsSync(join(dir, "t:orphan.lock"))).toBe(false);
+    const size = existsSync(late) ? readFileSync(late, "utf8").length : 0;
+    spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 200)"]);
+    expect(existsSync(late) ? readFileSync(late, "utf8").length : 0).toBe(size);
+  });
+
   it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
     const pidFile = join(dir, "descendant.pid");
     // The leader starts a descendant in its process group that ignores SIGTERM, then exits on

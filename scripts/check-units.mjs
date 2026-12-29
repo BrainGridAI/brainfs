@@ -451,10 +451,13 @@ function runUnit(unit, extraEnv = {}) {
     });
     running.add(child.pid);
     let finished = false;
-    const finish = (code) => {
+    const finish = async (code) => {
       // An `error` event can come before `exit`: the first one counts.
       if (finished) return;
       finished = true;
+      // What is left of the unit's process group would still write the unit's files after its
+      // lock is freed: it gets SIGKILL, and the unit ends when its group is gone.
+      if (child.pid) await endGroup(child.pid);
       running.delete(child.pid);
       // A unit that the deadline or a signal stopped did not finish its tests: it fails, even
       // when it handled SIGTERM and exited 0.
@@ -471,6 +474,28 @@ function runUnit(unit, extraEnv = {}) {
     child.on("error", () => finish(127));
     child.on("exit", (code, signal) => finish(signal ? 128 : code));
   });
+}
+
+/**
+ * Kills what is left of a process group whose leader exited, and waits until the group is gone
+ * (5 s at most: SIGKILL cannot be ignored, so only an uninterruptible wait in the kernel lasts).
+ */
+async function endGroup(pid) {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // the group already ended
+    return;
+  }
+  const until = Date.now() + 5000;
+  while (Date.now() < until) {
+    try {
+      process.kill(-pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 /** True after a deadline or a signal: no unit starts after it. */
