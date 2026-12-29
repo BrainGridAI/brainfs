@@ -119,16 +119,18 @@ function sharedDescribes(src: string): { shared: number; problems: string[] } {
         problems.push(`flow ${flow} is not a flow of its describe: ${line.trim()}`);
       }
     }
+    // Under a describe of more than one flow, a test at any depth runs in one flow only: its
+    // own gate or a describe between names one flow, else it runs once for each flow.
+    const test = node[2] !== "describe";
+    const multi = around.some((d) => d.flows.length > 1);
+    const one = flows.length === 1 || around.some((d) => d.flows.length === 1);
+    if (test && multi && !one) problems.push(`not gated on one flow: ${line.trim()}`);
     around.push({ indent, flows });
   }
   for (const start of shared) {
     const end = starts.find((i) => i > start) ?? lines.length;
     const tests = lines.slice(start, end).filter((line) => /^ {6}(it|test)\b/.test(line));
     if (tests.length < 2) problems.push(`one test only: ${lines[start]}`);
-    for (const line of tests) {
-      const child = line.match(/^ {6}it\.runIf\(inFlow\("([a-z-]+)"\)\)\(/);
-      if (!child) problems.push(`not gated on one flow: ${line.trim()}`);
-    }
   }
   return { shared: shared.length, problems };
 }
@@ -144,9 +146,25 @@ function propertyTestsOutside(files: Record<string, string>): string[] {
   );
 }
 
+/**
+ * The Rust fns whose name holds `name`. A cargo `--skip` matches a substring of the full test
+ * name, so a skip of one owned test also skips every other test whose name holds it.
+ */
+function fnsHolding(files: Record<string, string>, name: string): string[] {
+  return Object.entries(files).flatMap(([path, src]) =>
+    [...src.matchAll(/\bfn\s+([A-Za-z0-9_]+)/g)]
+      .map((m) => m[1] as string)
+      .filter((fn) => fn.includes(name))
+      .map((fn) => `${path}: ${fn}`),
+  );
+}
+
 /** An env with no GIT_* variable, so a git call in a temp repo never reaches this checkout. */
 function cleanGitEnv(): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  // KIT_RELEASE_TREE=1 (a release check run) makes every tree a release tree: the test sets it.
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_") && k !== "KIT_RELEASE_TREE"),
+  );
 }
 
 describe("the check run units", () => {
@@ -415,6 +433,23 @@ describe("the check run units", () => {
     expect(props).toContain(
       '"claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut"',
     );
+    // The skips of one owned test each (substring filters) skip that test alone: no other Rust
+    // fn holds its name, so no other test loses its run.
+    expect(
+      fnsHolding(sources, "a_save_older_than_a_remote_delete_does_not_bring_the_path_back"),
+    ).toEqual([
+      "crates/brainfs-mount/src/lib.rs: a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
+    ]);
+    expect(fnsHolding(sources, "a_wildcard_base_takes_no_recursive_shortcut")).toEqual([
+      "crates/brainfs-core/src/claims.rs: a_wildcard_base_takes_no_recursive_shortcut",
+    ]);
+    // Known bad: a longer name that holds an owned name is found.
+    expect(
+      fnsHolding(
+        { "x.rs": "fn a_wildcard_base_takes_no_recursive_shortcut_twice() {}" },
+        "a_wildcard_base_takes_no_recursive_shortcut",
+      ),
+    ).toEqual(["x.rs: a_wildcard_base_takes_no_recursive_shortcut_twice"]);
   });
 
   it("the Rust unit run takes the doc tests, as cargo test --workspace on dev did", () => {
@@ -464,6 +499,17 @@ describe("the check run units", () => {
     expect(env.PATH).toBe("/bin");
     expect(env.RUN_INTEGRATION).toBe("1");
     expect(env.BRAINFS_MOUNT_TRANSPORT).toBe(unit.env?.BRAINFS_MOUNT_TRANSPORT);
+  });
+
+  it("a RUN_INTEGRATION of 0 or empty in the shell skips no integration suite of a unit", () => {
+    for (const id of ["int:pg-core", "e2e:local-cli"]) {
+      const unit = ALL.find((u) => u.id === id) as Unit;
+      for (const value of ["0", "", "false"]) {
+        expect(unitEnv(unit, { RUN_INTEGRATION: value }).RUN_INTEGRATION, `${id} ${value}`).toBe(
+          "1",
+        );
+      }
+    }
   });
 
   it("the Rust units run the integration test targets of each crate too", () => {
@@ -521,6 +567,25 @@ describe("the check run units", () => {
     );
     expect(sharedDescribes(src('it("two", () => {});')).problems).toEqual([
       'not gated on one flow: it("two", () => {});',
+    ]);
+    // An ungated test in an ungated describe under a shared describe runs in both flows; under
+    // a describe of one flow it runs once.
+    const deep = [
+      'describe("x", () => {',
+      '  describe.runIf(inFlow("local-cli") || inFlow("suspend-resume"))("both", () => {',
+      '    it.runIf(inFlow("local-cli"))("a", () => {});',
+      '    it.runIf(inFlow("suspend-resume"))("b", () => {});',
+      '    describe("plain", () => {',
+      '      it("twice", () => {});',
+      "    });",
+      '    describe.runIf(inFlow("local-cli"))("one", () => {',
+      '      it("once", () => {});',
+      "    });",
+      "  });",
+      "});",
+    ].join("\n");
+    expect(sharedDescribes(deep).problems).toEqual([
+      'not gated on one flow: it("twice", () => {});',
     ]);
     // A gate written on more lines than one is read whole, and a gate of no flow is refused.
     const split = [

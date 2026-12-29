@@ -331,8 +331,9 @@ export function unitEnv(unit, env = process.env) {
   const { BRAINFS_TEST_BUILD: _build, ...inherited } = env;
   return {
     ...inherited,
-    // An unset RUN_INTEGRATION runs the integration tests, as `pnpm test:all` did.
-    RUN_INTEGRATION: env.RUN_INTEGRATION ?? "1",
+    // A unit runs its integration tests always: a RUN_INTEGRATION of 0 or "" in the shell of
+    // the check run skips no suite, as the units of kit-units.mjs set it before.
+    RUN_INTEGRATION: "1",
     ...(unit.env ?? {}),
   };
 }
@@ -474,20 +475,49 @@ function runUnit(unit, extraEnv = {}) {
 /** True after a deadline or a signal: no unit starts after it. */
 let stopped = false;
 
-/** Stops every running unit: SIGTERM, then SIGKILL to a group still alive after graceMs. */
+/** The stop that stopAll started: the deadline and a signal wait on the same one. */
+let stopping = null;
+
+/**
+ * Stops every running unit: SIGTERM to each process group, then SIGKILL to each group still
+ * alive after graceMs. It keeps the groups of the units that ran at the stop, also after their
+ * leader exits: a descendant that ignores SIGTERM still gets SIGKILL. The returned promise is
+ * settled when no group is alive or SIGKILL went out; a caller that exits waits on it.
+ */
 export function stopAll(graceMs = 10_000) {
   stopped = true;
-  const signal = (sig) => {
-    for (const pid of running) {
+  if (stopping) return stopping;
+  const groups = [...running];
+  const live = (sig) =>
+    groups.filter((pid) => {
       try {
         process.kill(-pid, sig);
+        return true;
       } catch {
         // the group already ended
+        return false;
       }
-    }
-  };
-  signal("SIGTERM");
-  setTimeout(() => signal("SIGKILL"), graceMs).unref();
+    });
+  live("SIGTERM");
+  const at = Date.now();
+  stopping = new Promise((done) => {
+    const poll = setInterval(() => {
+      if (live(0).length === 0) {
+        clearInterval(poll);
+        done();
+      } else if (Date.now() - at >= graceMs) {
+        live("SIGKILL");
+        clearInterval(poll);
+        done();
+      }
+    }, 50);
+  });
+  return stopping;
+}
+
+/** Waits for the stop that a deadline or a signal started, if one did. */
+export async function stopDone() {
+  if (stopping) await stopping;
 }
 
 let writes = 0;
@@ -608,14 +638,8 @@ function pickUnits(group, ids) {
 }
 
 async function commandRun(group, ids) {
-  process.on("SIGINT", () => {
-    stopAll();
-    process.exit(130);
-  });
-  process.on("SIGTERM", () => {
-    stopAll();
-    process.exit(143);
-  });
+  process.on("SIGINT", () => stopAll().then(() => process.exit(130)));
+  process.on("SIGTERM", () => stopAll().then(() => process.exit(143)));
   return runByHand(group, pickUnits(group, ids));
 }
 
@@ -640,6 +664,7 @@ export async function runByHand(group, list, { dir = handRunDir(), plan } = {}) 
     process.stdout.write(`\n[check-units] ===== ${unit.id}: ${log} =====\n`);
     if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
   });
+  await stopDone();
   const failed = list.filter((u) => results.get(u.id)?.exit !== 0);
   process.stdout.write("\n[check-units] unit            exit  secs\n");
   for (const unit of list) {
@@ -668,17 +693,16 @@ function handRunDir() {
   return join(base, `hand-${process.pid}`);
 }
 
-/** The folder of the supervisor of one kit shard run. */
 /**
  * The folder of a shard run. A run by hand (no KIT_SHARD_RUN) gets a folder of its own process,
- * so two runs by hand never remove or copy each other's files.
+ * so two runs by hand never remove or copy each other's files. The run id is encoded one to one
+ * (two ids never share a folder), and an empty id is refused: it would name `.kit/units/run`.
  */
 export function runDir() {
-  const key = (process.env.KIT_SHARD_RUN ?? `local-${process.pid}`).replace(
-    /[^A-Za-z0-9._-]/g,
-    "_",
-  );
-  return join(UNITS_DIR, "run", key);
+  const id = process.env.KIT_SHARD_RUN ?? `local-${process.pid}`;
+  if (id === "") throw new Error("KIT_SHARD_RUN is empty: name the shard run");
+  // encodeURIComponent keeps "." and "..": a prefix makes every folder name a plain name.
+  return join(UNITS_DIR, "run", `id-${encodeURIComponent(id)}`);
 }
 
 function alive(pid) {
@@ -741,14 +765,13 @@ async function commandServe(group, deadlineMs) {
     stopAll();
   }, deadlineMs);
   timer.unref();
-  process.on("SIGTERM", () => {
-    stopAll();
-    process.exit(143);
-  });
+  process.on("SIGTERM", () => stopAll().then(() => process.exit(143)));
   await runLanes(groupUnits(group), (unit, result) => {
     if (!result.locked) snapshotUnit(unit.id, dir);
     writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
   });
+  // The groups of the stopped units are gone (or got SIGKILL) before the run says it is done.
+  await stopDone();
   writeWhole(join(dir, "serve.done"), "done\n");
   return 0;
 }

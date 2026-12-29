@@ -108,7 +108,8 @@ function buildTestBinaries() {
  * The Rust tests that a vitest file owns, so that the cargo runs here skip them and each test runs
  * once: the proptest modules (tests/unit/rust-properties.test.ts; `mod property_tests` is only in
  * brainfs-core and brainfs-gateway, tests/unit/check-units.test.ts holds it) and the FND55 save
- * regression (tests/unit/rust-fix-regressions.test.ts). A skip matches a substring of the name.
+ * regression (tests/unit/rust-fix-regressions.test.ts). A skip matches a substring of the name:
+ * tests/unit/check-units.test.ts holds that no other Rust test name holds a skipped name.
  */
 const VITEST_OWNED_SKIPS = [
   "property_tests",

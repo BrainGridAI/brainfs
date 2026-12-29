@@ -155,8 +155,47 @@ describe("the runner of the check run units", () => {
   it("two runs by hand get folders of their own; the units of one shard run share its folder", () => {
     const hand = [runDirOf({}), runDirOf({})];
     expect(hand[0]).not.toBe(hand[1]);
-    for (const path of hand) expect(path).toMatch(/run\/local-\d+$/);
+    for (const path of hand) expect(path).toMatch(/run\/id-local-\d+$/);
     expect(runDirOf({ KIT_SHARD_RUN: "s1" })).toBe(runDirOf({ KIT_SHARD_RUN: "s1" }));
+  });
+
+  it("two shard run ids never share a folder, and no id names the run folder or one above it", () => {
+    const base = join(ROOT, ".kit/units/run");
+    const ids = ["a:b", "a_b", "a/b", "a%3Ab", ".", "..", "run", "x y"];
+    const dirs = ids.map((id) => runDirOf({ KIT_SHARD_RUN: id }));
+    expect(new Set(dirs).size).toBe(ids.length);
+    for (const [i, path] of dirs.entries()) {
+      // A plain folder name right under .kit/units/run, never the run folder or a parent of it.
+      expect(path.startsWith(`${base}/`), ids[i]).toBe(true);
+      expect(path.slice(base.length + 1), ids[i]).toMatch(/^id-[^/]+$/);
+    }
+    // An empty id is refused: it names no shard run.
+    expect(runDirOf({ KIT_SHARD_RUN: "" })).toBe("");
+  });
+
+  it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
+    const pidFile = join(dir, "descendant.pid");
+    // The leader starts a descendant in its process group that ignores SIGTERM, then exits on
+    // SIGTERM itself; the stop must still reach the descendant.
+    const descendant = `process.on('SIGTERM', () => {}); require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
+    const leader = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' }); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)`;
+    const results = drive(`
+      const list = [{ id: "t:leader", phase: 1, lane: "a", argv: [${node}, "-e", ${JSON.stringify(leader)}] }];
+      setTimeout(() => r.stopAll(500), 1500);
+      const results = await r.runLanes(list);
+      await r.stopDone();
+      console.log(JSON.stringify(Object.fromEntries(results)));
+    `);
+    expect(results["t:leader"]?.exit).toBe(143);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    expect(alive).toBe(false);
   });
 
   it("both mount-auto-save transports run without BRAINFS_TEST_BUILD and with their transport", () => {
@@ -311,7 +350,10 @@ describe("the runner of the check run units", () => {
     for (const round of runs.keys()) {
       writeFileSync(lock, ended.stdout);
       const at = Date.now() + 1500;
-      // Each racer waits for one start time, takes the lock, and stays alive while the rest race.
+      const release = join(dir, `release-${round}`);
+      // Each racer waits for one start time, takes the lock, and stays alive until every racer
+      // has reported: a late racer never finds the winner gone.
+      let reported = 0;
       const racers = Array.from({ length: 8 }, () => {
         const child = spawn(
           process.execPath,
@@ -322,13 +364,16 @@ describe("the runner of the check run units", () => {
              while (Date.now() < ${at}) {}
              const got = lockUnit("t:race");
              console.log(JSON.stringify({ pid: process.pid, got }));
-             setTimeout(() => {}, 1500);`,
+             const { existsSync } = await import("node:fs");
+             const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);`,
           ],
           { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir } },
         );
         let out = "";
         child.stdout.on("data", (b) => {
+          const first = !out.includes("\n");
           out += b;
+          if (first && out.includes("\n") && ++reported === 8) writeFileSync(release, "");
         });
         return new Promise<{ pid: number; got: number | null }>((done) => {
           child.on("exit", () => done(JSON.parse(out.trim())));
@@ -360,7 +405,9 @@ describe("the runner of the check run units", () => {
       { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir }, stdio: "ignore" },
     );
     let done = false;
-    writer.on("exit", () => {
+    let code: number | null = null;
+    writer.on("exit", (c) => {
+      code = c;
       done = true;
     });
     let whole = 0;
@@ -377,6 +424,9 @@ describe("the runner of the check run units", () => {
       }
       await new Promise((r) => setImmediate(r));
     }
+    // The writer did all its writes, and the file it left is the whole text.
+    expect(code).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(text);
     expect(parts).toEqual([]);
     expect(whole).toBeGreaterThan(0);
   });
