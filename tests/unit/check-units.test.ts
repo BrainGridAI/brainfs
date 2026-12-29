@@ -21,6 +21,7 @@ import {
   integrationFiles,
   RELEASE_UNITS,
   releaseRun,
+  SKIPPED_DIRS,
   unitEnv,
   units,
   unitsOfRun,
@@ -56,11 +57,20 @@ function rustFiles(dir: string): string[] {
   return out;
 }
 
+/** The folders that the integration project of vitest.config.ts excludes at any depth. */
+function vitestSkippedDirs(): string[] {
+  const config = readFileSync(join(ROOT, "vitest.config.ts"), "utf8");
+  const project = config.slice(config.indexOf('name: "integration"'));
+  const from = project.indexOf("exclude:");
+  const exclude = project.slice(from, project.indexOf("]", from));
+  return [...exclude.matchAll(/"\*\*\/([^/"*]+)\/\*\*"/g)].map((m) => m[1] as string).sort();
+}
+
 /** Every integration test file, found by a walk of its own, apart from integrationFiles(). */
 function walkTests(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(join(ROOT, dir))) {
-    if (name === "node_modules") continue;
+    if (vitestSkippedDirs().includes(name)) continue;
     const rel = `${dir}/${name}`;
     if (statSync(join(ROOT, rel)).isDirectory()) out.push(...walkTests(rel));
     else if (name.endsWith(".test.ts")) out.push(rel);
@@ -148,6 +158,9 @@ describe("the check run units", () => {
         runs.set(file, [...(runs.get(file) ?? []), unit.id]);
       }
     }
+    // The folders the runner skips are the folders vitest skips.
+    expect([...SKIPPED_DIRS].sort()).toEqual(vitestSkippedDirs());
+    expect(vitestSkippedDirs()).toEqual(["node_modules", "target"]);
     const files = integrationFiles();
     // The console e2e file runs in the e2e project only (vitest.config.ts excludes it here).
     expect(files).toEqual(walkTests("tests/integration").filter((f) => f !== E2E_FILE));

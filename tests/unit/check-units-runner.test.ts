@@ -8,6 +8,23 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { integrationFiles } from "../../scripts/check-units.mjs";
 
+const runDirOf = (env: Record<string, string | undefined>) => {
+  const out = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { runDir } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "scripts/check-units.mjs")).href)}; console.log(runDir());`,
+    ],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, KIT_SHARD_RUN: undefined, ...env },
+      encoding: "utf8",
+    },
+  );
+  return out.stdout.trim();
+};
+
 const ROOT = process.cwd();
 const RUNNER = pathToFileURL(join(ROOT, "scripts/check-units.mjs")).href;
 
@@ -134,6 +151,13 @@ describe("the runner of the check run units", () => {
     expect(two).toContain('name="step-two"');
     expect(two).not.toContain("step-one");
   }, 60_000);
+
+  it("two runs by hand get folders of their own; the units of one shard run share its folder", () => {
+    const hand = [runDirOf({}), runDirOf({})];
+    expect(hand[0]).not.toBe(hand[1]);
+    for (const path of hand) expect(path).toMatch(/run\/local-\d+$/);
+    expect(runDirOf({ KIT_SHARD_RUN: "s1" })).toBe(runDirOf({ KIT_SHARD_RUN: "s1" }));
+  });
 
   it("both mount-auto-save transports run without BRAINFS_TEST_BUILD and with their transport", () => {
     const results = drive(
@@ -313,17 +337,19 @@ describe("the runner of the check run units", () => {
     expect(whole).toBeGreaterThan(0);
   });
 
-  it("the integration files include nested folders and leave out node_modules and the e2e file", () => {
+  it("the integration files include nested folders and leave out what vitest skips and the e2e file", () => {
     const root = join(dir, "repo");
     const base = join(root, "tests/integration");
     mkdirSync(join(base, "nested/deeper"), { recursive: true });
     mkdirSync(join(base, "node_modules/pkg"), { recursive: true });
+    mkdirSync(join(base, "nested/target"), { recursive: true });
     for (const name of [
       "a.test.ts",
       "nested/b.test.ts",
       "nested/deeper/c.test.ts",
       "nested/helper.ts",
       "node_modules/pkg/d.test.ts",
+      "nested/target/example.test.ts",
       "cloud-sandboxes.test.ts",
     ]) {
       writeFileSync(join(base, name), "");

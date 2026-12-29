@@ -73,14 +73,18 @@ const INTEGRATION_FILES = {
   "int:bench": ["blob-pins-bench"],
 };
 
+// The folders that the integration project of vitest.config.ts excludes at any depth.
+export const SKIPPED_DIRS = ["node_modules", "target"];
+
 /**
  * Every test file under tests/integration, in subfolders too (as the include glob of
- * vitest.config.ts), but the console e2e file, sorted.
+ * vitest.config.ts), but the console e2e file and the folders vitest skips, sorted.
  */
 export function integrationFiles(root = ROOT) {
   return readdirSync(join(root, INTEGRATION_DIR), { recursive: true })
     .map((name) => String(name).split("\\").join("/"))
-    .filter((name) => name.endsWith(".test.ts") && !name.split("/").includes("node_modules"))
+    .filter((name) => name.endsWith(".test.ts"))
+    .filter((name) => !name.split("/").some((part) => SKIPPED_DIRS.includes(part)))
     .map((name) => `${INTEGRATION_DIR}/${name}`)
     .filter((path) => path !== E2E_FILE)
     .sort();
@@ -639,8 +643,15 @@ async function commandRun(group, ids) {
 }
 
 /** The folder of the supervisor of one kit shard run. */
-function runDir() {
-  const key = (process.env.KIT_SHARD_RUN ?? "local").replace(/[^A-Za-z0-9._-]/g, "_");
+/**
+ * The folder of a shard run. A run by hand (no KIT_SHARD_RUN) gets a folder of its own process,
+ * so two runs by hand never remove or copy each other's files.
+ */
+export function runDir() {
+  const key = (process.env.KIT_SHARD_RUN ?? `local-${process.pid}`).replace(
+    /[^A-Za-z0-9._-]/g,
+    "_",
+  );
   return join(UNITS_DIR, "run", key);
 }
 
@@ -674,11 +685,15 @@ function commandStart(group, { lint }) {
   mkdirSync(dir, { recursive: true });
   const ok = runBuild(group, { lint, dir });
   copyReport(`${group}:build`, dir);
+  if (!process.env.KIT_SHARD_RUN) {
+    // A run by hand starts no supervisor: each unit then builds and runs alone.
+    rmSync(dir, { recursive: true, force: true });
+    return ok ? 0 : 1;
+  }
   if (!ok) {
     writeFileSync(join(dir, "build-failed"), `${group}\n`);
     return 1;
   }
-  if (!process.env.KIT_SHARD_RUN) return 0;
   // The units' budgets add up to the deadline of the supervisor; at it, it stops what still runs.
   const deadlineMs = groupUnits(group).reduce((sum, u) => sum + u.estSecs, 0) * 3 * 1000;
   const log = openSync(join(dir, "serve.log"), "w");
