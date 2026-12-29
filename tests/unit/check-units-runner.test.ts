@@ -67,6 +67,74 @@ describe("the runner of the check run units", () => {
     }
   });
 
+  it("a unit that the deadline stops fails, even when it handles SIGTERM and exits 0", () => {
+    const results = drive(`
+      const list = [{ id: "t:polite", phase: 1, lane: "a",
+        argv: [${node}, "-e", "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)"] }];
+      setTimeout(() => r.stopAll(5000), 800);
+      const results = await r.runLanes(list);
+      console.log(JSON.stringify(Object.fromEntries(results)));
+    `);
+    expect(results["t:polite"]?.exit).toBe(143);
+    expect(readFileSync(join(dir, "t:polite.log"), "utf8")).toContain("the run stopped");
+    // Its report fails too: a stopped run proves no test.
+    expect(readFileSync(join(dir, "t:polite.xml"), "utf8")).toMatch(/failures="[1-9]/);
+  });
+
+  it("a queued unit of a stopped run keeps no report or errors of an earlier run", () => {
+    writeFileSync(join(dir, "t:queued.xml"), '<testsuites tests="1" failures="0"/>\n');
+    writeFileSync(join(dir, "t:queued.errors"), "an earlier error\n");
+    const results = drive(`
+      const node = ${node};
+      const list = [
+        { id: "t:slow", phase: 1, lane: "a", argv: [node, "-e", "setInterval(() => {}, 1000)"] },
+        { id: "t:queued", phase: 1, lane: "a", argv: [node, "-e", "0"] },
+      ];
+      setTimeout(() => r.stopAll(300), 800);
+      const snap = ${JSON.stringify(join(dir, "snap"))};
+      const results = await r.runLanes(list, (unit) => r.snapshotUnit(unit.id, snap));
+      console.log(JSON.stringify(Object.fromEntries(results)));
+    `);
+    expect(results["t:queued"]?.exit).toBe(1);
+    const snap = join(dir, "snap");
+    expect(existsSync(join(snap, "t:queued.errors"))).toBe(false);
+    const report = readFileSync(join(snap, "t:queued.xml"), "utf8");
+    // The case "exits 0" of this run fails; the passing report of the earlier run is gone.
+    expect(report).not.toContain('failures="0"');
+    expect(report).toContain('<testcase classname="t:queued" name="t:queued exits 0"><failure');
+  });
+
+  it("two builds at once each keep their own report in their own run folder", async () => {
+    const build = (name: string, folder: string) =>
+      new Promise<number | null>((done) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { runBuild } from ${JSON.stringify(RUNNER)};
+             const folder = ${JSON.stringify(join(dir, folder))};
+             const { mkdirSync } = await import("node:fs");
+             mkdirSync(folder, { recursive: true });
+             const plan = [{ name: ${JSON.stringify(name)},
+               argv: [process.execPath, "-e", "setTimeout(() => {}, 300)"] }];
+             for (let i = 0; i < 5; i++) runBuild("integration", { lint: false, dir: folder, plan });`,
+          ],
+          { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir }, stdio: "ignore" },
+        );
+        child.on("exit", done);
+      });
+    expect(await Promise.all([build("step-one", "run-1"), build("step-two", "run-2")])).toEqual([
+      0, 0,
+    ]);
+    const one = readFileSync(join(dir, "run-1", "integration:build.xml"), "utf8");
+    const two = readFileSync(join(dir, "run-2", "integration:build.xml"), "utf8");
+    expect(one).toContain('name="step-one"');
+    expect(one).not.toContain("step-two");
+    expect(two).toContain('name="step-two"');
+    expect(two).not.toContain("step-one");
+  }, 60_000);
+
   it("both mount-auto-save transports run without BRAINFS_TEST_BUILD and with their transport", () => {
     const results = drive(
       `

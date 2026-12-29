@@ -82,13 +82,28 @@ function sharedDescribes(src: string): { shared: number; problems: string[] } {
   // Under any flow-gated describe, one flow or many, a gated test or describe at any depth gates
   // on flows of EVERY gated describe around it: a flow outside one of them never runs there. The
   // describes around a line are found by indentation.
+  // The condition of a gate, from `runIf(` to its closing parenthesis, on as many lines as it
+  // takes.
+  const conditionAt = (i: number): string => {
+    const text = lines.slice(i).join("\n");
+    const open = text.indexOf("runIf(") + "runIf(".length;
+    let depth = 1;
+    for (let j = open; j < text.length; j++) {
+      if (text[j] === "(") depth++;
+      if (text[j] === ")" && --depth === 0) return text.slice(open, j);
+    }
+    return text.slice(open);
+  };
   const around: { indent: number; flows: string[] }[] = [];
-  for (const line of lines) {
+  for (const [i, line] of lines.entries()) {
     const node = line.match(/^(\s*)(describe|it|test)\b/);
     if (!node) continue;
     const indent = node[1]?.length ?? 0;
     while (around.length > 0 && (around.at(-1)?.indent ?? 0) >= indent) around.pop();
-    const flows = /^\s*(describe|it|test)\.runIf\(/.test(line) ? flowsOf(line) : [];
+    const gated = /^\s*(describe|it|test)\.runIf\(/.test(line);
+    const flows = gated ? flowsOf(conditionAt(i)) : [];
+    // A gate that names no flow runs in no flow of the console e2e unit, or in all of them.
+    if (gated && flows.length === 0) problems.push(`gated on no flow: ${line.trim()}`);
     for (const flow of flows) {
       if (around.some((d) => d.flows.length > 0 && !d.flows.includes(flow))) {
         problems.push(`flow ${flow} is not a flow of its describe: ${line.trim()}`);
@@ -493,6 +508,21 @@ describe("the check run units", () => {
     );
     expect(sharedDescribes(src('it("two", () => {});')).problems).toEqual([
       'not gated on one flow: it("two", () => {});',
+    ]);
+    // A gate written on more lines than one is read whole, and a gate of no flow is refused.
+    const split = [
+      'describe("x", () => {',
+      '  describe.runIf(inFlow("local-cli"))("one flow", () => {',
+      "    it.runIf(",
+      '      inFlow("suspend-resume"),',
+      '    )("lost", () => {});',
+      '    it.runIf(process.env.X === "1")("no flow", () => {});',
+      "  });",
+      "});",
+    ].join("\n");
+    expect(sharedDescribes(split).problems).toEqual([
+      "flow suspend-resume is not a flow of its describe: it.runIf(",
+      'gated on no flow: it.runIf(process.env.X === "1")("no flow", () => {});',
     ]);
   });
 

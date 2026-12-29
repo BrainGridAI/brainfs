@@ -450,7 +450,10 @@ function runUnit(unit, extraEnv = {}) {
       if (finished) return;
       finished = true;
       running.delete(child.pid);
-      const exit = code ?? 1;
+      // A unit that the deadline or a signal stopped did not finish its tests: it fails, even
+      // when it handled SIGTERM and exited 0.
+      const exit = stopped && (code ?? 1) === 0 ? 143 : (code ?? 1);
+      if (stopped) writeFileSync(log, "[check-units] the run stopped (deadline or signal)\n");
       if (!unit.project) {
         const output = readFileSync(logPath(unit.id), "utf8");
         writeFileSync(report, cargoJunit(output, unit.id, exit));
@@ -483,17 +486,24 @@ export function stopAll(graceMs = 10_000) {
   setTimeout(() => signal("SIGKILL"), graceMs).unref();
 }
 
+let writes = 0;
+
 /** Writes a file whole: a reader sees no file or the full text, never a part. */
 export function writeWhole(path, text) {
-  writeFileSync(`${path}.tmp`, text);
-  renameSync(`${path}.tmp`, path);
+  // A temp file of this writer alone: two writers at once never rename each other's file.
+  const tmp = `${path}.${process.pid}.${++writes}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, path);
 }
 
-/** Runs the build steps of a group in the foreground. Returns true when all of them pass. */
-function runBuild(group, { lint }) {
+/**
+ * Runs the build steps of a group in the foreground. Returns true when all of them pass. Its
+ * report goes to `dir` too (a shard run's folder), so that the kit's copy comes from this run.
+ */
+export function runBuild(group, { lint, dir, plan = BUILDS[group] }) {
   const steps = [];
   let ok = true;
-  for (const step of BUILDS[group]) {
+  for (const step of plan) {
     if (step.lint && !lint) continue;
     process.stdout.write(`[check-units] ${group}:build ${step.name}: ${step.argv.join(" ")}\n`);
     const started = Date.now();
@@ -506,7 +516,9 @@ function runBuild(group, { lint }) {
     }
   }
   mkdirSync(UNITS_DIR, { recursive: true });
-  writeFileSync(reportPath(`${group}:build`), buildJunit(group, steps));
+  const report = buildJunit(group, steps);
+  writeWhole(reportPath(`${group}:build`), report);
+  if (dir) writeWhole(join(dir, `${group}:build.xml`), report);
   return ok;
 }
 
@@ -531,7 +543,12 @@ export async function runLanes(list, onDone = () => {}) {
             process.stdout.write(note);
             // Its log says why, unless another run holds the unit and its files.
             const locked = lockUnit(unit.id) !== null;
-            if (!locked) writeFileSync(logPath(unit.id), note);
+            if (!locked) {
+              // Its files say this run: no report or errors of an earlier run stay behind.
+              writeFileSync(logPath(unit.id), note);
+              rmSync(errorsPath(unit.id), { force: true });
+              writeWhole(reportPath(unit.id), cargoJunit(note, unit.id, 1));
+            }
             const result = { exit: 1, secs: 0, ...(locked ? { locked } : {}) };
             results.set(unit.id, result);
             try {
@@ -655,8 +672,8 @@ function commandStart(group, { lint }) {
   }
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const ok = runBuild(group, { lint });
-  copyReport(`${group}:build`);
+  const ok = runBuild(group, { lint, dir });
+  copyReport(`${group}:build`, dir);
   if (!ok) {
     writeFileSync(join(dir, "build-failed"), `${group}\n`);
     return 1;
