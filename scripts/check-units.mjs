@@ -1,0 +1,596 @@
+#!/usr/bin/env node
+// The test units of the integration run and of the console e2e run, after one shared build.
+//
+//   node scripts/check-units.mjs run <group> [<unit id> ...]
+//     Builds once, then runs the units of the group (or the named ones). Each unit writes its
+//     JUnit report to .kit/units/<id>.xml and its log to .kit/units/<id>.log. The units of one
+//     phase run at the same time, one lane each against the one test Postgres; the units of one
+//     lane run one after another. Exits 1 when the build or a unit fails.
+//   node scripts/check-units.mjs start <group> [--lint]
+//     The `<group>:build` unit of a kit check run (scripts/kit-units.mjs). It builds once; with
+//     KIT_SHARD_RUN set it then starts a supervisor that runs the units of the group in their
+//     lanes, in the background of the shard.
+//   node scripts/check-units.mjs unit <id>
+//     The `<id>` unit of a kit check run. It waits for the supervisor's result of the unit, prints
+//     its log and copies its report to KIT_UNIT_REPORT. With no supervisor it builds and runs the
+//     unit itself.
+//   node scripts/check-units.mjs list
+//     The groups and units as JSON.
+//
+// The kit runs the Mac units of a shard one after another, in list order. The supervisor lets the
+// units of one shared build run at the same time and still gives each unit its own command, exit
+// and report.
+import { spawn, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const UNITS_DIR = join(ROOT, ".kit/units");
+const INTEGRATION_DIR = "tests/integration";
+
+/** A test file of tests/integration, by its name without `.test.ts`. */
+const file = (name) => `${INTEGRATION_DIR}/${name}.test.ts`;
+
+/** The console e2e file: the e2e project runs it, the integration project leaves it out. */
+export const E2E_FILE = file("cloud-sandboxes");
+
+/** The integration files of each named unit. int:pg-core takes every file no unit names. */
+const INTEGRATION_FILES = {
+  "int:rls": [
+    "postgres-rls",
+    "rls-catalog",
+    "commit-model-rls",
+    "commit-rls-branches",
+    "rls-switch-stale-store",
+    "rls-off-inline-sql",
+  ],
+  "int:model": ["commit-model", "fault-runs", "sql-twins", "testing-subpath", "seeded-bugs"],
+  // mount-auto-save runs twice: here with FUSE3 only, in int:nfs-mac with NFSv3 only.
+  "int:fuse-linux": ["mount-auto-save", "mount-posix-flags", "mount-schedules", "posix"],
+  "int:nfs-mac": ["mount-auto-save"],
+  // vitest.config.ts: perf-and-battle never shares the server with another file.
+  "int:perf": ["perf-and-battle"],
+  // The W1 wall-time ratio of the blob pins benchmark: it runs with no other unit.
+  "int:bench": ["blob-pins-bench"],
+};
+
+/** Every test file of tests/integration but the console e2e file, sorted. */
+export function integrationFiles() {
+  return readdirSync(join(ROOT, INTEGRATION_DIR))
+    .filter((name) => name.endsWith(".test.ts"))
+    .map((name) => `${INTEGRATION_DIR}/${name}`)
+    .filter((path) => path !== E2E_FILE)
+    .sort();
+}
+
+function pgCoreFiles() {
+  const named = new Set(Object.values(INTEGRATION_FILES).flat().map(file));
+  return integrationFiles().filter((path) => !named.has(path));
+}
+
+/** The flows of the console e2e file (BRAINFS_E2E_FLOW in tests/integration/cloud-sandboxes.test.ts). */
+export const E2E_FLOWS = [
+  "local-cli",
+  "sync-fallback",
+  "suspend-resume",
+  "live-vercel",
+  "live-modal",
+  "bench",
+];
+
+const RUST_GATE = ["node", "scripts/rust-gate.mjs"];
+
+/**
+ * The shared build of each group. A step with `lint` runs only with `--lint`: the kit unit lints
+ * the macOS code, and `pnpm verify` lints already in `pnpm validate`.
+ */
+const BUILDS = {
+  integration: [
+    { name: "rust-check", argv: [...RUST_GATE, "check"], lint: true },
+    { name: "rust-build", argv: [...RUST_GATE, "build"] },
+    { name: "rust-test-binaries", argv: [...RUST_GATE, "test-binaries"] },
+    { name: "rust-mac-tests", argv: [...RUST_GATE, "mac-build"] },
+    { name: "test-postgres", argv: ["node", "scripts/check-units.mjs", "pg-up"] },
+  ],
+  e2e: [
+    { name: "rust-build", argv: [...RUST_GATE, "build"] },
+    { name: "rust-test-binaries", argv: [...RUST_GATE, "test-binaries"] },
+    { name: "test-postgres", argv: ["node", "scripts/check-units.mjs", "pg-up"] },
+  ],
+};
+
+/**
+ * The units. `phase` orders the parts of a group; the lanes of one phase run at the same time.
+ * `estSecs` is the measured time of the unit (scripts/kit-units.mjs gives it to the kit).
+ */
+export function units() {
+  const vitest = (id, group, phase, lane, estSecs, project, files, env = {}) => ({
+    id,
+    group,
+    phase,
+    lane,
+    estSecs,
+    project,
+    files,
+    env,
+  });
+  const named = (id) => INTEGRATION_FILES[id].map(file);
+  return [
+    vitest("int:pg-core", "integration", 1, "pg-core", 120, "integration", pgCoreFiles()),
+    vitest("int:rls", "integration", 1, "rls", 60, "integration", named("int:rls")),
+    vitest("int:model", "integration", 1, "model", 240, "integration", named("int:model")),
+    vitest(
+      "int:fuse-linux",
+      "integration",
+      1,
+      "fuse",
+      300,
+      "integration",
+      named("int:fuse-linux"),
+      {
+        BRAINFS_MOUNT_TRANSPORT: "fuse3",
+      },
+    ),
+    {
+      ...vitest("int:nfs-mac", "integration", 1, "nfs", 240, "integration", named("int:nfs-mac"), {
+        BRAINFS_MOUNT_TRANSPORT: "nfs3",
+      }),
+      // The NFSv3 mount runs only on macOS: `run` on another host leaves the unit out.
+      platform: "darwin",
+    },
+    {
+      id: "int:rust",
+      group: "integration",
+      phase: 1,
+      lane: "rust",
+      estSecs: 90,
+      argv: [...RUST_GATE, "mac"],
+    },
+    vitest("int:perf", "integration", 2, "solo", 30, "integration", named("int:perf")),
+    vitest("int:bench", "integration", 2, "solo", 90, "integration", named("int:bench")),
+    ...E2E_FLOWS.map((flow) =>
+      vitest(
+        `e2e:${flow}`,
+        "e2e",
+        flow === "bench" ? 2 : 1,
+        // One ngrok tunnel at a time: the live flows share a lane, the bench runs after them.
+        flow.startsWith("live-") ? "ngrok" : flow,
+        { "local-cli": 150, "sync-fallback": 60, "suspend-resume": 60 }[flow] ?? 120,
+        "e2e",
+        [E2E_FILE],
+        { BRAINFS_E2E_FLOW: flow },
+      ),
+    ),
+  ];
+}
+
+export const GROUPS = Object.keys(BUILDS);
+
+function groupUnits(group) {
+  return units().filter((unit) => unit.group === group);
+}
+
+/** The command of a unit. A vitest unit writes its JUnit report to `report`. */
+function unitArgv(unit, report) {
+  if (!unit.project) return unit.argv;
+  const errors = process.env.KIT_ERRORS_REPORTER;
+  return [
+    "pnpm",
+    "exec",
+    "vitest",
+    "run",
+    "--project",
+    unit.project,
+    ...unit.files,
+    "--reporter=verbose",
+    "--reporter=junit",
+    ...(errors ? [`--reporter=${errors}`] : []),
+    `--outputFile.junit=${report}`,
+  ];
+}
+
+const escapeXml = (text) =>
+  String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+/**
+ * A JUnit report from the output of Rust test binaries: one suite for each `Running` line, one
+ * case for each `test <name> ... ok|FAILED|ignored` line.
+ */
+export function cargoJunit(output, unitId, exitCode) {
+  const suites = [];
+  let suite = null;
+  for (const line of output.split("\n")) {
+    const running = /^\s*Running (.+)$/.exec(line);
+    if (running) {
+      suite = { name: running[1].trim(), cases: [] };
+      suites.push(suite);
+      continue;
+    }
+    const result = /^test (\S+) \.\.\. (ok|FAILED|ignored)/.exec(line);
+    if (!result) continue;
+    if (!suite) {
+      suite = { name: unitId, cases: [] };
+      suites.push(suite);
+    }
+    suite.cases.push({ name: result[1], status: result[2] });
+  }
+  const failedCases = suites.flatMap((s) => s.cases).filter((c) => c.status === "FAILED").length;
+  if (exitCode !== 0 && failedCases === 0) {
+    // A build error or a crash fails no named test: one case carries it.
+    suites.push({ name: unitId, cases: [{ name: `${unitId} exits 0`, status: "FAILED" }] });
+  }
+  const body = suites
+    .map((s) => {
+      const failures = s.cases.filter((c) => c.status === "FAILED").length;
+      const skipped = s.cases.filter((c) => c.status === "ignored").length;
+      const cases = s.cases
+        .map((c) => {
+          const inner =
+            c.status === "FAILED"
+              ? `<failure message="${escapeXml(c.name)} failed; the log is .kit/units/${escapeXml(unitId)}.log"/>`
+              : c.status === "ignored"
+                ? "<skipped/>"
+                : "";
+          return `    <testcase classname="${escapeXml(s.name)}" name="${escapeXml(c.name)}">${inner}</testcase>`;
+        })
+        .join("\n");
+      return `  <testsuite name="${escapeXml(s.name)}" tests="${s.cases.length}" failures="${failures}" errors="0" skipped="${skipped}">\n${cases}\n  </testsuite>`;
+    })
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="${escapeXml(unitId)}">\n${body}\n</testsuites>\n`;
+}
+
+/** A JUnit report of the build steps: one case for each step that ran. */
+function buildJunit(group, steps) {
+  const failures = steps.filter((s) => s.exit !== 0).length;
+  const cases = steps
+    .map(
+      (s) =>
+        `    <testcase classname="${group}:build" name="${escapeXml(s.name)}" time="${s.secs.toFixed(1)}">${
+          s.exit === 0 ? "" : `<failure message="${escapeXml(s.argv.join(" "))} exits ${s.exit}"/>`
+        }</testcase>`,
+    )
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="${group}:build">\n  <testsuite name="${group}:build" tests="${steps.length}" failures="${failures}" errors="0" skipped="0">\n${cases}\n  </testsuite>\n</testsuites>\n`;
+}
+
+function unitEnv(unit) {
+  return {
+    ...process.env,
+    // An unset RUN_INTEGRATION runs the integration tests, as `pnpm test:all` did.
+    RUN_INTEGRATION: process.env.RUN_INTEGRATION ?? "1",
+    ...(unit.env ?? {}),
+  };
+}
+
+const reportPath = (id) => join(UNITS_DIR, `${id}.xml`);
+const logPath = (id) => join(UNITS_DIR, `${id}.log`);
+
+/** The process groups of the running units, so that a deadline or a signal stops them all. */
+const running = new Set();
+
+/** Runs one unit with its output in its log. Resolves to its exit code. */
+function runUnit(unit, extraEnv = {}) {
+  mkdirSync(UNITS_DIR, { recursive: true });
+  const report = reportPath(unit.id);
+  rmSync(report, { force: true });
+  rmSync(errorsPath(unit.id), { force: true });
+  const argv = unitArgv(unit, report);
+  const log = openSync(logPath(unit.id), "w");
+  writeFileSync(log, `$ ${argv.join(" ")}\n`);
+  const started = Date.now();
+  return new Promise((done) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd: ROOT,
+      env: { ...unitEnv(unit), ...extraEnv },
+      stdio: ["ignore", log, log],
+      detached: true,
+    });
+    running.add(child.pid);
+    let finished = false;
+    const finish = (code) => {
+      // An `error` event can come before `exit`: the first one counts.
+      if (finished) return;
+      finished = true;
+      running.delete(child.pid);
+      const exit = code ?? 1;
+      if (!unit.project) {
+        const output = readFileSync(logPath(unit.id), "utf8");
+        writeFileSync(report, cargoJunit(output, unit.id, exit));
+      }
+      const secs = (Date.now() - started) / 1000;
+      process.stdout.write(`[check-units] ${unit.id} exits ${exit} after ${secs.toFixed(0)} s\n`);
+      done({ exit, secs });
+    };
+    child.on("error", () => finish(127));
+    child.on("exit", (code, signal) => finish(signal ? 128 : code));
+  });
+}
+
+function stopAll() {
+  for (const pid of running) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      // the group already ended
+    }
+  }
+}
+
+/** Runs the build steps of a group in the foreground. Returns true when all of them pass. */
+function runBuild(group, { lint }) {
+  const steps = [];
+  let ok = true;
+  for (const step of BUILDS[group]) {
+    if (step.lint && !lint) continue;
+    process.stdout.write(`[check-units] ${group}:build ${step.name}: ${step.argv.join(" ")}\n`);
+    const started = Date.now();
+    const r = spawnSync(step.argv[0], step.argv.slice(1), { cwd: ROOT, stdio: "inherit" });
+    const exit = r.status ?? 1;
+    steps.push({ ...step, exit, secs: (Date.now() - started) / 1000 });
+    if (exit !== 0) {
+      ok = false;
+      break;
+    }
+  }
+  mkdirSync(UNITS_DIR, { recursive: true });
+  writeFileSync(reportPath(`${group}:build`), buildJunit(group, steps));
+  return ok;
+}
+
+/**
+ * Runs the units, phase by phase; the lanes of a phase at the same time. `onDone` gets each
+ * unit's result as it ends.
+ */
+async function runLanes(list, onDone = () => {}) {
+  const phases = [...new Set(list.map((u) => u.phase))].sort((a, b) => a - b);
+  const results = new Map();
+  for (const phase of phases) {
+    const lanes = new Map();
+    for (const unit of list.filter((u) => u.phase === phase)) {
+      lanes.set(unit.lane, [...(lanes.get(unit.lane) ?? []), unit]);
+    }
+    await Promise.all(
+      [...lanes.values()].map(async (lane) => {
+        for (const unit of lane) {
+          const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
+          results.set(unit.id, result);
+          onDone(unit, result);
+        }
+      }),
+    );
+  }
+  return results;
+}
+
+/** Where a unit run by the supervisor writes the errors outside its tests (KIT_UNIT_ERRORS). */
+const errorsPath = (id) => join(UNITS_DIR, `${id}.errors`);
+
+function tail(path, lines) {
+  if (!existsSync(path)) return "";
+  return readFileSync(path, "utf8").split("\n").slice(-lines).join("\n");
+}
+
+function pickUnits(group, ids) {
+  const list = groupUnits(group);
+  if (ids.length === 0) {
+    for (const unit of list.filter((u) => u.platform && u.platform !== process.platform)) {
+      process.stdout.write(
+        `[check-units] ${unit.id} needs ${unit.platform}: it does not run here\n`,
+      );
+    }
+    return list.filter((u) => !u.platform || u.platform === process.platform);
+  }
+  const unknown = ids.filter((id) => !list.some((u) => u.id === id));
+  if (unknown.length > 0) throw new Error(`${unknown.join(", ")}: no unit of ${group}`);
+  return list.filter((u) => ids.includes(u.id));
+}
+
+async function commandRun(group, ids) {
+  const list = pickUnits(group, ids);
+  if (!runBuild(group, { lint: false })) {
+    process.stdout.write(`[check-units] ${group}:build failed: no unit ran\n`);
+    return 1;
+  }
+  process.on("SIGINT", () => {
+    stopAll();
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    stopAll();
+    process.exit(143);
+  });
+  // Each unit's log, whole, when the unit ends: the output of the run is the output of its units.
+  const results = await runLanes(list, (unit) => {
+    process.stdout.write(`\n[check-units] ===== ${unit.id}: ${logPath(unit.id)} =====\n`);
+    process.stdout.write(readFileSync(logPath(unit.id), "utf8"));
+  });
+  const failed = list.filter((u) => results.get(u.id)?.exit !== 0);
+  process.stdout.write("\n[check-units] unit            exit  secs\n");
+  for (const unit of list) {
+    const r = results.get(unit.id);
+    process.stdout.write(
+      `[check-units] ${unit.id.padEnd(16)}${String(r?.exit ?? "-").padEnd(6)}${(r?.secs ?? 0).toFixed(0)}\n`,
+    );
+  }
+  if (failed.length > 0) {
+    process.stdout.write(`[check-units] failed: ${failed.map((u) => u.id).join(", ")}\n`);
+  }
+  return failed.length === 0 ? 0 : 1;
+}
+
+/** The folder of the supervisor of one kit shard run. */
+function runDir() {
+  const key = (process.env.KIT_SHARD_RUN ?? "local").replace(/[^A-Za-z0-9._-]/g, "_");
+  return join(UNITS_DIR, "run", key);
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function supervisorPid(dir) {
+  const path = join(dir, "serve.pid");
+  if (!existsSync(path)) return null;
+  const pid = Number(readFileSync(path, "utf8").trim());
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+function commandStart(group, { lint }) {
+  const dir = runDir();
+  const old = supervisorPid(dir);
+  if (old && alive(old)) {
+    try {
+      process.kill(-old, "SIGTERM");
+    } catch {
+      // the old supervisor already ended
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const ok = runBuild(group, { lint });
+  copyReport(`${group}:build`);
+  if (!ok) {
+    writeFileSync(join(dir, "build-failed"), `${group}\n`);
+    return 1;
+  }
+  if (!process.env.KIT_SHARD_RUN) return 0;
+  // The units' budgets add up to the deadline of the supervisor; at it, it stops what still runs.
+  const deadlineMs = groupUnits(group).reduce((sum, u) => sum + u.estSecs, 0) * 3 * 1000;
+  const log = openSync(join(dir, "serve.log"), "w");
+  const child = spawn(
+    process.execPath,
+    [join(ROOT, "scripts/check-units.mjs"), "serve", group, String(deadlineMs)],
+    { cwd: ROOT, env: process.env, stdio: ["ignore", log, log], detached: true },
+  );
+  writeFileSync(join(dir, "serve.pid"), `${child.pid}\n`);
+  child.unref();
+  process.stdout.write(`[check-units] ${group}: the supervisor ${child.pid} runs the units\n`);
+  return 0;
+}
+
+async function commandServe(group, deadlineMs) {
+  const dir = runDir();
+  const timer = setTimeout(() => {
+    process.stdout.write(`[check-units] the deadline of ${deadlineMs} ms: the units stop\n`);
+    stopAll();
+  }, deadlineMs);
+  timer.unref();
+  process.on("SIGTERM", () => {
+    stopAll();
+    process.exit(143);
+  });
+  await runLanes(groupUnits(group), (unit, result) => {
+    writeFileSync(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
+  });
+  writeFileSync(join(dir, "serve.done"), "done\n");
+  return 0;
+}
+
+/** Copies a unit's report and errors file to the paths the kit gave the unit. */
+function copyReport(id) {
+  const target = process.env.KIT_UNIT_REPORT;
+  if (target && existsSync(reportPath(id)) && resolve(target) !== reportPath(id)) {
+    copyFileSync(reportPath(id), target);
+  }
+  const errors = process.env.KIT_UNIT_ERRORS;
+  if (errors && existsSync(errorsPath(id)) && resolve(errors) !== errorsPath(id)) {
+    copyFileSync(errorsPath(id), errors);
+  }
+}
+
+async function commandUnit(id) {
+  const unit = units().find((u) => u.id === id);
+  if (!unit) throw new Error(`${id}: no such unit`);
+  const dir = runDir();
+  const exitFile = join(dir, `${id}.exit`);
+  if (existsSync(join(dir, "build-failed"))) {
+    process.stdout.write(`[check-units] ${id}: the shared build ${unit.group}:build failed\n`);
+    return 1;
+  }
+  const pid = supervisorPid(dir);
+  let served = Boolean(pid && (alive(pid) || existsSync(exitFile)));
+  while (served && !existsSync(exitFile)) {
+    if (!alive(pid) && !existsSync(exitFile)) {
+      // The unit then runs alone, below.
+      process.stdout.write(`[check-units] ${id}: the supervisor ${pid} ended with no result\n`);
+      process.stdout.write(`${tail(join(dir, "serve.log"), 60)}\n`);
+      served = false;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (served) {
+    const exit = Number(readFileSync(exitFile, "utf8").trim());
+    process.stdout.write(readFileSync(logPath(id), "utf8"));
+    copyReport(id);
+    // A retry of the unit with the same run id runs it again.
+    rmSync(exitFile, { force: true });
+    return Number.isInteger(exit) ? exit : 1;
+  }
+  // No supervisor, or one that ended with no result: the unit builds and runs alone.
+  if (!runBuild(unit.group, { lint: false })) return 1;
+  const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(id) });
+  process.stdout.write(readFileSync(logPath(id), "utf8"));
+  copyReport(id);
+  return result.exit;
+}
+
+/** Starts the shared test Postgres and builds its template once, before the lanes start. */
+async function commandPgUp() {
+  const setup = await import(
+    pathToFileURL(join(ROOT, "tests/integration/helpers/global-setup-postgres.ts")).href
+  );
+  const shared = await setup.setupSharedPostgres();
+  process.stdout.write(`[check-units] test Postgres ready, template ${shared.template}\n`);
+  return 0;
+}
+
+async function main(argv) {
+  const [command, ...rest] = argv;
+  const flags = rest.filter((a) => a.startsWith("--"));
+  const args = rest.filter((a) => !a.startsWith("--"));
+  const needGroup = () => {
+    if (!GROUPS.includes(args[0])) throw new Error(`name a group: ${GROUPS.join(", ")}`);
+    return args[0];
+  };
+  if (command === "run") return commandRun(needGroup(), args.slice(1));
+  if (command === "start") return commandStart(needGroup(), { lint: flags.includes("--lint") });
+  if (command === "serve") return commandServe(needGroup(), Number(args[1]));
+  if (command === "unit") return commandUnit(args[0]);
+  if (command === "pg-up") return commandPgUp();
+  if (command === "list") {
+    process.stdout.write(`${JSON.stringify({ builds: BUILDS, units: units() }, null, 2)}\n`);
+    return 0;
+  }
+  throw new Error("usage: check-units.mjs run|start|unit|list <group|id>");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`[check-units] ${err.message}\n`);
+      process.exit(2);
+    },
+  );
+}

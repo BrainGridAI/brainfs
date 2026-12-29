@@ -69,8 +69,21 @@ afterAll(async () => {
   await dropTestDatabase(testDb);
 });
 
-const harnesses: Harness[] = [new LinuxFuseHarness()];
-if (process.platform === "darwin") {
+// The check run runs this file as two units, one for each transport (scripts/check-units.mjs:
+// int:fuse-linux and int:nfs-mac). BRAINFS_MOUNT_TRANSPORT names the transport of the unit:
+// fuse3 (the Linux container) or nfs3 (this Mac). Unset, every transport of this host runs.
+const TRANSPORT = process.env.BRAINFS_MOUNT_TRANSPORT ?? "";
+if (!["", "fuse3", "nfs3"].includes(TRANSPORT)) {
+  throw new Error(`BRAINFS_MOUNT_TRANSPORT=${TRANSPORT} names no transport; use fuse3 or nfs3`);
+}
+if (TRANSPORT === "nfs3" && process.platform !== "darwin") {
+  throw new Error("BRAINFS_MOUNT_TRANSPORT=nfs3 needs macOS: the NFSv3 mount runs only on a Mac");
+}
+const harnesses: Harness[] = [];
+if (TRANSPORT !== "nfs3") {
+  harnesses.push(new LinuxFuseHarness());
+}
+if (process.platform === "darwin" && TRANSPORT !== "fuse3") {
   harnesses.push(new MacNfsHarness());
 }
 

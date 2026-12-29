@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
 import { arch, platform } from "node:os";
+import { dirname } from "node:path";
 
 const mode = process.argv[2] ?? "check";
 if (!existsSync("Cargo.toml")) {
@@ -103,6 +104,71 @@ function buildTestBinaries() {
   ]);
 }
 
+/**
+ * The Rust tests that a vitest file owns, so that the cargo runs here skip them and each test runs
+ * once: the proptest modules (tests/unit/rust-properties.test.ts; `mod property_tests` is only in
+ * brainfs-core and brainfs-gateway, tests/unit/check-units.test.ts holds it) and the FND55 save
+ * regression (tests/unit/rust-fix-regressions.test.ts). A skip matches a substring of the name.
+ */
+const VITEST_OWNED_SKIPS = [
+  "property_tests",
+  "tests::a_save_older_than_a_remote_delete_does_not_bring_the_path_back",
+];
+
+function skipArgs() {
+  return VITEST_OWNED_SKIPS.flatMap((name) => ["--skip", name]);
+}
+
+/**
+ * The Rust tests of the Mac run (the int:rust unit). Only brainfs-mount and brainfs-cli compile
+ * code that differs between macOS and Linux (the NFSv3 mount, errno and xattr values), so only
+ * they run again on the Mac; the tests of the other crates run once, in the Linux unit run. The
+ * one bin test of the CLI (src/main.rs) runs only here: `--lib` leaves it out of the unit run.
+ */
+const MAC_RUNS = [
+  ["-p", "brainfs-mount", "--lib"],
+  ["-p", "brainfs-cli", "--bins"],
+];
+
+/**
+ * Compiles the test binaries of the Mac run and returns them. The run then starts each binary
+ * itself, not through `cargo test`, so that it holds no cargo lock while its tests run: the
+ * integration units build with cargo at the same time (sql-twins builds twin_oracle).
+ */
+function buildMacTests() {
+  const binaries = [];
+  for (const target of MAC_RUNS) {
+    const out = execFileSync(
+      "cargo",
+      ["test", "--locked", "--no-run", "--message-format=json", ...target],
+      { env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
+    );
+    for (const line of out.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      const msg = JSON.parse(line);
+      if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+        binaries.push({ executable: msg.executable, cwd: dirname(msg.manifest_path) });
+      }
+    }
+  }
+  return binaries;
+}
+
+/** Runs each test binary of the Mac run; every binary runs, and the run fails if one fails. */
+function runMacTests() {
+  let failed = 0;
+  for (const bin of buildMacTests()) {
+    // The line cargo prints before a binary, so scripts/check-units.mjs names its suite.
+    process.stdout.write(`     Running ${bin.executable}\n`);
+    const r = spawnSync(bin.executable, skipArgs(), { cwd: bin.cwd, env, stdio: "inherit" });
+    if (r.status !== 0) failed++;
+  }
+  if (failed > 0) {
+    process.stderr.write(`rust-gate mac: ${failed} test binaries failed\n`);
+    process.exit(1);
+  }
+}
+
 if (mode === "build") {
   buildNativeAddon();
 } else if (mode === "test-binaries") {
@@ -114,7 +180,11 @@ if (mode === "build") {
   runCargo(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
 } else if (mode === "unit") {
   buildNativeAddon();
-  runCargo(["test", "--workspace", "--lib", "--locked"]);
+  runCargo(["test", "--workspace", "--lib", "--locked", "--", ...skipArgs()]);
+} else if (mode === "mac-build") {
+  buildMacTests();
+} else if (mode === "mac") {
+  runMacTests();
 } else if (mode === "integration") {
   if (process.env.RUN_INTEGRATION === "1") {
     buildNativeAddon();

@@ -31,11 +31,29 @@ export default defineConfig({
         test: {
           name: "integration",
           include: ["tests/integration/**/*.test.ts"],
-          exclude: ["**/node_modules/**", "**/target/**"],
+          // The e2e project runs the console e2e file, one flow at a time (scripts/check-units.mjs).
+          exclude: [
+            "tests/integration/cloud-sandboxes.test.ts",
+            "**/node_modules/**",
+            "**/target/**",
+          ],
           environment: "node",
           // One shared Postgres server for the run; each file gets its own database from it.
           globalSetup: ["tests/integration/helpers/global-setup-postgres.ts"],
           // One file at a time, so perf-and-battle never shares the server with another file.
+          fileParallelism: false,
+          testTimeout: 180_000,
+          hookTimeout: 180_000,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "e2e",
+          include: ["tests/integration/cloud-sandboxes.test.ts"],
+          exclude: ["**/node_modules/**", "**/target/**"],
+          environment: "node",
+          globalSetup: ["tests/integration/helpers/global-setup-postgres.ts"],
           fileParallelism: false,
           testTimeout: 180_000,
           hookTimeout: 180_000,

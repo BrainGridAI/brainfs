@@ -51,6 +51,10 @@ describe("BFS-51 R6 the path and token properties", () => {
           "--lib",
           "--locked",
           "property_tests",
+          // tests/unit/rust-fix-regressions.test.ts owns this property test: it runs there once.
+          "--",
+          "--skip",
+          "claims::property_tests::a_wildcard_base_takes_no_recursive_shortcut",
         ],
         {
           cwd: ROOT,
