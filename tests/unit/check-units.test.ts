@@ -514,6 +514,10 @@ describe("the check run units", () => {
   it("a unit's exit file counts only when it holds a whole number", () => {
     expect(exitOf("0\n")).toBe(0);
     expect(exitOf("3")).toBe(3);
+    // Only an exit status of the system counts: a larger number exits 0 in a shell (256 % 256).
+    expect(exitOf("255")).toBe(255);
+    expect(exitOf("256")).toBe(1);
+    expect(exitOf("1000")).toBe(1);
     // A file read while its writer is still on it is empty or cut: a failure, never exit 0.
     expect(exitOf("")).toBe(1);
     expect(exitOf("  ")).toBe(1);

@@ -175,15 +175,22 @@ describe("the runner of the check run units", () => {
       expect(path.startsWith(`${base}/`), ids[i]).toBe(true);
       expect(path.slice(base.length + 1), ids[i]).toMatch(/^shard-[^/]+$/);
     }
-    // An empty id is refused: it names no shard run.
-    expect(runDirOf({ KIT_SHARD_RUN: "" })).toBe("");
+    // An empty id is refused: it names no shard run, and the call fails with the reason.
+    const empty = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `import { runDir } from ${JSON.stringify(RUNNER)}; runDir();`],
+      { cwd: ROOT, env: { ...process.env, KIT_SHARD_RUN: "" }, encoding: "utf8" },
+    );
+    expect(empty.status).not.toBe(0);
+    expect(empty.stderr).toContain("KIT_SHARD_RUN is empty: name the shard run");
   });
 
   it("a unit ends when its whole process group is gone: no descendant writes after the lock frees", () => {
     const pidFile = join(dir, "late.pid");
     const late = join(dir, "late.writes");
     // The leader exits 0 at once and leaves a descendant in its group that keeps writing.
-    const descendant = `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => fs.appendFileSync(${JSON.stringify(late)}, 'x'), 20)`;
+    // The pid file appears whole (a rename), so the leader never exits before the pid is in it.
+    const descendant = `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(process.pid)); fs.renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)}); setInterval(() => fs.appendFileSync(${JSON.stringify(late)}, 'x'), 20)`;
     const leader = `const c = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' }); const fs = require('fs'); const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)})) { clearInterval(t); process.exit(0); } }, 10)`;
     const results = drive(`
       const list = [{ id: "t:orphan", phase: 1, lane: "a", argv: [${node}, "-e", ${JSON.stringify(leader)}] }];
@@ -192,6 +199,8 @@ describe("the runner of the check run units", () => {
     `);
     expect(results["t:orphan"]?.exit).toBe(0);
     const pid = Number(readFileSync(pidFile, "utf8"));
+    // A pid of 0 or less names a process group of this test: the test stops before any kill.
+    expect(Number.isInteger(pid) && pid > 0, `pid file: ${pid}`).toBe(true);
     let alive = true;
     try {
       process.kill(pid, 0);
@@ -205,6 +214,80 @@ describe("the runner of the check run units", () => {
     const size = existsSync(late) ? readFileSync(late, "utf8").length : 0;
     spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 200)"]);
     expect(existsSync(late) ? readFileSync(late, "utf8").length : 0).toBe(size);
+  });
+
+  it("a unit left by a supervisor that got SIGKILL never writes into the files of a later run", async () => {
+    const leaderPid = join(dir, "leader.pid");
+    // Run 1: the unit's leader writes to its log and errors file without end.
+    const leader = `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(`${leaderPid}.tmp`)}, String(process.pid)); fs.renameSync(${JSON.stringify(`${leaderPid}.tmp`)}, ${JSON.stringify(leaderPid)}); setInterval(() => { console.log('run 1'); fs.appendFileSync(process.env.KIT_UNIT_ERRORS, 'run 1\\n'); }, 20)`;
+    const first = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import * as r from ${JSON.stringify(RUNNER)};
+         await r.runLanes([{ id: "t:left", phase: 1, lane: "a", argv: [${node}, "-e", ${JSON.stringify(leader)}] }]);`,
+      ],
+      { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir }, stdio: "ignore" },
+    );
+    let pid = 0;
+    try {
+      for (let i = 0; i < 300 && !existsSync(leaderPid); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      pid = Number(readFileSync(leaderPid, "utf8"));
+      expect(Number.isInteger(pid) && pid > 0, `leader pid: ${pid}`).toBe(true);
+      // The supervisor dies at once; the unit's process group lives on.
+      first.kill("SIGKILL");
+      await new Promise((r) => first.once("exit", r));
+      // Run 2 takes the stale lock and runs the unit again.
+      const results = drive(`
+        const results = await r.runLanes([{ id: "t:left", phase: 1, lane: "a", argv: [${node}, "-e", "console.log('run 2')"] }]);
+        console.log(JSON.stringify(Object.fromEntries(results)));
+      `);
+      expect(results["t:left"]?.exit).toBe(0);
+      await new Promise((r) => setTimeout(r, 200));
+      const log = readFileSync(join(dir, "t:left.log"), "utf8");
+      expect(log).toContain("run 2");
+      expect(log).not.toContain("run 1");
+      expect(existsSync(join(dir, "t:left.errors"))).toBe(false);
+    } finally {
+      if (pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // the group already ended
+        }
+      }
+    }
+  });
+
+  it("a start stops only a live supervisor that has not finished, never a process with its old pid", () => {
+    const hold = "setInterval(() => {}, 1000)";
+    const other = spawn(process.execPath, ["-e", hold], { stdio: "ignore" });
+    const serve = spawn(
+      process.execPath,
+      ["-e", hold, "scripts/check-units.mjs", "serve", "mac", "1"],
+      {
+        stdio: "ignore",
+      },
+    );
+    try {
+      const seen = drive(`
+        console.log(JSON.stringify({ other: r.isSupervisor(${other.pid}), serve: r.isSupervisor(${serve.pid}) }));
+      `) as unknown as { other: boolean; serve: boolean };
+      // A pid that the system gave to another process is no supervisor.
+      expect(seen.other).toBe(false);
+      expect(seen.serve).toBe(true);
+    } finally {
+      other.kill("SIGKILL");
+      serve.kill("SIGKILL");
+    }
+    // A supervisor that wrote serve.done ended: a start sends no signal to its old pid.
+    const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
+    expect(source).toContain(
+      'if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old)) {',
+    );
   });
 
   it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
@@ -399,7 +482,8 @@ describe("the runner of the check run units", () => {
              const got = lockUnit("t:race");
              console.log(JSON.stringify({ pid: process.pid, got }));
              const { existsSync } = await import("node:fs");
-             const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);`,
+             const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);
+             setTimeout(() => process.exit(3), 20_000).unref();`,
           ],
           { cwd: ROOT, env: { ...process.env, CHECK_UNITS_DIR: dir } },
         );
@@ -410,10 +494,22 @@ describe("the runner of the check run units", () => {
           if (first && out.includes("\n") && ++reported === 8) writeFileSync(release, "");
         });
         return new Promise<{ pid: number; got: number | null }>((done) => {
-          child.on("exit", () => done(JSON.parse(out.trim())));
+          child.on("exit", (code) => {
+            // A racer that failed before it reported lets the others go, and the round fails.
+            if (!out.includes("\n")) writeFileSync(release, "");
+            try {
+              done(JSON.parse(out.trim()));
+            } catch {
+              done({ pid: child.pid ?? 0, got: -2 - (code ?? 0) });
+            }
+          });
         });
       });
       const seen = await Promise.all(racers);
+      expect(
+        seen.filter((s) => s.got !== null && s.got < 0),
+        `round ${round}: every racer reports`,
+      ).toEqual([]);
       const winners = seen.filter((s) => s.got === null);
       expect(winners, `round ${round}`).toHaveLength(1);
       const winner = winners[0]?.pid;

@@ -26,6 +26,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   linkSync,
@@ -319,10 +320,14 @@ function buildJunit(group, steps) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="${group}:build">\n  <testsuite name="${group}:build" tests="${steps.length}" failures="${failures}" errors="0" skipped="0">\n${cases}\n  </testsuite>\n</testsuites>\n`;
 }
 
-/** The exit code in a unit's exit file: only a whole number counts, an empty or cut file is 1. */
+/**
+ * The exit code in a unit's exit file: only a whole number from 0 to 255 counts (an exit status
+ * of the system), an empty, cut or larger one is 1.
+ */
 export function exitOf(text) {
   const trimmed = text.trim();
-  return /^\d+$/.test(trimmed) ? Number(trimmed) : 1;
+  const code = /^\d{1,3}$/.test(trimmed) ? Number(trimmed) : 256;
+  return code <= 255 ? code : 1;
 }
 
 export function unitEnv(unit, env = process.env) {
@@ -421,9 +426,44 @@ export function unlockUnit(id) {
   rmSync(lockPath(id), { force: true });
 }
 
+let works = 0;
+
+/**
+ * A new work folder of one unit run, `.kit/units/work/<pid>-<n>-<time>`. The unit writes its
+ * report, log and errors there, never in the shared files: a process left from another run (a
+ * supervisor that got SIGKILL leaves its unit's group alive) writes only into the folder of its
+ * own run. The folders of processes that ended are removed.
+ */
+function workDir() {
+  const base = join(UNITS_DIR, "work");
+  mkdirSync(base, { recursive: true });
+  for (const name of readdirSync(base)) {
+    const pid = Number(name.split("-")[0]);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && !alive(pid)) {
+      rmSync(join(base, name), { recursive: true, force: true });
+    }
+  }
+  const dir = join(base, `${process.pid}-${++works}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Puts a unit's file from its work folder in the shared path whole, or removes the shared one. */
+function publish(from, to) {
+  if (!existsSync(from)) {
+    rmSync(to, { force: true });
+    return;
+  }
+  const tmp = `${to}.${process.pid}.${++writes}.tmp`;
+  copyFileSync(from, tmp);
+  renameSync(tmp, to);
+}
+
 /**
  * Runs one unit with its output in its log. Resolves to its exit code. The unit's lock stays
- * held: the caller reads the unit's files, then frees it with unlockUnit.
+ * held: the caller reads the unit's files, then frees it with unlockUnit. The unit writes into a
+ * work folder of this run; when its whole process group is gone, its files go to the shared
+ * paths of `.kit/units`, each one whole.
  */
 function runUnit(unit, extraEnv = {}) {
   mkdirSync(UNITS_DIR, { recursive: true });
@@ -435,17 +475,18 @@ function runUnit(unit, extraEnv = {}) {
     );
     return Promise.resolve({ exit: 1, secs: 0, locked: true });
   }
-  const report = reportPath(unit.id);
-  rmSync(report, { force: true });
-  rmSync(errorsPath(unit.id), { force: true });
+  const work = workDir();
+  const report = join(work, `${unit.id}.xml`);
+  const errors = join(work, `${unit.id}.errors`);
+  const logFile = join(work, `${unit.id}.log`);
   const argv = unitArgv(unit, report);
-  const log = openSync(logPath(unit.id), "w");
+  const log = openSync(logFile, "w");
   writeFileSync(log, `$ ${argv.join(" ")}\n`);
   const started = Date.now();
   return new Promise((done) => {
     const child = spawn(argv[0], argv.slice(1), {
       cwd: ROOT,
-      env: { ...unitEnv(unit), ...extraEnv },
+      env: { ...unitEnv(unit), ...extraEnv, KIT_UNIT_ERRORS: errors },
       stdio: ["ignore", log, log],
       detached: true,
     });
@@ -464,9 +505,14 @@ function runUnit(unit, extraEnv = {}) {
       const exit = stopped && (code ?? 1) === 0 ? 143 : (code ?? 1);
       if (stopped) writeFileSync(log, "[check-units] the run stopped (deadline or signal)\n");
       if (!unit.project) {
-        const output = readFileSync(logPath(unit.id), "utf8");
+        const output = readFileSync(logFile, "utf8");
         writeFileSync(report, cargoJunit(output, unit.id, exit));
       }
+      closeSync(log);
+      publish(report, reportPath(unit.id));
+      publish(errors, errorsPath(unit.id));
+      publish(logFile, logPath(unit.id));
+      rmSync(work, { recursive: true, force: true });
       const secs = (Date.now() - started) / 1000;
       process.stdout.write(`[check-units] ${unit.id} exits ${exit} after ${secs.toFixed(0)} s\n`);
       done({ exit, secs });
@@ -618,7 +664,7 @@ export async function runLanes(list, onDone = () => {}) {
             }
             continue;
           }
-          const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
+          const result = await runUnit(unit);
           results.set(unit.id, result);
           try {
             // The lock holds while onDone reads the unit's files: no other run writes them.
@@ -756,10 +802,21 @@ function supervisorPid(dir) {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
+/**
+ * True when pid is a live supervisor of check-units (`check-units.mjs serve`): a pid in an old
+ * serve.pid can name an unrelated process after the system gives it out again.
+ */
+export function isSupervisor(pid) {
+  if (!alive(pid)) return false;
+  const ps = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
+  return ps.status === 0 && /check-units\.mjs serve /.test(ps.stdout ?? "");
+}
+
 function commandStart(group, { lint }) {
   const dir = runDir();
   const old = supervisorPid(dir);
-  if (old && alive(old)) {
+  // A supervisor that wrote serve.done ended: its pid can belong to another process now.
+  if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old)) {
     try {
       process.kill(-old, "SIGTERM");
     } catch {
@@ -886,7 +943,7 @@ export async function runAlone(unit, { dir = handRunDir(), plan } = {}) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   if (!runBuild(unit.group, { lint: false, dir, ...(plan ? { plan } : {}) })) return 1;
-  const result = await runUnit(unit, { KIT_UNIT_ERRORS: errorsPath(unit.id) });
+  const result = await runUnit(unit);
   // The report and the log of a unit that another run holds are not the results of this run.
   if (result.locked) return 1;
   try {
