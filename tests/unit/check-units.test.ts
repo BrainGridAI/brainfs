@@ -192,12 +192,13 @@ function rustDocs(src: string): string[][] {
 }
 
 /**
- * True when a Rust source holds a doc test: a fence in any doc comment, or an indented code
- * block (after a blank line, a line indented 4 more than the doc's text).
+ * True when a Rust source holds a doc test: a fence (backticks or tildes) in any doc comment,
+ * or an indented code block (after a blank line, a line indented 4 more than the doc's text).
  */
 function hasDocTest(src: string): boolean {
   for (const lines of rustDocs(src)) {
-    if (lines.some((line) => line.includes("```"))) return true;
+    // CommonMark has two fences: three backticks or three tildes, each one a doc test.
+    if (lines.some((line) => /^\s*(```|~~~)/.test(line))) return true;
     const indents = lines.filter((l) => l.trim()).map((l) => l.length - l.trimStart().length);
     const base = Math.min(...indents);
     for (let k = 1; k < lines.length; k++) {
@@ -581,6 +582,8 @@ describe("the check run units", () => {
     expect(hasDocTest(`/*!\n${fence}\na();\n${fence}\n*/\n`)).toBe(true);
     expect(hasDocTest(`#[doc = "${fence}\\na();\\n${fence}"]\nfn a() {}\n`)).toBe(true);
     expect(hasDocTest("/// Adds.\n///\n///     a();\nfn a() {}\n")).toBe(true);
+    expect(hasDocTest("/**\n~~~rust\nassert!(false);\n~~~\n*/\npub fn a() {}\n")).toBe(true);
+    expect(hasDocTest("/// ~~~\n/// a();\n/// ~~~\nfn a() {}\n")).toBe(true);
     expect(hasDocTest("/**\nAdds.\n\n    a();\n*/\npub fn a() {}\n")).toBe(true);
     expect(hasDocTest("/**\n * Adds.\n *\n *     a();\n */\npub fn a() {}\n")).toBe(true);
     expect(hasDocTest("/*!\n  Adds.\n\n      a();\n*/\n")).toBe(true);
