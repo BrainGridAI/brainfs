@@ -920,14 +920,34 @@ export async function commandStart(group, options) {
 }
 
 /**
+ * The longest wait for a start lock: a start holds it for the stop of the old supervisor and
+ * the build (at most some minutes). A wait past it ends with an error that names the holder,
+ * so a lock that looks held (a pid given out again in the second of the lock) never hangs a run.
+ */
+export const START_LOCK_WAIT_MS = 45 * 60_000;
+
+/** Takes the start lock `lock`, retried every 200 ms; throws when `waitMs` passes first. */
+export async function takeStartLock(lock, waitMs = START_LOCK_WAIT_MS) {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    const holder = lockUnit(lock);
+    if (holder === null) return;
+    if (Date.now() >= until) {
+      throw new Error(`the start lock ${lock} is still held by ${holder} after ${waitMs} ms`);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+/**
  * Runs `fn` under the start lock of the shard run folder `dir`. A start holds it while it stops
  * the old supervisor, replaces the folder and gives the new supervisor its token; a supervisor
  * holds it while it checks its token and puts a result in the folder; a unit holds it while it
  * reads its result. So none of these sees the folder of one run half replaced by another.
  */
-export async function withStartLock(dir, fn) {
+export async function withStartLock(dir, fn, waitMs = START_LOCK_WAIT_MS) {
   const lock = `start-${basename(dir)}`;
-  while (lockUnit(lock) !== null) await new Promise((r) => setTimeout(r, 200));
+  await takeStartLock(lock, waitMs);
   try {
     return await fn();
   } finally {
@@ -1062,7 +1082,7 @@ async function commandUnit(id) {
  * folder: a restart never replaces the folder while the result is read, and a result that a
  * restart removed before the lock is waited for again, in the new run.
  */
-export async function takeResult(dir, id) {
+export async function takeResult(dir, id, waitMs = START_LOCK_WAIT_MS) {
   const exitFile = join(dir, `${id}.exit`);
   const lock = `start-${basename(dir)}`;
   for (;;) {
@@ -1074,7 +1094,7 @@ export async function takeResult(dir, id) {
       }
       return null;
     }
-    while (lockUnit(lock) !== null) await new Promise((r) => setTimeout(r, 200));
+    await takeStartLock(lock, waitMs);
     try {
       // A restart replaced the folder before the lock: wait for the result of the new run.
       if (!existsSync(exitFile)) continue;

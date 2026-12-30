@@ -582,6 +582,37 @@ describe("the runner of the check run units", () => {
     expect(seen).toEqual({ reused: null, live: true });
   });
 
+  it("a wait for a start lock that looks held ends with an error at its deadline", () => {
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const { basename, join } = await import("node:path");
+      const dir = r.runDir();
+      mkdirSync(dir, { recursive: true });
+      const lock = join(process.env.CHECK_UNITS_DIR, "start-" + basename(dir) + ".lock");
+      const hold = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      // A live pid that the lock names, in the second of the lock: it looks like the holder.
+      writeFileSync(lock, hold.pid + "\\n");
+      const wait = async (fn) => {
+        const at = Date.now();
+        try {
+          await fn();
+          return { threw: false };
+        } catch (err) {
+          return { threw: /still held/.test(err.message), fast: Date.now() - at < 3000 };
+        }
+      };
+      const start = await wait(() => r.withStartLock(dir, () => 0, 500));
+      writeFileSync(join(dir, "serve.pid"), process.pid + "\\n");
+      writeFileSync(join(dir, "u.exit"), "0\\n");
+      const take = await wait(() => r.takeResult(dir, "u", 500));
+      hold.kill("SIGKILL");
+      console.log(JSON.stringify({ start, take }));
+    `) as unknown as Record<string, unknown>;
+    expect(seen).toEqual({ start: { threw: true, fast: true }, take: { threw: true, fast: true } });
+  });
+
   it("a take mutex that names a reused live pid, or no pid, is stale, and the lock is taken", () => {
     const seen = drive(`
       const { spawn } = await import("node:child_process");
