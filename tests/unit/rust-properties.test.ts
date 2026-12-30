@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { listedTests, moduleTests, OWNED_TESTS } from "../../scripts/rust-owned-tests.mjs";
 import { FV_NEXT } from "../support/fv-next-counts.js";
 import { propertyConfigProblems } from "../support/source-scan.js";
 
@@ -40,29 +41,38 @@ describe("BFS-51 R6 the path and token properties", () => {
         const src = readFileSync(join(ROOT, rel), "utf8");
         expect(propertyConfigProblems(src, FV_NEXT.propertyCases, FV_NEXT.seed), rel).toEqual([]);
       }
-      const r = spawnSync(
-        "cargo",
-        [
-          "test",
-          "-p",
-          "brainfs-core",
-          "-p",
-          "brainfs-gateway",
-          "--lib",
-          "--locked",
-          "property_tests",
-        ],
-        {
-          cwd: ROOT,
-          encoding: "utf8",
-          maxBuffer: 64 * 1024 * 1024,
-          // The PATH of scripts/rust-gate.mjs, so that cargo is found as in the check run.
-          env: {
-            ...process.env,
-            PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+      const cargo = (args: string[]) =>
+        spawnSync(
+          "cargo",
+          [
+            "test",
+            "-p",
+            "brainfs-core",
+            "-p",
+            "brainfs-gateway",
+            "--lib",
+            "--locked",
+            "--",
+            ...args,
+          ],
+          {
+            cwd: ROOT,
+            encoding: "utf8",
+            maxBuffer: 64 * 1024 * 1024,
+            // The PATH of scripts/rust-gate.mjs, so that cargo is found as in the check run.
+            env: {
+              ...process.env,
+              PATH: `${process.env.HOME ?? ""}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+            },
           },
-        },
-      );
+        );
+      // Every test of the property modules, each by its whole name (scripts/rust-gate.mjs skips
+      // them), but the single tests that tests/unit/rust-fix-regressions.test.ts runs once.
+      const list = cargo(["--list"]);
+      expect(list.status, list.stderr.slice(-4000)).toBe(0);
+      const names = moduleTests(listedTests(list.stdout)).filter((n) => !OWNED_TESTS.includes(n));
+      for (const name of PROPERTIES) expect(names, name).toContain(name);
+      const r = cargo(["--exact", ...names]);
       const out = `${r.stdout}\n${r.stderr}`;
       expect(r.status, out.slice(-4000)).toBe(0);
       for (const name of PROPERTIES) {

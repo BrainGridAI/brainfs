@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
 import { arch, platform } from "node:os";
+import { dirname } from "node:path";
+import { exactSkipArgs, listedTests } from "./rust-owned-tests.mjs";
 
 const mode = process.argv[2] ?? "check";
 if (!existsSync("Cargo.toml")) {
@@ -103,6 +105,78 @@ function buildTestBinaries() {
   ]);
 }
 
+/**
+ * The names of the tests of one `cargo test` run (its `-- --list` output). The run then skips the
+ * tests that a vitest file owns (scripts/rust-owned-tests.mjs) by their whole name, so a test whose
+ * name holds an owned name still runs.
+ */
+function cargoTestNames(args) {
+  const out = execFileSync("cargo", [...args, "--", "--list"], {
+    env,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  return listedTests(out);
+}
+
+/**
+ * The Rust tests of the Mac run (the int:rust unit). Only brainfs-mount and brainfs-cli compile
+ * code that differs between macOS and Linux (the NFSv3 mount, errno and xattr values), so only
+ * they run again on the Mac; the tests of the other crates run once, in the Linux unit run.
+ * `--tests` takes every test target (lib, bins and tests/*.rs), so a new target runs too.
+ */
+const MAC_RUNS = [
+  ["-p", "brainfs-mount", "--tests"],
+  ["-p", "brainfs-cli", "--tests"],
+];
+
+/**
+ * Compiles the test binaries of the Mac run and returns them. The run then starts each binary
+ * itself, not through `cargo test`, so that it holds no cargo lock while its tests run: the
+ * integration units build with cargo at the same time (sql-twins builds twin_oracle).
+ */
+function buildMacTests() {
+  const binaries = [];
+  for (const target of MAC_RUNS) {
+    const out = execFileSync(
+      "cargo",
+      ["test", "--locked", "--no-run", "--message-format=json", ...target],
+      { env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
+    );
+    for (const line of out.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      const msg = JSON.parse(line);
+      if (msg.reason === "compiler-artifact" && msg.profile?.test && msg.executable) {
+        binaries.push({ executable: msg.executable, cwd: dirname(msg.manifest_path) });
+      }
+    }
+  }
+  return binaries;
+}
+
+/** Runs each test binary of the Mac run; every binary runs, and the run fails if one fails. */
+function runMacTests() {
+  let failed = 0;
+  for (const bin of buildMacTests()) {
+    // The line cargo prints before a binary, so scripts/check-units.mjs names its suite.
+    process.stdout.write(`     Running ${bin.executable}\n`);
+    const list = spawnSync(bin.executable, ["--list"], {
+      cwd: bin.cwd,
+      env,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const skips = exactSkipArgs(listedTests(list.stdout ?? ""));
+    const r = spawnSync(bin.executable, skips, { cwd: bin.cwd, env, stdio: "inherit" });
+    if (r.status !== 0) failed++;
+  }
+  if (failed > 0) {
+    process.stderr.write(`rust-gate mac: ${failed} test binaries failed\n`);
+    process.exit(1);
+  }
+}
+
 if (mode === "build") {
   buildNativeAddon();
 } else if (mode === "test-binaries") {
@@ -114,7 +188,14 @@ if (mode === "build") {
   runCargo(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
 } else if (mode === "unit") {
   buildNativeAddon();
-  runCargo(["test", "--workspace", "--lib", "--locked"]);
+  // Every default target of the workspace (lib, bins, tests/*.rs and the doc tests), as `cargo
+  // test --workspace` in `pnpm test:all` ran them, but the tests a vitest file owns.
+  const test = ["test", "--workspace", "--locked"];
+  runCargo([...test, "--", ...exactSkipArgs(cargoTestNames(test))]);
+} else if (mode === "mac-build") {
+  buildMacTests();
+} else if (mode === "mac") {
+  runMacTests();
 } else if (mode === "integration") {
   if (process.env.RUN_INTEGRATION === "1") {
     buildNativeAddon();
