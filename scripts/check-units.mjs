@@ -376,7 +376,8 @@ const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
  * a stale lock, its removal and the new link happen with no other taker in between. A file
  * appears whole: the pid goes in a file of this process first, and a hard link puts it in place,
  * which fails when a file is there. So no reader sees an empty lock. A mutex of a process that
- * died in its take is removed when it is older than a second.
+ * died in its take, or that names a pid given out again, is removed when it is older than a
+ * second; any mutex older than 10 s is removed.
  */
 export function lockUnit(id) {
   const path = lockPath(id);
@@ -390,7 +391,11 @@ export function lockUnit(id) {
       } catch (err) {
         if (err.code !== "EEXIST") throw err;
         const taker = holderOf(mutex);
-        if (taker > 0 && !alive(taker) && Date.now() - mtimeOf(mutex) > 1000) {
+        const age = Date.now() - mtimeOf(mutex);
+        // A take holds the mutex for a few file calls: one of a dead taker, of a pid that
+        // started after the mutex (a reused pid), or with no pid, is stale after a second, and
+        // any mutex after 10 s.
+        if ((age > 1000 && (taker === 0 || !holds(taker, mutex))) || age > 10_000) {
           rmSync(mutex, { force: true });
         }
         pause(5);

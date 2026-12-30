@@ -582,6 +582,33 @@ describe("the runner of the check run units", () => {
     expect(seen).toEqual({ reused: null, live: true });
   });
 
+  it("a take mutex that names a reused live pid, or no pid, is stale, and the lock is taken", () => {
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { utimesSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const mutex = join(process.env.CHECK_UNITS_DIR, "t:mutex.lock.take");
+      const hold = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      const old = new Date(Date.now() - 3600_000);
+      const take = (text) => {
+        writeFileSync(mutex, text);
+        utimesSync(mutex, old, old);
+        const at = Date.now();
+        const got = r.lockUnit("t:mutex");
+        r.unlockUnit("t:mutex");
+        return { got, fast: Date.now() - at < 1500 };
+      };
+      // The mutex of a taker that died an hour ago, whose pid now names a live process.
+      const reused = take(hold.pid + "\\n");
+      // A cut mutex with no pid in it.
+      const empty = take("");
+      hold.kill("SIGKILL");
+      console.log(JSON.stringify({ reused, empty }));
+    `) as unknown as Record<string, unknown>;
+    expect(seen).toEqual({ reused: { got: null, fast: true }, empty: { got: null, fast: true } });
+  });
+
   it("a unit waits on its supervisor only while that supervisor runs, never on a reused pid", () => {
     const seen = drive(`
       const { spawn } = await import("node:child_process");
