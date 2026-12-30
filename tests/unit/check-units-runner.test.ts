@@ -454,9 +454,7 @@ describe("the runner of the check run units", () => {
     const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
     // A supervisor that a later start replaced writes no result into the new run folder.
     expect(source).toContain('const owns = () => keptIn(dir, "serve.token") === token;');
-    expect(source).toContain(
-      "    if (!owns()) return;\n    if (!result.locked) snapshotUnit(unit.id, dir);",
-    );
+    expect(source).toContain('if (keptIn(dir, "serve.token") !== token) return false;');
   });
 
   it("two starts with one shard id never build at once: the second waits for the first", async () => {
@@ -525,6 +523,63 @@ describe("the runner of the check run units", () => {
       console.log(JSON.stringify({ exit: got.exit, waited: got.ms >= 800, log: lines.trim() }));
     `) as unknown as Record<string, unknown>;
     expect(seen).toEqual({ exit: 7, waited: true, log: "new run" });
+  });
+
+  it("a supervisor checks its token and publishes under the start lock, so a restart wins", () => {
+    // A start holds the lock and gives the folder a new token. The old supervisor's result
+    // waits for the lock, then finds the token gone and writes nothing.
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { existsSync, mkdirSync, writeFileSync } = await import("node:fs");
+      const { basename, join } = await import("node:path");
+      const dir = r.runDir();
+      mkdirSync(dir, { recursive: true });
+      const token = "0123456789abcdef0123456789abcdef";
+      writeFileSync(join(dir, "serve.token"), token + "\\n");
+      const holder = spawn(process.execPath, ["--input-type=module", "-e", "import { lockUnit } from " + JSON.stringify(${JSON.stringify(RUNNER)}) + "; lockUnit(" + JSON.stringify("start-" + basename(dir)) + "); setInterval(() => {}, 1000);"], { env: process.env, stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 500));
+      const unit = { id: "t:pub" };
+      const old = r.publishResult(dir, token, unit, { exit: 0, locked: true });
+      await new Promise((t) => setTimeout(t, 300));
+      const earlyExit = existsSync(join(dir, "t:pub.exit"));
+      writeFileSync(join(dir, "serve.token"), "fedcba9876543210fedcba9876543210\\n");
+      holder.kill("SIGKILL");
+      const published = await old;
+      const lateExit = existsSync(join(dir, "t:pub.exit"));
+      // The owner of the folder publishes.
+      const own = await r.publishResult(dir, "fedcba9876543210fedcba9876543210", unit, { exit: 1, locked: true });
+      console.log(JSON.stringify({ earlyExit, published, lateExit, own, exit: existsSync(join(dir, "t:pub.exit")) }));
+    `) as unknown as Record<string, boolean>;
+    expect(seen).toEqual({
+      earlyExit: false,
+      published: false,
+      lateExit: false,
+      own: true,
+      exit: true,
+    });
+  });
+
+  it("a lock that names a live pid which started after the lock is stale, and is taken", () => {
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { utimesSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const lock = join(process.env.CHECK_UNITS_DIR, "t:stale-pid.lock");
+      const hold = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      // The lock of a holder that died an hour ago; its pid now names the live process.
+      writeFileSync(lock, hold.pid + "\\n");
+      const hourAgo = new Date(Date.now() - 3600_000);
+      utimesSync(lock, hourAgo, hourAgo);
+      const reused = r.lockUnit("t:stale-pid");
+      r.unlockUnit("t:stale-pid");
+      // A lock that the live process wrote after it started: it holds the lock.
+      writeFileSync(lock, hold.pid + "\\n");
+      const live = r.lockUnit("t:stale-pid");
+      hold.kill("SIGKILL");
+      console.log(JSON.stringify({ reused, live: live === hold.pid }));
+    `) as unknown as Record<string, unknown>;
+    expect(seen).toEqual({ reused: null, live: true });
   });
 
   it("a unit waits on its supervisor only while that supervisor runs, never on a reused pid", () => {

@@ -399,7 +399,7 @@ export function lockUnit(id) {
       try {
         const holder = holderOf(path);
         if (holder === process.pid) return null;
-        if (holder > 0 && alive(holder)) return holder;
+        if (holder > 0 && holds(holder, path)) return holder;
         // No lock, or a lock of a run that ended (or a cut file): this run takes it.
         rmSync(path, { force: true });
         linkSync(mine, path);
@@ -412,6 +412,19 @@ export function lockUnit(id) {
   } finally {
     rmSync(mine, { force: true });
   }
+}
+
+/**
+ * True when the live process `pid` can be the one that wrote the lock at `path`: the holder
+ * starts before it writes its lock. A process that got the pid of a holder that died started
+ * after the lock was written, so the lock is stale (with `lstart` in whole seconds, only a pid
+ * given out again in the second of the lock looks like its holder). A start time that `ps`
+ * gives in a form that does not parse counts as the holder's.
+ */
+function holds(pid, path) {
+  if (!alive(pid)) return false;
+  const started = Date.parse(startOf(pid));
+  return Number.isNaN(started) || started <= mtimeOf(path);
 }
 
 /** The change time of a file in milliseconds, or now when it is gone. */
@@ -666,7 +679,7 @@ export async function runLanes(list, onDone = () => {}) {
             const result = { exit: 1, secs: 0, ...(locked ? { locked } : {}) };
             results.set(unit.id, result);
             try {
-              onDone(unit, result);
+              await onDone(unit, result);
             } finally {
               if (!locked) unlockUnit(unit.id);
             }
@@ -676,7 +689,7 @@ export async function runLanes(list, onDone = () => {}) {
           results.set(unit.id, result);
           try {
             // The lock holds while onDone reads the unit's files: no other run writes them.
-            onDone(unit, result);
+            await onDone(unit, result);
           } finally {
             if (!result.locked) unlockUnit(unit.id);
           }
@@ -898,13 +911,36 @@ export async function commandStart(group, options) {
   const dir = runDir();
   // One start of a shard run at a time: two starts with one id never build in one folder at
   // once, and a later start sees the supervisor of the earlier one (serve.pid) and stops it.
+  return withStartLock(dir, () => startLocked(group, dir, options));
+}
+
+/**
+ * Runs `fn` under the start lock of the shard run folder `dir`. A start holds it while it stops
+ * the old supervisor, replaces the folder and gives the new supervisor its token; a supervisor
+ * holds it while it checks its token and puts a result in the folder; a unit holds it while it
+ * reads its result. So none of these sees the folder of one run half replaced by another.
+ */
+export async function withStartLock(dir, fn) {
   const lock = `start-${basename(dir)}`;
   while (lockUnit(lock) !== null) await new Promise((r) => setTimeout(r, 200));
   try {
-    return await startLocked(group, dir, options);
+    return await fn();
   } finally {
     unlockUnit(lock);
   }
+}
+
+/**
+ * Puts the result of a unit in the shard run folder `dir`, under the start lock, when `token`
+ * is still the folder's: false when a later start took the folder, which then gets nothing.
+ */
+export function publishResult(dir, token, unit, result) {
+  return withStartLock(dir, () => {
+    if (keptIn(dir, "serve.token") !== token) return false;
+    if (!result.locked) snapshotUnit(unit.id, dir);
+    writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
+    return true;
+  });
 }
 
 async function startLocked(group, dir, { lint, plan, graceMs = 15_000 }) {
@@ -956,14 +992,16 @@ async function commandServe(group, deadlineMs, token) {
   }, deadlineMs);
   timer.unref();
   process.on("SIGTERM", () => stopAll().then(() => process.exit(143)));
-  await runLanes(groupUnits(group), (unit, result) => {
-    if (!owns()) return;
-    if (!result.locked) snapshotUnit(unit.id, dir);
-    writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
+  await runLanes(groupUnits(group), async (unit, result) => {
+    // A later start took the folder (also one that could not stop this supervisor): this one
+    // stops its units, and its results go nowhere.
+    if (!(await publishResult(dir, token, unit, result))) stopAll();
   });
   // The groups of the stopped units are gone (or got SIGKILL) before the run says it is done.
   await stopDone();
-  if (owns()) writeWhole(join(dir, "serve.done"), "done\n");
+  await withStartLock(dir, () => {
+    if (owns()) writeWhole(join(dir, "serve.done"), "done\n");
+  });
   return 0;
 }
 
