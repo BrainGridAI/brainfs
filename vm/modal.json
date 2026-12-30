@@ -17,7 +17,7 @@
   "port": 7331,
   "orcaServerVersion": "1.4.291",
   "orcaServerSha256": "e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633",
-  "kitRef": "kit-v4.0.16",
+  "kitRef": "kit-v4.0.17",
   "checkShards": 2,
   "baseImageId": "im-01MAWF4VVS4RP8SY25B8GTTPBH",
   "checkShardMinutes": 30,
