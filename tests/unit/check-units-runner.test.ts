@@ -76,10 +76,12 @@ const writePid = (path: string) =>
 
 /**
  * Eight racers take the lock at `lock` (a stale one) at one start time, report, and wait for the
- * `release` file. The first `crash` racers exit 5 before they report. A racer that exits with
- * no report writes the release, so the others go; its result is `got: -2 - exit`.
+ * `release` file. The first `crash` racers exit 5 before they report, the next `late` ones exit 4
+ * right after they report. A racer that exits with no report writes the release, so the others
+ * go. A racer that exits other than 0, or by a signal, is a failed result `got: -2 - exit`
+ * (a signal counts as exit 128), also when its report was whole.
  */
-async function race(lock: string, release: string, crash = 0) {
+async function race(lock: string, release: string, crash = 0, late = 0) {
   const ended = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], {
     encoding: "utf8",
   });
@@ -97,6 +99,7 @@ async function race(lock: string, release: string, crash = 0) {
          if (${i} < ${crash}) process.exit(5);
          const got = lockUnit("t:race");
          console.log(JSON.stringify({ pid: process.pid, got }));
+         if (${i} >= ${crash} && ${i} < ${crash + late}) process.exit(4);
          const { existsSync } = await import("node:fs");
          const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) clearInterval(wait); }, 20);
          setTimeout(() => process.exit(3), 20_000).unref();`,
@@ -113,10 +116,12 @@ async function race(lock: string, release: string, crash = 0) {
       child.on("exit", (code) => {
         // A racer that failed before it reported lets the others go, and the round fails.
         if (!out.includes("\n")) writeFileSync(release, "");
+        const failed = { pid: child.pid ?? 0, got: -2 - (code ?? 128) };
+        if (code !== 0) return done(failed);
         try {
           done(JSON.parse(out.trim()));
         } catch {
-          done({ pid: child.pid ?? 0, got: -2 - (code ?? 0) });
+          done(failed);
         }
       });
     });
@@ -393,7 +398,7 @@ describe("the runner of the check run units", () => {
       const victim = (t = token) => spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "integration", "1", t, dir], { detached: true, stdio: "ignore" });
       const alive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
       const gone = async (pid) => { for (let i = 0; i < 100 && alive(pid); i++) await new Promise((t) => setTimeout(t, 20)); return !alive(pid); };
-      const restart = (pid, started) => {
+      const restart = async (pid, started) => {
         mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, "serve.pid"), pid + "\\n");
         writeFileSync(join(dir, "serve.started"), started + "\\n");
@@ -408,17 +413,94 @@ describe("the runner of the check run units", () => {
       await new Promise((t) => setTimeout(t, 300));
       // The supervisor that serve.pid named started earlier: the process with its pid now is
       // another one, though its command line is the same.
-      restart(reused.pid, "Mon Jan  1 00:00:00 2024");
+      await restart(reused.pid, "Mon Jan  1 00:00:00 2024");
       const reusedLives = !(await gone(reused.pid)) || alive(reused.pid);
-      restart(forged.pid, r.startOf(forged.pid));
+      await restart(forged.pid, r.startOf(forged.pid));
       const forgedLives = !(await gone(forged.pid)) || alive(forged.pid);
       // The live supervisor that this run's start spawned: the restart stops it.
-      restart(own.pid, r.startOf(own.pid));
+      await restart(own.pid, r.startOf(own.pid));
       const ownGone = await gone(own.pid);
       for (const p of [reused, own, forged]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
       console.log(JSON.stringify({ reusedLives, forgedLives, ownGone }));
     `) as unknown as Record<string, boolean>;
     expect(seen).toEqual({ reusedLives: true, forgedLives: true, ownGone: true });
+  });
+
+  it("a restart removes the run folder only after the old supervisor's group is gone", () => {
+    // The old supervisor ignores SIGTERM, as one that still publishes a result can; after the
+    // grace time it gets SIGKILL, and only then does the start make the new run folder.
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const dir = r.runDir();
+      const token = "0123456789abcdef0123456789abcdef";
+      const stubborn = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)";
+      const old = spawn(process.execPath, ["-e", stubborn, "scripts/check-units.mjs", "serve", "integration", "1", token, dir], { detached: true, stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "serve.pid"), old.pid + "\\n");
+      writeFileSync(join(dir, "serve.started"), r.startOf(old.pid) + "\\n");
+      writeFileSync(join(dir, "serve.token"), token + "\\n");
+      const alive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+      const at = Date.now();
+      await r.commandStart("integration", { lint: false, plan: [], graceMs: 400 });
+      const waited = Date.now() - at;
+      const oldLives = alive(old.pid);
+      try { process.kill(-old.pid, "SIGKILL"); } catch {}
+      console.log(JSON.stringify({ oldLives, waitedGrace: waited >= 400 }));
+    `) as unknown as Record<string, boolean>;
+    expect(seen).toEqual({ oldLives: false, waitedGrace: true });
+    const source = readFileSync(join(ROOT, "scripts/check-units.mjs"), "utf8");
+    // A supervisor that a later start replaced writes no result into the new run folder.
+    expect(source).toContain('const owns = () => keptIn(dir, "serve.token") === token;');
+    expect(source).toContain(
+      "    if (!owns()) return;\n    if (!result.locked) snapshotUnit(unit.id, dir);",
+    );
+  });
+
+  it("a unit waits on its supervisor only while that supervisor runs, never on a reused pid", () => {
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const dir = r.runDir();
+      const token = "0123456789abcdef0123456789abcdef";
+      const hold = "setInterval(() => {}, 1000)";
+      const sup = spawn(process.execPath, ["-e", hold, "scripts/check-units.mjs", "serve", "integration", "1", token, dir], { detached: true, stdio: "ignore" });
+      const other = spawn(process.execPath, ["-e", hold], { detached: true, stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      const files = (pid, done) => {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "serve.pid"), pid + "\\n");
+        writeFileSync(join(dir, "serve.started"), r.startOf(pid) + "\\n");
+        writeFileSync(join(dir, "serve.token"), token + "\\n");
+        if (done) writeFileSync(join(dir, "serve.done"), "done\\n");
+      };
+      const timed = async () => {
+        const at = Date.now();
+        const got = await Promise.race([r.servedResult(dir, "t:u", 50), new Promise((t) => setTimeout(() => t("hangs"), 3000))]);
+        return { got, fast: Date.now() - at < 2000 };
+      };
+      // A retry after the result was read: the supervisor wrote serve.done and its pid lives on.
+      files(sup.pid, true);
+      const afterDone = await timed();
+      // serve.pid names a live process that is not this run's supervisor.
+      files(other.pid, false);
+      const reused = await timed();
+      // The supervisor runs and writes the exit file later: the unit waits for it.
+      files(sup.pid, false);
+      setTimeout(() => writeFileSync(join(dir, "t:u.exit"), "0\\n"), 300);
+      const waits = await timed();
+      for (const p of [sup, other]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
+      console.log(JSON.stringify({ afterDone, reused, waits }));
+    `) as unknown as Record<string, unknown>;
+    expect(seen).toEqual({
+      afterDone: { got: false, fast: true },
+      reused: { got: false, fast: true },
+      waits: { got: true, fast: true },
+    });
   });
 
   it("at the stop a descendant that ignores SIGTERM gets SIGKILL, also after its leader exits", () => {
@@ -617,6 +699,13 @@ describe("the runner of the check run units", () => {
     expect(existsSync(release)).toBe(true);
     // The racer that crashed is a failed result (exit 5), not a parse error, and the rest report.
     expect(seen.filter((s) => s.got !== null && s.got < 0).map((s) => s.got)).toEqual([-7]);
+    expect(seen.filter((s) => s.got === null || s.got > 0)).toHaveLength(7);
+  }, 30_000);
+
+  it("a racer that fails after a whole report is a failed result, not its report", async () => {
+    const seen = await race(join(dir, "t:race.lock"), join(dir, "release-late"), 0, 1);
+    // The racer that exits 4 after it reported: -6. The other seven report and exit 0.
+    expect(seen.filter((s) => s.got !== null && s.got < 0).map((s) => s.got)).toEqual([-6]);
     expect(seen.filter((s) => s.got === null || s.got > 0)).toHaveLength(7);
   }, 30_000);
 

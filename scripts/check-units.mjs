@@ -152,7 +152,9 @@ const BUILDS = {
 
 /**
  * The units. `phase` orders the parts of a group; the lanes of one phase run at the same time.
- * `estSecs` is the measured time of the unit (scripts/kit-units.mjs gives it to the kit).
+ * `estSecs` is the measured time of the unit (scripts/kit-units.mjs gives it to the kit): the
+ * Mac check run of b4fe71c, with the shared build done. The release units, which that run left
+ * out, keep their estimates.
  */
 export function units() {
   const release = (unit) => (RELEASE_UNITS.includes(unit.id) ? { ...unit, release: true } : unit);
@@ -177,15 +179,15 @@ function allUnits() {
   });
   const named = (id) => INTEGRATION_FILES[id].map(file);
   return [
-    vitest("int:pg-core", "integration", 1, "pg-core", 120, "integration", pgCoreFiles()),
+    vitest("int:pg-core", "integration", 1, "pg-core", 155, "integration", pgCoreFiles()),
     vitest("int:rls", "integration", 1, "rls", 60, "integration", named("int:rls")),
-    vitest("int:model", "integration", 1, "model", 240, "integration", named("int:model")),
+    vitest("int:model", "integration", 1, "model", 215, "integration", named("int:model")),
     vitest(
       "int:fuse-linux",
       "integration",
       1,
       "fuse",
-      300,
+      585,
       "integration",
       named("int:fuse-linux"),
       {
@@ -193,7 +195,7 @@ function allUnits() {
       },
     ),
     {
-      ...vitest("int:nfs-mac", "integration", 1, "nfs", 240, "integration", named("int:nfs-mac"), {
+      ...vitest("int:nfs-mac", "integration", 1, "nfs", 260, "integration", named("int:nfs-mac"), {
         BRAINFS_MOUNT_TRANSPORT: "nfs3",
       }),
       // The NFSv3 mount runs only on macOS: `run` on another host leaves the unit out.
@@ -204,10 +206,10 @@ function allUnits() {
       group: "integration",
       phase: 1,
       lane: "rust",
-      estSecs: 90,
+      estSecs: 5,
       argv: [...RUST_GATE, "mac"],
     },
-    vitest("int:perf", "integration", 2, "solo", 30, "integration", named("int:perf")),
+    vitest("int:perf", "integration", 2, "solo", 25, "integration", named("int:perf")),
     vitest("int:bench", "integration", 2, "solo", 90, "integration", named("int:bench")),
     ...E2E_FLOWS.map((flow) =>
       vitest(
@@ -217,7 +219,7 @@ function allUnits() {
         // One ngrok tunnel at a time: the live flows share a lane, the two bench flows run after
         // them, one after the other.
         flow.startsWith("live-") ? "ngrok" : flow.startsWith("bench") ? "bench" : flow,
-        { "local-cli": 150, "sync-fallback": 60, "suspend-resume": 60, bench: 60 }[flow] ?? 120,
+        { "local-cli": 20, "sync-fallback": 10, "suspend-resume": 10, bench: 5 }[flow] ?? 120,
         "e2e",
         [E2E_FILE],
         { BRAINFS_E2E_FLOW: flow },
@@ -841,19 +843,63 @@ export function isSupervisor(pid, dir) {
 }
 
 /**
- * `start <group>`: stops the old supervisor of this shard run, runs the build, and spawns the
- * supervisor. `plan` replaces the build steps (a test runs none).
+ * True while the supervisor that the start of `dir` spawned still runs: it wrote no serve.done,
+ * and the live process with its pid is that supervisor (isSupervisor). A pid alone proves
+ * nothing: the system can give it to another process after the supervisor ends.
  */
-export function commandStart(group, { lint, plan }) {
+export function serving(dir) {
+  const pid = supervisorPid(dir);
+  return Boolean(pid && !existsSync(join(dir, "serve.done")) && isSupervisor(pid, dir));
+}
+
+/**
+ * Waits for the exit file of unit `id` in the shard run folder `dir`. True when the file is
+ * there; false when the supervisor ended (or is not this run's) with no result for the unit.
+ */
+export async function servedResult(dir, id, pollMs = 1000) {
+  const exitFile = join(dir, `${id}.exit`);
+  for (;;) {
+    if (existsSync(exitFile)) return true;
+    if (!serving(dir)) return existsSync(exitFile);
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+/**
+ * Stops the old supervisor `pid`: SIGTERM to its process group, then SIGKILL after `graceMs`,
+ * and waits until the group is gone. A start removes the run folder only after this: an old
+ * supervisor never writes a result into the folder of the new run.
+ */
+async function stopSupervisor(pid, graceMs) {
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    // the old supervisor already ended
+    return;
+  }
+  const until = Date.now() + graceMs;
+  while (Date.now() < until) {
+    try {
+      process.kill(-pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await endGroup(pid);
+}
+
+/**
+ * `start <group>`: stops the old supervisor of this shard run, runs the build, and spawns the
+ * supervisor. `plan` replaces the build steps (a test runs none). `graceMs` is the time the old
+ * supervisor gets to stop its units (its own stop gives them 10 s) before it gets SIGKILL.
+ */
+export async function commandStart(group, { lint, plan, graceMs = 15_000 }) {
   const dir = runDir();
   const old = supervisorPid(dir);
   // A supervisor that wrote serve.done ended: its pid can belong to another process now.
   if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old, dir)) {
-    try {
-      process.kill(-old, "SIGTERM");
-    } catch {
-      // the old supervisor already ended
-    }
+    await stopSupervisor(old, graceMs);
   }
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
@@ -887,8 +933,11 @@ export function commandStart(group, { lint, plan }) {
   return 0;
 }
 
-async function commandServe(group, deadlineMs) {
+async function commandServe(group, deadlineMs, token) {
   const dir = runDir();
+  // A later start of this shard run gives its supervisor a new token: a result of this one then
+  // goes into no folder of that run.
+  const owns = () => keptIn(dir, "serve.token") === token;
   const timer = setTimeout(() => {
     process.stdout.write(`[check-units] the deadline of ${deadlineMs} ms: the units stop\n`);
     stopAll();
@@ -896,12 +945,13 @@ async function commandServe(group, deadlineMs) {
   timer.unref();
   process.on("SIGTERM", () => stopAll().then(() => process.exit(143)));
   await runLanes(groupUnits(group), (unit, result) => {
+    if (!owns()) return;
     if (!result.locked) snapshotUnit(unit.id, dir);
     writeWhole(join(dir, `${unit.id}.exit`), `${result.exit}\n`);
   });
   // The groups of the stopped units are gone (or got SIGKILL) before the run says it is done.
   await stopDone();
-  writeWhole(join(dir, "serve.done"), "done\n");
+  if (owns()) writeWhole(join(dir, "serve.done"), "done\n");
   return 0;
 }
 
@@ -946,16 +996,11 @@ async function commandUnit(id) {
     return 1;
   }
   const pid = supervisorPid(dir);
-  let served = Boolean(pid && (alive(pid) || existsSync(exitFile)));
-  while (served && !existsSync(exitFile)) {
-    if (!alive(pid) && !existsSync(exitFile)) {
-      // The unit then runs alone, below.
-      process.stdout.write(`[check-units] ${id}: the supervisor ${pid} ended with no result\n`);
-      process.stdout.write(`${tail(join(dir, "serve.log"), 60)}\n`);
-      served = false;
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 1000));
+  const served = Boolean(pid) && (await servedResult(dir, id));
+  if (pid && !served) {
+    // The unit then runs alone, below.
+    process.stdout.write(`[check-units] ${id}: the supervisor ${pid} ended with no result\n`);
+    process.stdout.write(`${tail(join(dir, "serve.log"), 60)}\n`);
   }
   if (served) {
     const exit = exitOf(readFileSync(exitFile, "utf8"));
@@ -1014,7 +1059,7 @@ async function main(argv) {
   };
   if (command === "run") return commandRun(needGroup(), args.slice(1));
   if (command === "start") return commandStart(needGroup(), { lint: flags.includes("--lint") });
-  if (command === "serve") return commandServe(needGroup(), Number(args[1]));
+  if (command === "serve") return commandServe(needGroup(), Number(args[1]), args[2]);
   if (command === "unit") return commandUnit(args[0]);
   if (command === "pg-up") return commandPgUp();
   if (command === "list") {
