@@ -487,6 +487,46 @@ describe("the runner of the check run units", () => {
     expect(readFileSync(steps, "utf8")).toBe("in\nout\nin\nout\n");
   }, 30_000);
 
+  it("a unit reads its result under the start lock: a restart never swaps the folder mid-read", () => {
+    // A restart holds the start lock and replaces the folder: the old exit file goes, a new log
+    // and exit file come. The unit waits for the lock and then takes the new run's result whole.
+    const seen = drive(`
+      const { spawn } = await import("node:child_process");
+      const { mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+      const { basename, join } = await import("node:path");
+      const dir = r.runDir();
+      const token = "0123456789abcdef0123456789abcdef";
+      const sup = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "scripts/check-units.mjs", "serve", "integration", "1", token, dir], { detached: true, stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 300));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "serve.pid"), sup.pid + "\\n");
+      writeFileSync(join(dir, "serve.started"), r.startOf(sup.pid) + "\\n");
+      writeFileSync(join(dir, "serve.token"), token + "\\n");
+      writeFileSync(join(dir, "t:u.exit"), "0\\n");
+      writeFileSync(join(dir, "t:u.log"), "old run\\n");
+      // The restart: a live process holds the start lock of this folder.
+      const holder = spawn(process.execPath, ["--input-type=module", "-e", "import { lockUnit } from " + JSON.stringify(${JSON.stringify(RUNNER)}) + "; lockUnit(" + JSON.stringify("start-" + basename(dir)) + "); setInterval(() => {}, 1000);"], { env: process.env, stdio: "ignore" });
+      await new Promise((t) => setTimeout(t, 500));
+      let lines = "";
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (s) => { lines += s; return true; };
+      const at = Date.now();
+      const taken = r.takeResult(dir, "t:u").then((exit) => ({ exit, ms: Date.now() - at }));
+      await new Promise((t) => setTimeout(t, 300));
+      rmSync(join(dir, "t:u.exit"));
+      writeFileSync(join(dir, "t:u.log"), "new run\\n");
+      await new Promise((t) => setTimeout(t, 300));
+      writeFileSync(join(dir, "t:u.exit"), "7\\n");
+      await new Promise((t) => setTimeout(t, 300));
+      holder.kill("SIGKILL");
+      const got = await taken;
+      process.stdout.write = write;
+      for (const p of [sup]) { try { process.kill(-p.pid, "SIGKILL"); } catch {} }
+      console.log(JSON.stringify({ exit: got.exit, waited: got.ms >= 800, log: lines.trim() }));
+    `) as unknown as Record<string, unknown>;
+    expect(seen).toEqual({ exit: 7, waited: true, log: "new run" });
+  });
+
   it("a unit waits on its supervisor only while that supervisor runs, never on a reused pid", () => {
     const seen = drive(`
       const { spawn } = await import("node:child_process");

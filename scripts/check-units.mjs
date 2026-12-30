@@ -1002,30 +1002,51 @@ async function commandUnit(id) {
   const unit = units().find((u) => u.id === id);
   if (!unit) throw new Error(`${id}: no such unit`);
   const dir = runDir();
-  const exitFile = join(dir, `${id}.exit`);
   if (existsSync(join(dir, "build-failed"))) {
     process.stdout.write(`[check-units] ${id}: the shared build ${unit.group}:build failed\n`);
     return 1;
   }
-  const pid = supervisorPid(dir);
-  const served = Boolean(pid) && (await servedResult(dir, id));
-  if (pid && !served) {
-    // The unit then runs alone, below.
-    process.stdout.write(`[check-units] ${id}: the supervisor ${pid} ended with no result\n`);
-    process.stdout.write(`${tail(join(dir, "serve.log"), 60)}\n`);
-  }
-  if (served) {
-    const exit = exitOf(readFileSync(exitFile, "utf8"));
-    // The snapshot of this shard run, never the shared files a later run may have rewritten.
-    const log = join(dir, `${id}.log`);
-    if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
-    copyReport(id, dir);
-    // A retry of the unit with the same run id runs it again.
-    rmSync(exitFile, { force: true });
-    return Number.isInteger(exit) ? exit : 1;
-  }
+  const exit = await takeResult(dir, id);
+  if (exit !== null) return exit;
   // No supervisor, or one that ended with no result: the unit builds and runs alone.
   return runAlone(unit);
+}
+
+/**
+ * Waits for the supervisor's result of unit `id` in the shard run folder `dir`, and takes it:
+ * prints its log, copies its report for the kit and removes its exit file. Null when there is
+ * no supervisor or it ended with no result. It reads the result under the start lock of the
+ * folder: a restart never replaces the folder while the result is read, and a result that a
+ * restart removed before the lock is waited for again, in the new run.
+ */
+export async function takeResult(dir, id) {
+  const exitFile = join(dir, `${id}.exit`);
+  const lock = `start-${basename(dir)}`;
+  for (;;) {
+    const pid = supervisorPid(dir);
+    if (!pid || !(await servedResult(dir, id))) {
+      if (pid) {
+        process.stdout.write(`[check-units] ${id}: the supervisor ${pid} ended with no result\n`);
+        process.stdout.write(`${tail(join(dir, "serve.log"), 60)}\n`);
+      }
+      return null;
+    }
+    while (lockUnit(lock) !== null) await new Promise((r) => setTimeout(r, 200));
+    try {
+      // A restart replaced the folder before the lock: wait for the result of the new run.
+      if (!existsSync(exitFile)) continue;
+      const exit = exitOf(readFileSync(exitFile, "utf8"));
+      // The snapshot of this shard run, never the shared files a later run may have rewritten.
+      const log = join(dir, `${id}.log`);
+      if (existsSync(log)) process.stdout.write(readFileSync(log, "utf8"));
+      copyReport(id, dir);
+      // A retry of the unit with the same run id runs it again.
+      rmSync(exitFile, { force: true });
+      return exit;
+    } finally {
+      unlockUnit(lock);
+    }
+  }
 }
 
 /**
