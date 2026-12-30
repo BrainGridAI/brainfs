@@ -459,6 +459,34 @@ describe("the runner of the check run units", () => {
     );
   });
 
+  it("two starts with one shard id never build at once: the second waits for the first", async () => {
+    const steps = join(dir, "steps.log");
+    // The build step logs its start and end, takes 500 ms, and fails: no supervisor starts.
+    const step = `const { appendFileSync } = require("fs"); appendFileSync(${JSON.stringify(steps)}, "in\\n"); const t = Date.now() + 500; while (Date.now() < t) {} appendFileSync(${JSON.stringify(steps)}, "out\\n"); process.exit(1);`;
+    const start = () =>
+      new Promise<number | null>((done) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import * as r from ${JSON.stringify(RUNNER)};
+             const plan = [{ name: "slow", argv: [process.execPath, "-e", ${JSON.stringify(step)}] }];
+             process.exit(await r.commandStart("integration", { lint: false, plan }));`,
+          ],
+          {
+            cwd: ROOT,
+            env: { ...process.env, CHECK_UNITS_DIR: dir, KIT_SHARD_RUN: "t-overlap" },
+            stdio: "ignore",
+          },
+        );
+        child.on("exit", (code) => done(code));
+      });
+    const codes = await Promise.all([start(), start()]);
+    expect(codes).toEqual([1, 1]);
+    expect(readFileSync(steps, "utf8")).toBe("in\nout\nin\nout\n");
+  }, 30_000);
+
   it("a unit waits on its supervisor only while that supervisor runs, never on a reused pid", () => {
     const seen = drive(`
       const { spawn } = await import("node:child_process");

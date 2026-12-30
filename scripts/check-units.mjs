@@ -39,7 +39,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -894,8 +894,20 @@ async function stopSupervisor(pid, graceMs) {
  * supervisor. `plan` replaces the build steps (a test runs none). `graceMs` is the time the old
  * supervisor gets to stop its units (its own stop gives them 10 s) before it gets SIGKILL.
  */
-export async function commandStart(group, { lint, plan, graceMs = 15_000 }) {
+export async function commandStart(group, options) {
   const dir = runDir();
+  // One start of a shard run at a time: two starts with one id never build in one folder at
+  // once, and a later start sees the supervisor of the earlier one (serve.pid) and stops it.
+  const lock = `start-${basename(dir)}`;
+  while (lockUnit(lock) !== null) await new Promise((r) => setTimeout(r, 200));
+  try {
+    return await startLocked(group, dir, options);
+  } finally {
+    unlockUnit(lock);
+  }
+}
+
+async function startLocked(group, dir, { lint, plan, graceMs = 15_000 }) {
   const old = supervisorPid(dir);
   // A supervisor that wrote serve.done ended: its pid can belong to another process now.
   if (old && !existsSync(join(dir, "serve.done")) && isSupervisor(old, dir)) {
