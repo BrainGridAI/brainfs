@@ -1,6 +1,6 @@
 {
   "name": "@braingrid/brainfs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Postgres-backed, content-addressed POSIX virtual filesystem, pure-Rust virtual Bash, and FUSE3/NFSv3 mount for AI agents and cloud sandboxes.",
   "license": "MIT",
   "repository": {

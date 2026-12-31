@@ -33,6 +33,11 @@ const K3 = {
 };
 const PLATFORM = K1.map((t) => `@braingrid/brainfs-${t}`);
 const MAIN = "@braingrid/brainfs";
+/** The version of this checkout, and the patch after it as a version no manifest has. */
+const VERSION: string = JSON.parse(
+  readFileSync(join(REPO_ROOT, "packages/brainfs/package.json"), "utf8"),
+).version;
+const OTHER_VERSION = VERSION.replace(/\d+$/, (patch) => String(Number(patch) + 1));
 /** `${{ <expr> }}` of a workflow, built so no string holds a template placeholder. */
 const gh = (expr: string) => `$${"{{"} ${expr} }}`;
 
@@ -259,10 +264,10 @@ describe("BFS-33 AC6: The release asset set has every binary and its checksum", 
 
 describe("BFS-33 AC7: The tag check accepts only v plus the package version", () => {
   const rows: Array<[string, string, boolean]> = [
-    ["AC7.1", "v0.1.0", true],
-    ["AC7.2", "0.1.0", false],
-    ["AC7.3", "v0.1.1", false],
-    ["AC7.4", "v0.1.0-rc1", false],
+    ["AC7.1", `v${VERSION}`, true],
+    ["AC7.2", VERSION, false],
+    ["AC7.3", `v${OTHER_VERSION}`, false],
+    ["AC7.4", `v${VERSION}-rc1`, false],
   ];
   it.each(rows)("BFS-33 %s: tag %s passes: %s", (_id, tag, passes) => {
     const res = release(["check-tag", tag]);
@@ -270,7 +275,7 @@ describe("BFS-33 AC7: The tag check accepts only v plus the package version", ()
       expect(res.status, res.stderr).toBe(0);
     } else {
       expect(res.status).toBe(1);
-      expect(res.stderr).toContain(`release tag ${tag} does not match v0.1.0`);
+      expect(res.stderr).toContain(`release tag ${tag} does not match v${VERSION}`);
     }
   });
 
@@ -278,21 +283,26 @@ describe("BFS-33 AC7: The tag check accepts only v plus the package version", ()
     const root = repoCopy("drift-platform");
     const path = join(root, "packages/brainfs/npm/darwin-x64/package.json");
     const manifest = JSON.parse(readFileSync(path, "utf8"));
-    writeFileSync(path, JSON.stringify({ ...manifest, version: "0.1.1" }));
-    const res = release(["check-tag", "v0.1.0"], { root });
+    writeFileSync(path, JSON.stringify({ ...manifest, version: OTHER_VERSION }));
+    const res = release(["check-tag", `v${VERSION}`], { root });
     expect(res.status).toBe(1);
-    expect(res.stderr).toContain("@braingrid/brainfs-darwin-x64 is at 0.1.1, not 0.1.0");
+    expect(res.stderr).toContain(
+      `@braingrid/brainfs-darwin-x64 is at ${OTHER_VERSION}, not ${VERSION}`,
+    );
   });
 
   it("BFS-33 R7: a Rust workspace at another version fails the matching tag", () => {
     const root = repoCopy("drift-cargo");
     const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
-    const drifted = cargo.replace(/(\[workspace\.package\]\nversion = )"0\.1\.0"/, '$1"0.2.0"');
+    const drifted = cargo.replace(
+      /(\[workspace\.package\]\nversion = )"[^"]+"/,
+      `$1"${OTHER_VERSION}"`,
+    );
     expect(drifted).not.toBe(cargo);
     writeFileSync(join(root, "Cargo.toml"), drifted);
-    const res = release(["check-tag", "v0.1.0"], { root });
+    const res = release(["check-tag", `v${VERSION}`], { root });
     expect(res.status).toBe(1);
-    expect(res.stderr).toContain("the Rust workspace is at 0.2.0, not 0.1.0");
+    expect(res.stderr).toContain(`the Rust workspace is at ${OTHER_VERSION}, not ${VERSION}`);
   });
 });
 
@@ -351,7 +361,7 @@ describe("BFS-33 AC8: The publish plan puts the platform packages first and skip
           join(REPO_ROOT, "packages/brainfs/package.json"),
           join(root, "packages/brainfs/package.json"),
         ),
-      "does not list @braingrid/brainfs-linux-x64-gnu@0.1.0",
+      `does not list @braingrid/brainfs-linux-x64-gnu@${VERSION}`,
     ],
   ];
   it.each(
