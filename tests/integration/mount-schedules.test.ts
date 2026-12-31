@@ -115,8 +115,9 @@ type Xattrs = { dirty: false; commitId: number } | { dirty: true; commitId: numb
 async function xattrs(m: MountedWorkspace, rel: string): Promise<Xattrs | null> {
   const res = await m.h.sh(
     [
-      // Only ENOENT is a missing path: any other stat error of the mount is a failure.
-      'if ! test -e "$1/$2"; then e=$(stat -- "$1/$2" 2>&1); case "$e" in *"No such file"*) exit 3;; esac; echo "stat: $e" >&2; exit 4; fi',
+      // Only ENOENT is a missing path: any other stat error of the mount is a failure. One stat
+      // decides: a catch-up can create the path between two calls.
+      'if ! e=$(stat -- "$1/$2" 2>&1); then case "$e" in *"No such file"*) exit 3;; esac; echo "stat: $e" >&2; exit 4; fi',
       'd=$(getfattr --only-values -n user.brainfs.dirty "$1/$2") || exit 4',
       'if ! c=$(getfattr --only-values -n user.brainfs.commit_id "$1/$2" 2>/dev/null); then',
       '  [ "$d" = true ] || { getfattr -n user.brainfs.commit_id "$1/$2"; exit 4; }',
