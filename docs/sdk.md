@@ -21,6 +21,28 @@ const fs = await BrainFs.open({
 });
 ```
 
+### Postgres row-level security and connection poolers (`withRls`)
+
+On Postgres 16+, pass `withRls: true` with `migrate: true` to have Postgres refuse every row of another workspace, also for a query that leaves out the `workspace_id` filter:
+
+```ts
+const fs = await BrainFs.open({
+  workspaceId: "kernos",
+  databaseUrl: process.env.MIGRATION_DATABASE_URL,
+  migrate: true,
+  withRls: true,
+});
+```
+
+- Run the migration once with a login that can create roles. The migration creates `brainfs_app` and `brainfs_admin`, makes `brainfs_admin` the owner of the brainfs tables, and grants the migrating login both roles with `WITH INHERIT FALSE, SET TRUE`. A login without `CREATEROLE` fails with SQLSTATE `42501`, and the message names the `CREATE ROLE` and `GRANT` statements for a database administrator to run first.
+- Once enabled, RLS stays on: a later `migrate: true` without `withRls` keeps it on. There is no downgrade.
+- `withRls: true` without `migrate: true` checks that RLS is already on, and fails with `invalid_argument` when it is not, or when there is no `databaseUrl` or `dbAdapter`.
+- Give the runtime login only `GRANT brainfs_app TO app_user WITH INHERIT FALSE, SET TRUE;`. A login without it fails on `BrainFs.open` with a `storage_error` whose message names SQLSTATE `42501` and the `GRANT`. Give `gcBlobs` its own worker login with `GRANT brainfs_admin TO gc_worker WITH INHERIT FALSE, SET TRUE;` in addition to `brainfs_app`.
+- Every brainfs call sets `app.workspace_id` and the role with `SET LOCAL` semantics and restores them before it returns, so transaction-mode poolers and a shared `dbAdapter` pool are safe. Never run a session-level `SET app.workspace_id` yourself on a pooled connection.
+- RLS has a speed cost. With RLS on, every brainfs call runs an `app_*` SQL function that checks the RLS state and sets the role and `app.workspace_id`. In the brainfs benchmark against the previous release, RLS on cost 0.1 to 0.25 ms per read round trip and about 1 ms per commit. A 100-file commit took 63% less time, and search queries stayed within 5%. Seeding and indexing 20,000 search chunks took 35.8 s against 13.5 s. With RLS off, brainfs keeps the inline SQL of the previous release for most calls and runs at about its speed.
+- A custom `BrainFsStore` that does not implement `migrate_with_options` rejects `withRls: true` with `invalid_argument`.
+- Row-level security protects against a query that leaves out the workspace filter. It does not protect against code that holds the database login, because that code can set `app.workspace_id` itself. Keep the login on the host.
+
 ### Sharing a serverless Node connection pool (`dbAdapter`)
 
 On Vercel Functions, Cloudflare Hyperdrive, or Next.js route handlers that already configure a `pg.Pool` or pooled connection URL, pass `dbAdapter` on `BrainFs.open`:
@@ -89,6 +111,20 @@ if (claim) {
 ```
 
 If another session modified `/src/billing/calc.ts` after `turn` observed its base digest, `turn.commit()` throws `BrainFsSdkError` with `code === "cas_conflict"`. Calling `commit()` a second time with the same `(workspaceId, sessionId, turnId)` returns the original `commitId` without re-applying mutations.
+
+A commit that breaks more than one rule gets one code, the same on every store (in-memory, `databaseUrl` and `dbAdapter`). The checks run in this order: `path_claimed`, then each mutation in turn (`cas_conflict` for a changed digest, `not_found` for a missing rename source), then `quota_exceeded` when the turn would pass `maxBytes`, then `invalid_argument` when a path would be both a file and a directory.
+
+A turn checks each path it changes at commit time:
+
+- A path the turn read must still hold the content it read (`cas_conflict` otherwise).
+- A path written with `expectedHash` must hold that hash, or not exist for `expectedHash: null`.
+- A path written blind (no read, no `expectedHash`) must not have changed in another turn since the turn's first blind change.
+
+`renameFile(from, to)` moves the content of `from` to `to` at commit time. With `copySource: true`, `from` stays. With `expectedTargetHash`, `to` must hold that hash (or not exist for `null`). The commit fails with `not_found` when another turn deleted `from` first, and with `cas_conflict` when another turn changed `from` after this turn read it.
+
+`checkpoint(true)` commits what the turn has buffered so far, and other turns see it at once. The turn stays open: a later change to a checkpointed path expects the content the checkpoint wrote, so the final `commit()` fails with `cas_conflict` when another turn changed that path after the checkpoint. A checkpointed path that the turn does not change again is not checked: the other turn's change stands. A refused final commit does not undo a checkpoint.
+
+A dropped reply is safe to retry. Call `commit()` again on the same turn object, or begin a new turn with the same `(sessionId, turnId)`, the same changes and the same commit message: brainfs returns the first `commitId` with `idempotent: true` and applies nothing twice. A retry with other changes or another message fails with `invalid_argument`.
 
 ### Batch reads and writes (`readFiles` and `writeFiles`)
 
@@ -371,3 +407,50 @@ const credentials = await mintGatewayToken({
   maxSessionSecs: 86_400,
 });
 ```
+
+## Testing your application (`@braingrid/brainfs/testing`)
+
+The testing subpath gives your tests the same checks that brainfs runs on itself. It adds no
+runtime dependency: `runModel` needs `fast-check` (`pnpm add -D fast-check`), and the other
+exports work without it.
+
+| Export | What it does |
+|---|---|
+| `runModel({ open, runs?, seed?, maxOps?, path?, workspacePrefix? })` | Runs random turns against your store and against a model of the commit rules, and stops at the first difference. `open(workspaceId)` returns a new, empty workspace for each run. `maxOps` (default 40) is the most operations in one run, the 4 that start every run included. `path` comes from the `replay` call of a failure report and runs that failure again. `workspacePrefix` (default `brainfs-model`) starts each workspace id. |
+| `recordHistory(fs)` | Wraps a handle. Each `readFile`, `writeFile`, `deleteFile`, `renameFile`, `writeSymlink`, `checkpoint` and `commit` on it and on its turns becomes one event, with its start (`seq`) and end (`done`) on one counter. A `readFiles` call becomes one read event per path, all with the start and end of the call. A rename with `copySource: true` has `copy: true`. |
+| `checkHistory(events)` | Reports a lost write: a read that started after a write was acknowledged and returns an older version. A read that overlaps the acknowledgement may see either version. An acknowledged write that no read sees is listed as `unread`. |
+| `faultyDbAdapter(inner, plan)` | Wraps a `dbAdapter`: `commit:before` fails the commit before it is sent, `commit:reply` runs it and loses the reply, `commit:socket` closes the socket after the statement is written (needs a `pg.Pool`). |
+| `faultyObjectStore(inner, plan)` | Wraps an `objectStore`: `object:put` fails a put, `object:put-slow` makes a put take 2 s, `object:delete` fails a delete in `gcBlobs`. |
+| `fsck({ databaseUrl, workspaceId })` | Checks the byte count, the blobs and the history of one workspace, and returns the report of `brainfs fsck --json`. It takes a database URL only, never a gateway token or an adapter. |
+
+A plan is `{ at: "<point>", times? }` for a fixed point, `{ at: null }` for no fault, or
+`{ seed }` for a seeded fault at any point. The plan is read on each call, so a test can change it
+between steps. The wrapper adds each fault it injects to `plan.injected`, by point, for example
+`{ "commit:reply": 1 }`.
+
+```ts
+import { BrainFs } from "@braingrid/brainfs";
+import { checkHistory, fsck, recordHistory, runModel } from "@braingrid/brainfs/testing";
+
+const databaseUrl = process.env.DATABASE_URL!;
+
+// 1. The commit rules hold on your store.
+const report = await runModel({
+  open: (workspaceId) => BrainFs.open({ workspaceId, databaseUrl, maxBytes: 64 }),
+  runs: 20,
+});
+if (!report.ok) throw new Error(JSON.stringify(report.failure, null, 2));
+
+// 2. Your application never reads an acknowledged write as lost.
+const { fs, history } = recordHistory(await BrainFs.open({ workspaceId: "kernos", databaseUrl }));
+await runYourApplication(fs);
+const verdict = checkHistory(history());
+if (!verdict.ok) throw new Error(JSON.stringify(verdict.lost, null, 2));
+
+// 3. The workspace accounting agrees with the files.
+const audit = await fsck({ databaseUrl, workspaceId: "kernos" });
+if (!audit.ok) throw new Error(JSON.stringify(audit.broken, null, 2));
+```
+
+A failing `runModel` report holds the seed, the smallest failing steps, the expected and actual
+state, the package version and a `replay` call that runs the same steps again.

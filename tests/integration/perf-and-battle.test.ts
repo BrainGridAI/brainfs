@@ -8,13 +8,16 @@ import { fileURLToPath } from "node:url";
 import { BrainFs, type BrainFsObjectStore, BrainFsSdkError } from "@braingrid/brainfs";
 import { createGatewayHandler } from "@braingrid/brainfs/gateway";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fsckEveryWorkspace, runFsck } from "./helpers/fsck.js";
+import {
+  DOCKER_ENV,
+  dropTestDatabase,
+  runTestPsql,
+  startTestPostgresContainer,
+  type TestDatabase,
+} from "./helpers/postgres-container.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
-
-const DOCKER_ENV = {
-  ...process.env,
-  PATH: `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
-};
 
 function sha256Hex(buf: Buffer | string): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -152,96 +155,15 @@ async function startPgWireCounterProxy(targetHost: string, targetPort: number) {
 }
 
 let databaseUrl = "";
-let managedContainerId: string | null = null;
-
-function startTestPostgresContainer(): { containerId: string; url: string } {
-  const name = `brainfs-battle-${randomUUID().slice(0, 8)}`;
-  const cid = execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      name,
-      "-e",
-      "POSTGRES_USER=postgres",
-      "-e",
-      "POSTGRES_PASSWORD=postgres",
-      "-e",
-      "POSTGRES_DB=brainfs_battle",
-      "-p",
-      "127.0.0.1::5432",
-      "pgvector/pgvector:pg17",
-    ],
-    { encoding: "utf8", env: DOCKER_ENV },
-  ).trim();
-  managedContainerId = cid;
-
-  const portLine = execFileSync("docker", ["port", cid, "5432/tcp"], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  }).trim();
-  const hostPort = portLine.split(":").pop()?.trim();
-  if (!hostPort) {
-    throw new Error(`failed to resolve mapped port for container ${cid}: ${portLine}`);
-  }
-
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    try {
-      execFileSync(
-        "docker",
-        ["exec", cid, "pg_isready", "-U", "postgres", "-d", "brainfs_battle"],
-        {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        },
-      );
-      execFileSync(
-        "docker",
-        ["exec", cid, "psql", "-U", "postgres", "-d", "brainfs_battle", "-tAc", "SELECT 1"],
-        { stdio: "ignore", env: DOCKER_ENV },
-      );
-      return {
-        containerId: cid,
-        url: `postgresql://postgres:postgres@127.0.0.1:${hostPort}/brainfs_battle`,
-      };
-    } catch {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-  throw new Error(`Postgres battle container ${cid} did not become ready within 60s`);
-}
+let testDb: TestDatabase | null = null;
+/** BFS-44 AC13.1: the workspace of the 32-agent chaos test, checked by fsck at the end. */
+let chaosWorkspaceId: string | null = null;
 
 function querySqlLines(sql: string): string[] {
-  if (managedContainerId) {
-    const out = execFileSync(
-      "docker",
-      [
-        "exec",
-        managedContainerId,
-        "psql",
-        "-U",
-        "postgres",
-        "-d",
-        "brainfs_battle",
-        "-tAF|",
-        "-c",
-        sql,
-      ],
-      { encoding: "utf8", env: DOCKER_ENV },
-    );
-    return out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
+  if (!testDb) {
+    throw new Error("querySqlLines runs only after the file database exists");
   }
-  const out = execFileSync("psql", [databaseUrl, "-tAF|", "-c", sql], {
-    encoding: "utf8",
-    env: DOCKER_ENV,
-  });
-  return out
+  return runTestPsql(testDb, "", ["-tAF|", "-c", sql])
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
@@ -249,13 +171,8 @@ function querySqlLines(sql: string): string[] {
 
 describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos battle tests", () => {
   beforeAll(async () => {
-    if (process.env.TEST_DATABASE_URL) {
-      databaseUrl = process.env.TEST_DATABASE_URL;
-    } else {
-      const started = startTestPostgresContainer();
-      managedContainerId = started.containerId;
-      databaseUrl = started.url;
-    }
+    testDb = await startTestPostgresContainer();
+    databaseUrl = testDb.url;
 
     await BrainFs.open({
       workspaceId: "bootstrap-battle",
@@ -265,18 +182,8 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     });
   });
 
-  afterAll(() => {
-    if (managedContainerId) {
-      try {
-        execFileSync("docker", ["rm", "-f", "-v", managedContainerId], {
-          stdio: "ignore",
-          env: DOCKER_ENV,
-        });
-      } catch {
-        // ignore cleanup failure
-      }
-      managedContainerId = null;
-    }
+  afterAll(async () => {
+    await dropTestDatabase(testDb);
   });
 
   it("scales cleanly on a 6,000-file monorepo with ASCII boundary paths, SQL wildcard names, prefix exclusivity, and wire-protocol round-trip budgets", async () => {
@@ -947,6 +854,7 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
 
   it("survives 32-agent concurrent CAS/checkpoint/idempotency/quota/GC chaos with exact SQL used_bytes and ref_count invariants", async () => {
     const wsChaos = `kernos-chaos-${randomUUID().slice(0, 8)}`;
+    chaosWorkspaceId = wsChaos;
     const wsIdemp = `kernos-idemp-${randomUUID().slice(0, 8)}`;
     const wsSibling = `kernos-sibling-${randomUUID().slice(0, 8)}`;
     const objStore = new InMemoryTestObjectStore();
@@ -1230,5 +1138,21 @@ describe("BrainFS large-filesystem scale, SQL wire budgets, and 32-agent chaos b
     } finally {
       rmSync(tmpOutDir, { recursive: true, force: true });
     }
+  });
+
+  it("BFS-44 AC13.1: fsck of the chaos workspace after the 32-agent chaos test", () => {
+    if (!testDb || !chaosWorkspaceId) throw new Error("the chaos test did not run");
+    const run = runFsck(["--database-url", testDb.url, "--workspace", chaosWorkspaceId]);
+    expect(run.stdout.trim(), run.stderr).toBe(
+      `${chaosWorkspaceId}: 8 invariants checked, 0 broken`,
+    );
+    expect(run.status).toBe(0);
+  });
+
+  it("BFS-44 AC16.1: fsck runs on every workspace that perf-and-battle.test.ts keeps", async () => {
+    if (!testDb || !chaosWorkspaceId) throw new Error("the chaos test did not run");
+    const { checked, failures } = await fsckEveryWorkspace(testDb.url, [chaosWorkspaceId]);
+    expect(checked.length).toBeGreaterThan(0);
+    expect(failures).toEqual([]);
   });
 });

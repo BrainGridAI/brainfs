@@ -727,7 +727,7 @@ impl NFSFileSystem for LoopbackNfsFs {
         }
 
         self.daemon
-            .rename_staging_with_unhydrated(&from_str, &to_str)
+            .rename_staging_with_unhydrated(&from_str, &to_str, false)
             .map_err(map_io_err)?;
         self.inodes
             .write()

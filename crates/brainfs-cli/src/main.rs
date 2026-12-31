@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use brainfs_core::BrainFsHandle;
 use brainfs_core::projection::parse_tool_invocation_args;
 use brainfs_core::search::EMBEDDING_DIM;
-use brainfs_core::store::{BrainFsStore, LocalDirObjectStore, PostgresStore};
+use brainfs_core::store::{BrainFsStore, LocalDirObjectStore, MigrateOptions, PostgresStore};
 use brainfs_core::turn::WriteFileOptions;
 use brainfs_core::vfs::{MODE_FILE_DEFAULT, WriteRules, sha256_hex};
 use brainfs_gateway::GatewayService;
@@ -76,6 +76,9 @@ enum Commands {
         /// Also install pgvector + tsvector hybrid search tables (`fs_chunks`)
         #[arg(long)]
         with_search: bool,
+        /// Enable Postgres 16+ workspace row-level security (stays on once enabled)
+        #[arg(long)]
+        with_rls: bool,
     },
 
     /// Run standalone HTTP/SSE Mount Gateway server
@@ -147,6 +150,12 @@ enum Commands {
         /// Index updated file chunks for hybrid search
         #[arg(long)]
         with_search: bool,
+    },
+
+    /// Check the stored invariants of one workspace (exit 0 clean, 1 broken, 2 cannot check)
+    Fsck {
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show rename-aware commit history for a file
@@ -466,6 +475,45 @@ fn require_db_url(cli_db: &Option<String>) -> Result<String, String> {
     )
 }
 
+/// `brainfs fsck`: 0 when no invariant is broken, 1 when one is, 2 when it cannot check.
+async fn run_fsck(db_url: &Option<String>, workspace: &Option<String>, as_json: bool) -> u8 {
+    let url = match require_db_url(db_url) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("brainfs: {e}");
+            return 2;
+        }
+    };
+    let Some(ws) = workspace.clone().filter(|w| !w.trim().is_empty()) else {
+        eprintln!("brainfs: missing --workspace (or BRAINFS_WORKSPACE)");
+        return 2;
+    };
+    let report = match brainfs_core::fsck::check_workspace(&url, &ws).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("brainfs: {e}");
+            return 2;
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "{}: {} invariants checked, {} broken",
+            report.workspace_id,
+            report.checked.len(),
+            report.broken.len()
+        );
+        for b in &report.broken {
+            println!("  {}: {}", b.id, b.rule);
+            for row in &b.rows {
+                println!("    {row}");
+            }
+        }
+    }
+    if report.ok { 0 } else { 1 }
+}
+
 fn require_gateway_client(
     gateway_url: &Option<String>,
     token: &Option<String>,
@@ -543,14 +591,29 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
     let obj_dir_opt = cli.object_store_dir.clone();
 
     match cli.command {
-        Commands::Migrate { with_search } => {
+        Commands::Migrate {
+            with_search,
+            with_rls,
+        } => {
             let db_url = require_db_url(&db_url_opt)?;
             let store = PostgresStore::connect(&db_url).map_err(|e| e.to_string())?;
             store
-                .migrate(with_search)
+                .migrate_with_options(MigrateOptions {
+                    with_search,
+                    with_rls,
+                })
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("{}", json!({ "ok": true, "withSearch": with_search }));
+            let rls_enabled = store.is_rls_enabled().await.map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "withSearch": with_search,
+                    "withRls": with_rls,
+                    "rlsEnabled": rls_enabled,
+                })
+            );
             Ok(0)
         }
 
@@ -885,6 +948,8 @@ async fn run_async(cli: Cli, entered_linux_userns: bool) -> Result<u8, String> {
             );
             Ok(0)
         }
+
+        Commands::Fsck { json: as_json } => Ok(run_fsck(&db_url_opt, &ws_opt, as_json).await),
 
         Commands::Log {
             path,

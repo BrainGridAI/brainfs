@@ -259,7 +259,9 @@ describe("BFS-33 AC4: Each package declares its target and the shared version", 
 
   it("BFS-33 AC4.1: @braingrid/brainfs ships no addon, no dependency, the README, LICENSE and logo, and 5 optionalDependencies after stamping", () => {
     const main = readManifest("packages/brainfs");
-    expect(main.version).toBe("0.1.0");
+    const version = readManifest("").version;
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(main.version).toBe(version);
     expect((main.files as string[]).some((f) => f.includes(".node"))).toBe(false);
     expect(main.files).toEqual(
       expect.arrayContaining(["dist", "README.md", "LICENSE", "docs/assets/logo.png"]),
@@ -292,11 +294,11 @@ describe("BFS-33 AC4: Each package declares its target and the shared version", 
 
     const stamped = JSON.parse(readFileSync(join(root, "packages/brainfs/package.json"), "utf8"));
     expect(stamped.optionalDependencies).toEqual({
-      "@braingrid/brainfs-linux-x64-gnu": "0.1.0",
-      "@braingrid/brainfs-linux-arm64-gnu": "0.1.0",
-      "@braingrid/brainfs-linux-x64-musl": "0.1.0",
-      "@braingrid/brainfs-darwin-arm64": "0.1.0",
-      "@braingrid/brainfs-darwin-x64": "0.1.0",
+      "@braingrid/brainfs-linux-x64-gnu": version,
+      "@braingrid/brainfs-linux-arm64-gnu": version,
+      "@braingrid/brainfs-linux-x64-musl": version,
+      "@braingrid/brainfs-darwin-arm64": version,
+      "@braingrid/brainfs-darwin-x64": version,
     });
     const packed = JSON.parse(
       execFileSync("npm", ["pack", "--dry-run", "--json"], {

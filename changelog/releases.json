@@ -1,0 +1,27 @@
+[
+  {
+    "version": "0.2.0",
+    "date": "2026-12-31",
+    "entries": [
+      "2026-12-24-08-claims-refuse-parent-segments",
+      "2026-12-24-07-rename-checks-its-source",
+      "2026-12-24-06-mount-commit-id-after-save",
+      "2026-12-24-05-postgres-claim-glob-symlink",
+      "2026-12-24-04-linux-mount-posix-results",
+      "2026-12-24-03-gc-keeps-stale-turn-check",
+      "2026-12-24-02-brainfs-testing",
+      "2026-12-24-01-brainfs-fsck",
+      "2026-12-21-01-database-workspace-isolation",
+      "2026-12-10-02-install-from-npm",
+      "2026-12-10-01-braingrid-scope",
+      "2026-12-07-03-scoped-search-result-count",
+      "2026-12-07-02-shared-file-contents",
+      "2026-12-07-01-mounts-save-automatically"
+    ]
+  },
+  {
+    "version": "0.1.0",
+    "date": "2026-12-06",
+    "entries": ["2026-12-06-01-shared-workspace"]
+  }
+]

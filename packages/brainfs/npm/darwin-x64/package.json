@@ -1,6 +1,6 @@
 {
   "name": "@braingrid/brainfs-darwin-x64",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "brainfs native addon for darwin-x64. Install @braingrid/brainfs; npm picks this package for your machine.",
   "license": "MIT",
   "repository": {

@@ -1,4 +1,5 @@
 pub mod claims;
+pub mod fsck;
 pub mod history;
 pub mod pins;
 pub mod projection;
@@ -920,6 +921,38 @@ mod tests {
         async fn get_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<Option<crate::store::GatewaySessionRecord>, BrainFsError>;
         async fn revoke_gateway_session(&self, workspace_id: &str, session_id: &str) -> Result<bool, BrainFsError>;
         async fn index_file_chunks(&self, workspace_id: &str, rel_path: &str, sha256: &str, chunks: &[ChunkInput]) -> Result<(), BrainFsError>;
+    }
+
+    #[tokio::test]
+    async fn bfs_9_ac14_6_custom_store_rejects_with_rls() {
+        // ScopeIgnoringStore overrides `migrate(&self, with_search)` only, so it inherits the
+        // trait default for `migrate_with_options`.
+        let store = ScopeIgnoringStore {
+            inner: Arc::new(MemoryStore::new()),
+            search_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = store
+            .migrate_with_options(crate::store::MigrateOptions {
+                with_search: false,
+                with_rls: true,
+            })
+            .await
+            .expect_err("withRls must be rejected by a store without RLS support");
+        match err {
+            BrainFsError::InvalidArgument(msg) => assert!(msg.contains("withRls"), "{msg}"),
+            other => panic!("expected InvalidArgument naming withRls, got {other:?}"),
+        }
+        store
+            .migrate_with_options(crate::store::MigrateOptions {
+                with_search: true,
+                with_rls: false,
+            })
+            .await
+            .expect("withRls false delegates to migrate");
+        write_kit_test_report(
+            "bfs-9-ac14-6.json",
+            "BFS-9 AC14.6: A custom store that overrides only migrate rejects withRls",
+        );
     }
 
     #[tokio::test]

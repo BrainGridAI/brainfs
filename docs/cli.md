@@ -45,7 +45,7 @@ Linux arm64 has no CLI asset yet: build it with
 
 ### Database and gateway administration
 
-- `brainfs migrate [--with-search]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql`, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed).
+- `brainfs migrate [--with-search] [--with-rls]`: applies embedded SQL migrations idempotently (`20261206060000_brainfs_core.sql` and the always-applied migrations, plus `20261206060001_brainfs_search.sql` when `--with-search` is passed) and prints `{"ok":true,"withSearch":true,"withRls":true,"rlsEnabled":true}`. `--with-rls` (Postgres 16+) creates the roles `brainfs_app` and `brainfs_admin` and the row-level security policy `brainfs_workspace_isolation` on the 8 workspace tables; `rlsEnabled` stays `true` on every later `migrate`. With RLS on, inspect tenant rows by hand with `BEGIN; SET LOCAL ROLE brainfs_admin; ... COMMIT;`.
 - `brainfs serve [--listen 127.0.0.1:7480] --secret <SECRET> [--max-workspace-bytes 10737418240]`: runs the standalone Axum HTTP + SSE Mount Gateway (`BRAINFS_LISTEN` and `BRAINFS_SECRET` also accepted).
 - `brainfs token mint --secret <SECRET> --workspace <ID> [--session <SID>] [--read-root /] [--allow-write /] [--deny-write /.locked] [--ttl-secs 900] [--max-session-secs 28800] [--json]`: registers a gateway session and prints its token bundle.
 - `brainfs token revoke --workspace <ID> --session <SID>`: revokes an active gateway session immediately.
@@ -64,6 +64,38 @@ Linux arm64 has no CLI asset yet: build it with
 - `brainfs index <PATH>`: indexes a workspace file for hybrid full-text + vector search.
 - `brainfs search <QUERY> [--limit 10] [--hybrid] [--json]`: runs Reciprocal Rank Fusion (`k = 60`) over full-text `tsvector` and `pgvector` chunks.
 - `brainfs exec <COMMAND> [--commit] [-m <MSG>]`: executes a command inside the pure-Rust virtual Bash shell (`rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, `html-to-markdown`, `changes`).
+
+### Check a workspace
+
+`brainfs fsck [--json]` checks the stored invariants of one workspace. It needs `--database-url`
+and `--workspace` (or `BRAINFS_DATABASE_URL` and `BRAINFS_WORKSPACE`). It runs one read-only
+transaction, reads only the named workspace and the blobs its rows name, and writes nothing.
+
+| Invariant | Rule |
+|---|---|
+| `I1-used-bytes` | `used_bytes` equals the sum of the file sizes |
+| `I2-quota` | `used_bytes` never exceeds `max_bytes` |
+| `I3-head` | `head_commit_id` is the newest commit of the workspace |
+| `I4-blob-present` | every file names a blob that exists, has the same size, and whose inline bytes hash to its digest |
+| `I5-ref-count` | a blob's `ref_count` equals its file rows plus change rows plus pin rows |
+| `I6-file-or-directory` | no path is a file and a directory at the same time |
+| `I7-state-equals-history` | each file equals the newest change of its path, and a path whose newest change is not a delete has a file |
+| `I8-hash-chain` | each change names, as previous content, the content its path held before (for a rename onto an empty path, the content of its source) |
+
+I7 and I8 read the history after the last `gcBlobs` prune only, and skip a step the history
+cannot prove (a rename row can be a move or a copy).
+
+```
+$ brainfs fsck --workspace kernos
+kernos: 8 invariants checked, 1 broken
+  I1-used-bytes: fs_workspaces.used_bytes equals the sum of the file sizes
+```
+
+`--json` prints `workspaceId`, `ok`, `checked` and `broken` (each with `id`, `rule` and up to 3
+sample `rows`). Exit codes: `0` no invariant is broken, `1` one or more are broken, `2` fsck
+cannot check (no database URL, no workspace, an unknown workspace, no brainfs schema, or a failed
+connection). With row-level security on, the login must be able to assume `brainfs_admin`
+(`GRANT brainfs_admin TO <login> WITH INHERIT FALSE, SET TRUE;`), as for `gcBlobs`.
 
 ### OS mounts and unprivileged directory sync
 
@@ -88,6 +120,8 @@ Companion lifecycle commands:
 - `brainfs flush [MOUNTPOINT] [--json]`: commits all dirty local writes at once, with no wait for the quiet period, and prints `{ ok, commitId, headCommitId, dirtyFiles }`. Background saves also run while the mount is up; use `flush` as a barrier when the next step must see the files now. A change that `flush` saved is not committed again by a background save.
 - `brainfs status [MOUNTPOINT] [--json]`: reports `{ ok, backend, workspaceId, mountpoint, headCommitId, dirtyFiles, openFiles, pinnedRamBytes, cachedBytes, autoSyncMs, lastAutoSyncError }` over the local Unix control socket. `autoSyncMs` is the quiet period in use on a kernel mount, or the scan interval on the `sync --watch` fallback (`0` when background saves are off). `lastAutoSyncError` is `null` after a successful save, else the message of the last failed background save. A failed save keeps the files dirty and tries again after 1, 2, 4, 8 and 16 s, then every 30 s.
 - `brainfs unmount [--force] <MOUNTPOINT>`: flushes pending writes (unless `--force` is passed, which skips the flush and preserves uncommitted staging data plus `dirty_marker` on disk), unmounts `<MOUNTPOINT>`, and stops the background daemon.
+
+On a kernel mount, `fsync`, `fdatasync` and `close` write the file to the local staging disk and commit nothing: a commit happens only at a background save, `brainfs flush`, `brainfs unmount` or the exit of `-- <SUBCOMMAND>...`. On Linux FUSE3, when a write to the staging disk fails (for example `ENOSPC` on a full disk), the next `fsync`, `fdatasync` or `close` of that open file returns the error once; a later call on a duplicate of the same descriptor returns `0`. On macOS NFSv3, the mount returns a staging write error in its reply to the NFS `WRITE` call. On Linux FUSE3, `rename` accepts flag `0` and `RENAME_NOREPLACE` (`EEXIST` when the destination exists, also when another process creates it at the same moment); any other flag, `RENAME_EXCHANGE` and `RENAME_WHITEOUT` included, returns `EINVAL` and changes nothing. macOS NFSv3 has no rename flags.
 
 When a background save meets a newer remote version of the same path, the mount shows the remote content at `<path>` and keeps your local content at `<path>.brainfs-conflict`, or at `<path>.<8 hex>.brainfs-conflict` when that name exists. The backup stays on the mount and is never uploaded. A local delete that meets a remote change keeps no backup. While a process holds `<path>` open for writing, the mount waits for the close before it replaces the file. While a backup is on the mount, a later `brainfs mount` of the same directory keeps the local files, the backup too, in a `preserved-dirty-<ms>` directory and prints its path.
 

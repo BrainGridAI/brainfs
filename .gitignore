@@ -18,8 +18,14 @@ supabase/.temp/
 .claude/skills
 .claude/**/*local*
 .gstack/
+# The JUnit reports and logs of the test units (scripts/check-units.mjs)
+.kit/units/
 
 # Release staging: scripts/npm-release.mjs stamp copies these into the package at publish time
 packages/brainfs/README.md
 packages/brainfs/LICENSE
 packages/brainfs/docs/
+
+# The changelog index: scripts/gen-changelog-index.mjs writes it from changelog/entries/
+changelog/index.generated.ts
+changelog/index.generated.ts.*.tmp

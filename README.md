@@ -8,7 +8,7 @@
 
 One five-crate Rust workspace compiles into two deliverables:
 
-1. `@braingrid/brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`@braingrid/brainfs`), Vercel AI SDK tools (`@braingrid/brainfs/ai`), and a stateless HTTP + SSE Mount Gateway (`@braingrid/brainfs/gateway`).
+1. `@braingrid/brainfs` on npm (`0` runtime npm dependencies): native `napi-rs` bindings for atomic turns, in-memory virtual Bash (`@braingrid/brainfs`), Vercel AI SDK tools (`@braingrid/brainfs/ai`), a stateless HTTP + SSE Mount Gateway (`@braingrid/brainfs/gateway`), and test helpers that check your application against the guarantees of brainfs (`@braingrid/brainfs/testing`).
 2. `brainfs` CLI binary (`0` OpenSSL dependencies, statically linked `x86_64-unknown-linux-musl` on Linux): mounts any tenant workspace inside Firecracker microVMs, gVisor containers, or local developer laptops without placing database URLs or API keys inside the VM.
 
 ---
@@ -49,6 +49,8 @@ bundled app (Next.js, webpack), keep `@braingrid/brainfs` external, for example 
 `serverExternalPackages`, so the native package is not dropped from the build. Each GitHub
 release attaches the static `brainfs` CLI for Linux x64 and macOS, with a `SHA256SUMS` file: see
 [CLI reference](docs/cli.md#install).
+After a load test, `brainfs fsck --workspace <id>` checks that the byte count, the blobs
+and the history of a workspace agree with its files ([CLI reference](docs/cli.md#check-a-workspace)).
 
 ### 2. Commit an atomic turn and run virtual Bash on the host
 
@@ -381,7 +383,7 @@ Full SDK signatures, `dbAdapter` pool sharing, claims, and Next.js gateway route
 
 ## Top five Postgres providers
 
-Every `brainfs` commit acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtext('brainfs'), hashtext(workspace_id))`) inside `app_commit_fs_turn`. Because `pg_advisory_xact_lock` releases automatically when the SQL transaction ends, atomic commits, reads, claims, and hybrid search work cleanly through transaction-mode connection poolers (PgBouncer, Supavisor, Neon PgBouncer, RDS Proxy).
+Every `brainfs` commit acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtextextended(p_workspace_id, 0))`) inside `app_commit_fs_turn`. Because `pg_advisory_xact_lock` releases automatically when the SQL transaction ends, atomic commits, reads, claims, and hybrid search work cleanly through transaction-mode connection poolers (PgBouncer, Supavisor, Neon PgBouncer, RDS Proxy).
 
 Session-scoped features have one distinction to plan around:
 
@@ -389,6 +391,7 @@ Session-scoped features have one distinction to plan around:
 - Serverless hosts that already maintain a `pg.Pool` or Prisma client should pass `dbAdapter` so `brainfs` shares existing connections rather than opening a second pool per function instance.
 - Enable `pgvector` (`CREATE EXTENSION IF NOT EXISTS vector;`) and pass `withSearch: true` on `BrainFs.open` to apply `20261206060001_brainfs_search.sql` (`fs_chunks` hybrid `tsvector` + HNSW cosine search with `k = 60` RRF). Without `pgvector`, omit `withSearch` so `migrate: true` applies only the core workspace schema.
 - Blobs larger than `256 KiB` require an `objectStore` adapter (`put`, `get`, `delete`) paired with your cloud's object bucket.
+- Every store call runs through a workspace-scoped SQL function that filters on `workspace_id`. On Postgres 16+, pass `withRls: true` with `migrate: true` (or `brainfs migrate --with-rls`) to also enable row-level security: the policy `brainfs_workspace_isolation` on the 8 workspace tables, the runtime role `brainfs_app`, and the owner role `brainfs_admin`. A custom query that leaves out a workspace filter then returns 0 rows. RLS stays on once enabled. Without `withRls`, direct table access stays as it is, for single-role and managed Postgres setups that cannot create roles.
 
 ### 1. Supabase
 
@@ -766,7 +769,7 @@ await fetch(`https://api.machines.dev/v1/apps/${process.env.FLY_APP_NAME}/machin
 | Capability | `brainfs` | `turso/agentfs` | `vercel-labs/just-bash` + `bash-tool` | `everruns/bashkit` | `openai/mcpfs` | Native sandbox / S3 volumes (`s3fs`, Modal Volumes) |
 |---|---|---|---|---|---|---|
 | **Primary backing store** | Existing Postgres (`<= 256 KiB` inline + `> 256 KiB` S3/R2/GCS) | Per-agent SQLite / Turso DB file | Ephemeral JS memory or host disk snapshot | Pluggable Rust `FileSystem` trait (in-memory default) | Stateless remote MCP servers | Object bucket (`S3`) or single-provider proprietary volume |
-| **Multi-tenant isolation** | Row + advisory-lock scoped `workspace_id` + HMAC ACL tokens | Separate SQLite file / DB per workspace | Process-level JS object isolation | Caller-supplied Rust trait instance | Per-mount daemon instance | Bucket IAM prefixes or per-sandbox volume IDs |
+| **Multi-tenant isolation** | Row + advisory-lock scoped `workspace_id` + HMAC ACL tokens, plus opt-in Postgres row-level security (`withRls: true`) | Separate SQLite file / DB per workspace | Process-level JS object isolation | Caller-supplied Rust trait instance | Per-mount daemon instance | Bucket IAM prefixes or per-sandbox volume IDs |
 | **Atomic multi-file turn CAS** | Built-in (`app_commit_fs_turn`, `expected_sha256`, idempotency key) | SQLite transactions on single DB | None (immediate mutable writes) | None built-in | None (pass-through tool reads/calls) | Eventual consistency or manual `commit()` without file-level CAS |
 | **Rename-aware `.history/` & hybrid search** | Lineage-tracked `.history/` across `mv` + Postgres FTS & `pgvector` RRF | Raw SQLite tables / manual queries | None | None | None | None |
 | **Zero-VM virtual Bash for chat turns** | Built-in (`bashkit` + Rust `rg`, `jq`, `awk`, `sed`, `sqlite3`, `xan`, K5 caps) | None (requires external shell/VM) | Pure TypeScript Bash interpreter (`just-bash`) | Pure Rust Bash interpreter (`bashkit`) | None (exposes FUSE/virtio-fs mount only) | None (requires booting a sandbox VM first) |
@@ -800,6 +803,7 @@ Pick a simpler or more specialized tool when your workload matches one of these 
 - [Architecture and wire protocol](docs/architecture.md): crate layout, `app_commit_fs_turn` locking, blob GC, VFS snapshot/budget invariants, and gateway endpoints.
 - [TypeScript SDK guide](docs/sdk.md): `BrainFs`, `dbAdapter`, `objectStore`, path claims, `ProjectionProvider::invoke`, `@braingrid/brainfs/ai`, and `@braingrid/brainfs/gateway`.
 - [CLI reference](docs/cli.md): every `brainfs` subcommand, `--auto` and `-- <cmd>` mount modes, `.brainfsignore`, and `user.brainfs.*` extended attributes.
+- [Guarantees](docs/guarantees.md): what brainfs guarantees, what it does not, the test that proves each guarantee, and the POSIX table of the Linux mount.
 - [Changelog](docs/changelog.md): release notes in customer language.
 
 ## License

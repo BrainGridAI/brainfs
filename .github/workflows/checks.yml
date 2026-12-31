@@ -2,7 +2,9 @@
 # dev and main and on each merge into them, then builds and install-tests the native addon of every target (native.yml).
 # The binding check run is `sh .kit/kit.sh check run` on a machine with the kit: it also runs the
 # kit guards, which exit 1 on a runner with no kit, and the Docker and cloud integration suites,
-# which need Docker Desktop host networking and cloud credentials (BFS-33 D4).
+# which need Docker Desktop host networking and cloud credentials (BFS-33 D4). One integration
+# file needs neither: tests/integration/shared-postgres.test.ts runs the shared test Postgres setup
+# against the pgvector service below, named by BRAINFS_TEST_PG_URL.
 # release.yml calls this workflow before it publishes.
 name: checks
 
@@ -28,6 +30,20 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: never
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -43,6 +59,11 @@ jobs:
       - run: pnpm type-check
       - run: node scripts/rust-gate.mjs check
       - run: pnpm test:unit
+      # test:unit built the CLI that migrates the template.
+      - name: integration (shared Postgres)
+        env:
+          BRAINFS_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: pnpm exec vitest run --project integration tests/integration/shared-postgres.test.ts --reporter=verbose
 
   native:
     uses: ./.github/workflows/native.yml

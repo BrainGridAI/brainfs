@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-31)
 
 ### Feature
+
+**Test your app against brainfs with `@braingrid/brainfs/testing`.** Import the model runner, the history checker, fault wrappers for `dbAdapter` and `objectStore`, and `fsck` into your own tests. A failing run gives you its seed, the smallest failing steps and a replay command. A new page, `docs/guarantees.md`, lists what brainfs guarantees, what it does not, and the test that proves each line. On the Linux mount, `fsync` and `close` now report a local write error, and `rename` with `RENAME_NOREPLACE` no longer replaces an existing file.
+
+**Check a workspace with `brainfs fsck`.** Run `brainfs fsck --workspace <id>` after a load test or an incident. It checks that the stored byte count, the blobs and the history agree with the files, prints each broken rule with sample rows, and exits 1 when it finds one. It only reads, and it reads one workspace. The in-memory store now refuses a commit that breaks both the quota and a path rule with `quota_exceeded`, as Postgres does.
 
 **Install brainfs from npm.** Run `npm install @braingrid/brainfs` on Linux (x64 and arm64 with
 glibc, and x64 with musl) or macOS (Apple Silicon and Intel). npm installs the prebuilt native
@@ -33,6 +37,8 @@ them.
 
 ### Improvement
 
+**Opt-in database-enforced workspace isolation.** Pass `withRls: true` to `BrainFs.open({ migrate: true, withRls: true })` or `--with-rls` to `brainfs migrate` on Postgres 16+ to lock every workspace table to the active `workspaceId` inside each database transaction, so a custom query that leaves out a workspace filter returns zero rows instead of another tenant's files. Default `migrate` keeps direct table access unchanged for single-role and managed Postgres setups without role-creation privileges. With RLS on, every store call runs an `app_*` SQL function: in our benchmark, this cost 0.1 to 0.25 ms per read round trip and about 1 ms per commit, and search queries stayed within 5%. With RLS off, the store keeps its previous inline SQL for most calls. If you open with `migrate: false`, run `brainfs migrate` before you deploy the new package.
+
 **Install from the `@braingrid` scope.** The npm package is `@braingrid/brainfs`. Run
 `pnpm add @braingrid/brainfs` and import from `@braingrid/brainfs`, `@braingrid/brainfs/ai`
 and `@braingrid/brainfs/gateway`. The CLI binary and the Rust crates keep their names.
@@ -44,6 +50,18 @@ without `brainfs flush`, and a killed sandbox keeps the files it already saved. 
 `brainfs flush`.
 
 ### Fix
+
+**A claim pattern with a `..` segment is refused.** `claimPaths` now refuses a pattern that holds a `..` segment anywhere, for example `/src/*/../billing`, with `invalid_argument`. Before this fix, a `..` after a wildcard was accepted, and the claim did not cover the paths that the pattern seemed to name.
+
+**A rename no longer removes a newer commit of its source.** When a turn writes a file without reading it and then renames it, the commit now fails with `cas_conflict` if another turn committed that file after the turn started. Before this fix, the commit was accepted and the other turn's version of the file was lost. The fix applies to the Postgres store and to the in-memory store.
+
+**The mount reports the commit of a saved file.** After `brainfs mount` saves a file that you changed, the `user.brainfs.commit_id` extended attribute of that file now gives the commit of that save, also for a file that you created on the mount. Before this fix, it kept the commit id of the earlier version until a remote change of the file or a new mount, and a new file gave no commit id. The other attributes of a saved file (`user.brainfs.sha256`, `user.brainfs.tier`) now match the saved content too. A file that no save has written yet answers `ENODATA` for `user.brainfs.commit_id`, as for any attribute it does not have.
+
+**Claims and symlinks give the same result on Postgres and in memory.** On a Postgres workspace, a claim pattern with `**` inside a path segment, such as `/src/a**.ts`, now matches only within that segment, as it does on the in-memory store. Before this fix, it also matched paths in subdirectories, so a commit could be refused for a claim that did not cover the path. A `**` that is a whole segment, such as `/src/**`, is unchanged. A commit that writes a symlink whose target ends in two or more slashes, such as `a//`, is now refused on Postgres, as it is in memory. In memory, a claim such as `/*/**` no longer matches a file whose name is a literal `*`, such as `/*`, as it does not on Postgres.
+
+**The Linux mount reports fsync errors and honours rename flags.** On a Linux FUSE3 mount, a write that fails on the local staging disk (for example `ENOSPC`) is now returned once by the next `fsync`, `fdatasync` or `close` of that file. Before this fix, those calls returned `0`. `rename` with `RENAME_NOREPLACE` now returns `EEXIST` when the destination exists, also when another process creates it at the same moment. Any other rename flag returns `EINVAL` and changes nothing; before, the flags were ignored and the destination was replaced. A name longer than 255 bytes now gives `ENAMETOOLONG` instead of `ENOENT`.
+
+**A turn that began before `gcBlobs` no longer overwrites newer changes.** `gcBlobs` removes old history. Before this fix, a turn that began before it could commit a path that another turn created or deleted after the turn began, and the commit succeeded. Now that commit is refused with `cas_conflict`, as it is when `gcBlobs` has not run. The fix adds one table and one column, which `migrate` creates. History that `gcBlobs` removed before you upgrade is covered too: a turn that began before that removal cannot write a path that has no file, and gets `cas_conflict`. Begin a new turn and commit again.
 
 - **Scoped search returns your full result count.** Search on a handle opened with `readRoots` now returns up to `limit` matches from the files that handle can read, and ranks count only those files. A file reached through a symlink is found under its real path, and only by handles that can read it; re-index existing symlinks so chunks move to the target path. If you implement `BrainFsStore` in Rust, `search_hybrid` now takes a `scope` argument (`brainfs_core::search::SearchScope`).
 
